@@ -95,6 +95,19 @@ pub fn safe_name(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+pub fn safe_ssh_user(value: &str) -> bool {
+    if safe_name(value) {
+        return true;
+    }
+    if value.is_empty() || value.len() > 253 {
+        return false;
+    }
+    let Some((domain, account)) = value.split_once('\\') else {
+        return false;
+    };
+    !account.contains('\\') && safe_name(domain) && safe_name(account)
+}
+
 pub fn safe_host(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
@@ -252,7 +265,7 @@ fn effective_target_metadata(text: &str) -> BridgeResult<EffectiveTargetMetadata
         let value = value.trim();
         match key {
             "user" if value.eq_ignore_ascii_case("root") => return Err("rootForbidden".into()),
-            "user" if !safe_name(value) => return Err("sshConfigUnsafe".into()),
+            "user" if !safe_ssh_user(value) => return Err("sshConfigUnsafe".into()),
             "user" => metadata.user = Some(value.to_owned()),
             "hostname" if !(safe_name(value) || value.parse::<std::net::IpAddr>().is_ok()) => {
                 return Err("sshConfigUnsafe".into());
@@ -414,7 +427,7 @@ fn config_target_metadata(text: &str, alias: &str) -> BridgeResult<EffectiveTarg
             if value.eq_ignore_ascii_case("root") {
                 return Err("rootForbidden".into());
             }
-            if !safe_name(value) {
+            if !safe_ssh_user(value) {
                 return Err("sshConfigUnsafe".into());
             }
             metadata.user = Some(value.to_owned());
@@ -718,7 +731,7 @@ fn resolved_target_command(
             identity_file,
         } => {
             if !safe_host(host)
-                || user.as_deref().is_some_and(|user| !safe_name(user))
+                || user.as_deref().is_some_and(|user| !safe_ssh_user(user))
                 || *port == 0
             {
                 return Err("mobaSessionUnsupported".into());
@@ -1564,7 +1577,7 @@ fn scp_target_command(target: &BoundTarget) -> BridgeResult<(Command, String)> {
             identity_file,
         } => {
             if !safe_host(host)
-                || user.as_deref().is_some_and(|user| !safe_name(user))
+                || user.as_deref().is_some_and(|user| !safe_ssh_user(user))
                 || *port == 0
             {
                 return Err("targetUnsupported".into());
@@ -1910,7 +1923,29 @@ mod tests {
         );
         for value in ["a\nb", "a&&b", "a`id`", "a@b", "a b", "-R", "a/b"] {
             assert!(!safe_name(value));
+            assert!(!safe_ssh_user(value));
         }
+        for valid_user in [
+            "alice",
+            "CONTOSO\\alice",
+            "corp.example\\dev_01",
+            "AzureAD\\AliceWang",
+        ] {
+            assert!(safe_ssh_user(valid_user), "rejected {valid_user}");
+        }
+        for invalid_user in [
+            "\\alice",
+            "CONTOSO\\",
+            "CONTOSO\\\\alice",
+            "CONTOSO\\TEAM\\alice",
+            "CONTOSO\\-alice",
+            "-CONTOSO\\alice",
+            "CONTOSO\\alice@corp",
+            "CONTOSO\\alice;id",
+        ] {
+            assert!(!safe_ssh_user(invalid_user), "accepted {invalid_user}");
+        }
+        assert!(!safe_name("CONTOSO\\alice"));
         assert!(!safe_host("bad host"));
     }
     #[test]

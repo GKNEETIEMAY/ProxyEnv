@@ -5,7 +5,7 @@ use super::{cleanup_deadline, LocalRuntime, Phase, Task};
 use crate::features::{
     proxy::{ProxyEndpoint, ProxyProtocol},
     remote_bridge::{
-        authenticated_relay::{AuthenticatedRelay, RelayMode},
+        authenticated_relay::{AuthenticatedRelay, RelayClose, RelayMode},
         cc_service::{CcDetection, CcDetectionState, CcServiceState},
         target_os::WindowsAiState,
         tool_adapter::RemoteToolId,
@@ -46,6 +46,11 @@ pub(super) enum AiSession {
         binding: Arc<ServiceBinding>,
         relay: AuthenticatedRelay,
     },
+    Retiring {
+        relay: AuthenticatedRelay,
+        target_state: WindowsAiState,
+        last_report: RelayClose,
+    },
 }
 
 impl Default for AiSession {
@@ -55,24 +60,58 @@ impl Default for AiSession {
 }
 
 impl AiSession {
-    fn state(&self) -> WindowsAiState {
+    pub(super) fn state(&self) -> WindowsAiState {
         match self {
             Self::Inactive(state) => *state,
             Self::Preparing(_) => WindowsAiState::Preparing,
             Self::Prepared { .. } => WindowsAiState::Prepared,
+            Self::Retiring { .. } => WindowsAiState::CleanupIncomplete,
         }
     }
 
-    pub(super) fn close(&mut self, state: WindowsAiState, deadline: Instant) -> WindowsAiState {
-        if self.state() == WindowsAiState::CleanupIncomplete {
-            return WindowsAiState::CleanupIncomplete;
+    pub(super) fn recheck(&mut self, deadline: Instant) -> Option<RelayClose> {
+        let Self::Retiring {
+            relay,
+            target_state,
+            last_report,
+        } = self
+        else {
+            return None;
+        };
+        let report = relay.close_until(deadline);
+        *last_report = report;
+        let resolved = *target_state;
+        if report.complete() {
+            *self = Self::Inactive(resolved);
         }
+        Some(report)
+    }
+
+    pub(super) fn close(
+        &mut self,
+        state: WindowsAiState,
+        deadline: Instant,
+    ) -> (WindowsAiState, Option<RelayClose>) {
+        if let Self::Retiring { target_state, .. } = self {
+            if state == WindowsAiState::Invalidated {
+                *target_state = WindowsAiState::Invalidated;
+            }
+            let report = self.recheck(deadline);
+            return (self.state(), report);
+        }
+        let mut close_report = None;
         if let Self::Prepared { mut relay, .. } = std::mem::replace(self, Self::Inactive(state)) {
-            if !relay.close_until(deadline).complete() {
-                *self = Self::Inactive(WindowsAiState::CleanupIncomplete);
+            let report = relay.close_until(deadline);
+            close_report = Some(report);
+            if !report.complete() {
+                *self = Self::Retiring {
+                    relay,
+                    target_state: state,
+                    last_report: report,
+                };
             }
         }
-        self.state()
+        (self.state(), close_report)
     }
 }
 
@@ -175,13 +214,14 @@ impl LocalRuntime<'_, '_> {
             return None;
         }
         if self.poll(task, current, clock) {
+            self.ai.recheck(Instant::now());
             let observed = ServiceBinding::recognized(service);
             let invalid = match &self.ai {
                 AiSession::Preparing(binding) => observed != Some(**binding),
                 AiSession::Prepared { binding, relay } => {
                     !relay.is_running() || observed != Some(**binding)
                 }
-                AiSession::Inactive(_) => false,
+                AiSession::Inactive(_) | AiSession::Retiring { .. } => false,
             };
             if invalid {
                 self.ai
@@ -192,6 +232,14 @@ impl LocalRuntime<'_, '_> {
     }
 
     pub(in super::super::super) fn stop_ai(&mut self, task: &Task) -> Option<WindowsAiState> {
+        self.stop_ai_until(task, cleanup_deadline())
+    }
+
+    pub(in super::super::super) fn stop_ai_until(
+        &mut self,
+        task: &Task,
+        deadline: Instant,
+    ) -> Option<WindowsAiState> {
         if !self.runtime.owns(task) {
             return None;
         }
@@ -199,9 +247,31 @@ impl LocalRuntime<'_, '_> {
             self.runtime.phase,
             Phase::Closed(_) | Phase::ClosedAbnormally(_)
         ) {
-            return Some(self.ai.state());
+            return self
+                .recheck_ai_cleanup(task, deadline)
+                .map(|(state, _)| state);
         }
-        Some(self.ai.close(WindowsAiState::Closed, cleanup_deadline()))
+        Some(self.ai.close(WindowsAiState::Closed, deadline).0)
+    }
+
+    pub(in super::super::super) fn recheck_ai_cleanup(
+        &mut self,
+        task: &Task,
+        deadline: Instant,
+    ) -> Option<(WindowsAiState, Option<RelayClose>)> {
+        if !self.runtime.owns(task) {
+            return None;
+        }
+        let report = self.ai.recheck(deadline);
+        let state = self.ai.state();
+        if let Phase::Closed(shutdown) | Phase::ClosedAbnormally(shutdown) = &mut self.runtime.phase
+        {
+            shutdown.ai = state;
+            if report.is_some() {
+                shutdown.ai_close = report;
+            }
+        }
+        Some((state, report))
     }
 
     pub(in super::super::super) fn preview_ai_tool(
@@ -258,5 +328,10 @@ impl LocalRuntime<'_, '_> {
             AiSession::Prepared { relay, .. } => Some(relay),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super::super) fn ai_retiring_relay_retained(&self) -> bool {
+        matches!(self.ai, AiSession::Retiring { .. })
     }
 }

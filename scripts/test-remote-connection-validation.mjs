@@ -20,3 +20,30 @@ for (const [name, { valid, invalid }] of Object.entries(baseline)) {
     }
   });
 }
+
+test("remote connection validation accepts existing local and Windows domain accounts while rejecting malformed SSH users", () => {
+  for (const validUser of ["alice", "dev_01", "CONTOSO\\alice", "corp.example\\dev_01", "AzureAD\\AliceWang"]) {
+    assert.equal(validators.sshUserInputValid(validUser), true, JSON.stringify(validUser));
+  }
+  for (const validDestination of [
+    "alice@192.168.1.24",
+    "CONTOSO\\alice@192.168.10.50",
+    "corp.example\\dev_01@win-dev.internal",
+    "AzureAD\\AliceWang@[2001:db8::1]",
+  ]) {
+    assert.equal(validators.destinationInputValid(validDestination), true, JSON.stringify(validDestination));
+  }
+  for (const invalidDestination of [
+    "\\alice@192.168.1.24",
+    "CONTOSO\\@192.168.1.24",
+    "CONTOSO\\\\alice@192.168.1.24",
+    "CONTOSO\\TEAM\\alice@192.168.1.24",
+    "-CONTOSO\\alice@192.168.1.24",
+    "CONTOSO\\-alice@192.168.1.24",
+    "alice@outlook.com@192.168.1.24",
+    "CONTOSO\\alice@192.168.1.24:22",
+    "CONTOSO/alice@192.168.1.24",
+  ]) {
+    assert.equal(validators.destinationInputValid(invalidDestination), false, JSON.stringify(invalidDestination));
+  }
+});

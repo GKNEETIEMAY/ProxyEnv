@@ -65,7 +65,7 @@ impl FrozenProfile {
         directory: &str,
     ) -> BridgeResult<Self> {
         if !ssh::safe_host(host)
-            || !ssh::safe_name(account)
+            || !ssh::safe_ssh_user(account)
             || port == 0
             || !safe_profile_directory(directory)
         {

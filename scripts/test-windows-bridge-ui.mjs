@@ -21,6 +21,11 @@ try {
     window.isTauri = true;
     window.pendingPlatformProbes = [];
     window.unexpectedBridgeCalls = [];
+    window.copiedCommands = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value) => window.copiedCommands.push(value) },
+    });
     window.fixtureCc = { state: "notDetected", localPort: 15721, service: "notRunning", revision: 1 };
     window.fixtureSummary = {
       status: "disconnected", target: null, proxy: null, cc: null, proxyStatus: null, ccStatus: null,
@@ -32,6 +37,7 @@ try {
         if (command === "remote_bridge_summary") return structuredClone(window.fixtureSummary);
         if (command === "remote_bridge_detect_cc") return structuredClone(window.fixtureCc);
         if (command === "remote_bridge_clear_session_credential") return undefined;
+        if (command === "save_app_settings") return args?.settings;
         if (command === "remote_bridge_probe_target_os") {
           return new Promise((complete, reject) => window.pendingPlatformProbes.push({
             id: args.targetId,
@@ -182,7 +188,106 @@ try {
   for (const index of [0, 1, 2, 3, 4, 5]) {
     assert.equal(new Set(Object.values(localizedPlatformCopy).map(copy => copy[index])).size, 4);
   }
-  console.log("Windows and Linux platform IPC, local CC Switch readiness, independent AI/terminal states, production gates and four locales passed.");
+
+  const helperSource = readFileSync(new URL("../src/features/remote-bridge/windows-connection-help.ts", import.meta.url), "utf8");
+  const helperCompiled = ts.transpileModule(helperSource, {
+    compilerOptions: { module: ts.ModuleKind.ESNext },
+  }).outputText;
+  const { WINDOWS_CONNECTION_QUERY_COMMAND } = await import(
+    `data:text/javascript;base64,${Buffer.from(helperCompiled).toString("base64")}`
+  );
+
+  await page.setViewportSize({ width: 880, height: 720 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+
+  const addDialog = page.locator("dialog.remote-connection-dialog");
+  const helpDialog = page.locator("dialog.remote-win-conn-help-dialog");
+  await page.getByRole("button", { name: "添加 SSH 连接" }).click();
+  assert.equal(await addDialog.evaluate(el => el.open), true);
+
+  const helpTrigger = addDialog.locator(".remote-connection-help-trigger");
+  assert.equal((await helpTrigger.innerText()).trim(), "如何获取连接信息？");
+  await helpTrigger.click();
+  assert.equal(await helpDialog.evaluate(el => el.open), true);
+  assert.equal(await addDialog.evaluate(el => el.open), true);
+
+  const helpText = await helpDialog.innerText();
+  assert.match(helpText, /无需管理员权限/);
+  assert.match(helpText, /保留多网卡候选.*不要盲目选用第一个 IP.*本地网卡有地址不代表远端一定可达/);
+  assert.match(helpText, /微软账户关联用户.*LocalUsername.*SSH 密钥认证/);
+  assert.match(helpText, /Windows Hello PIN（不支持作为 SSH 密码）/);
+  assert.match(helpText, /Windows 登录密码.*交互式 SSH 密码弹窗/);
+  assert.match(helpText, /无密码账户（不支持空密码 SSH）/);
+
+  const copyBtn = helpDialog.locator(".win-conn-help-copy");
+  await copyBtn.click();
+  await helpDialog.getByText("已复制", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_CONNECTION_QUERY_COMMAND);
+
+  // Escape closes only the stacked help dialog and preserves the underlying connection dialog.
+  await page.keyboard.press("Escape");
+  assert.equal(await helpDialog.evaluate(el => el.open), false);
+  assert.equal(await addDialog.evaluate(el => el.open), true);
+
+  // Narrow viewport + light/dark theme layout verification on the stacked help dialog.
+  await page.setViewportSize({ width: 420, height: 640 });
+  await helpTrigger.click();
+  assert.equal(await helpDialog.evaluate(el => el.open), true);
+  assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-light.png") });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+  assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-dark.png") });
+  await helpDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  assert.equal(await helpDialog.evaluate(el => el.open), false);
+  assert.equal(await addDialog.evaluate(el => el.open), true);
+
+  // Existing local account and Active Directory domain account address validation in the live form.
+  await page.setViewportSize({ width: 880, height: 720 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+  const nameInput = addDialog.locator('input[type="text"]').nth(0);
+  const destInput = addDialog.locator('input[type="text"]').nth(1);
+  await nameInput.fill("Win Office PC");
+  for (const validAddr of ["alice@192.168.1.24", "CONTOSO\\alice@192.168.10.50"]) {
+    await destInput.fill(validAddr);
+    await destInput.blur();
+    assert.equal(await destInput.getAttribute("aria-invalid"), "false", validAddr);
+    assert.equal(await addDialog.locator("#remote-destination-error").count(), 0, validAddr);
+  }
+  for (const invalidAddr of ["alice@outlook.com@192.168.1.24", "192.168.1.24:22", "CONTOSO\\TEAM\\alice@192.168.10.50"]) {
+    await destInput.fill(invalidAddr);
+    await destInput.blur();
+    assert.equal(await destInput.getAttribute("aria-invalid"), "true", invalidAddr);
+    await addDialog.locator("#remote-destination-error").waitFor({ state: "attached" });
+  }
+  await addDialog.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await addDialog.evaluate(el => el.open), false);
+
+  // Four-locale live UI switching (en, ja, ko, zh-CN) for the Windows connection info assistant.
+  for (const locale of ["en", "ja", "ko", "zh-CN"]) {
+    const copy = remoteBridgeMessages[locale];
+    await page.keyboard.press("Control+,");
+    await page.locator("#language").selectOption(locale);
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: copy.rbAddConnection }).click();
+    assert.equal((await addDialog.locator(".remote-connection-help-trigger").innerText()).trim(), copy.rbWinConnHelpTrigger);
+    await addDialog.locator(".remote-connection-help-trigger").click();
+    assert.equal(await helpDialog.evaluate(el => el.open), true);
+    const localizedText = await helpDialog.innerText();
+    assert.ok(localizedText.includes(copy.rbWinConnHelpTitle), `${locale} title`);
+    assert.ok(localizedText.includes(copy.rbWinConnHelpAuthPin), `${locale} PIN guidance`);
+    assert.ok(localizedText.includes(copy.rbWinConnHelpAuthMsa), `${locale} MSA guidance`);
+    await helpDialog.getByRole("button", { name: copy.rbClose, exact: true }).click();
+    await addDialog.getByRole("button", { name: copy.rbCancel, exact: true }).click();
+  }
+
+  // Linux target connection behavior remains completely unchanged.
+  await label("Linux");
+  assert.ok(await connect.isEnabled());
+  assert.equal(await platform.locator(".remote-platform-windows").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.unexpectedBridgeCalls), []);
+
+  console.log("Windows and Linux platform IPC, local CC Switch readiness, independent AI/terminal states, connection info assistant, domain accounts, narrow viewport, production gates and four locales passed.");
 } finally {
   await browser.close();
 }

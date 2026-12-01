@@ -346,6 +346,7 @@ struct Store {
     capability_vscode_managed: bool,
     proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
     ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
+    retiring_relays: Vec<authenticated_relay::AuthenticatedRelay>,
     pending: Option<Pending>,
     extension_pending: Option<extension::Pending>,
     cc_detected: bool,
@@ -385,6 +386,7 @@ impl Default for Store {
             capability_vscode_managed: false,
             proxy_relay: None,
             ai_relay: None,
+            retiring_relays: Vec::new(),
             pending: None,
             extension_pending: None,
             cc_detected: false,
@@ -584,6 +586,7 @@ fn observed_status(
     }
 }
 fn refresh(state: &mut Store) {
+    let _ = reap_retiring_relays(state, Instant::now());
     let additional_failed = state
         .additional_tunnels
         .iter_mut()
@@ -2254,9 +2257,12 @@ pub(super) fn prepare_interactive_connect(
 ) -> BridgeResult<InteractiveConnectPlan> {
     let started = Instant::now();
     {
-        let state = lock()?;
+        let mut state = lock()?;
         if state.child.is_some() {
             return Err("alreadyConnected".into());
+        }
+        if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
+            return Err("relayUnavailable".into());
         }
     }
     let fingerprint = ssh::fingerprint(&request.target_id)?;
@@ -2285,6 +2291,9 @@ pub(super) fn mark_interactive_connecting(id: &str) -> BridgeResult<()> {
         return Err("alreadyConnected".into());
     }
     reconnect::cancel(&mut state);
+    if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
+        return Err("relayUnavailable".into());
+    }
     state.interactive_connect = Some(id.into());
     state.disabled_tools.clear();
     state.pending = None;
@@ -2375,6 +2384,9 @@ pub(super) fn complete_interactive_connect(
     prepare_post_connect(&mut summary);
     let mut state = lock()?;
     check_interactive_connect(&state, id)?;
+    if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
+        return Err("relayUnavailable".into());
+    }
     if let Some(password) = password {
         credential_cache::store(fingerprint.clone(), password)?;
     }
@@ -2417,6 +2429,9 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         return Err("alreadyConnected".into());
     }
     reconnect::cancel(&mut state);
+    if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
+        return Err("relayUnavailable".into());
+    }
     state.disabled_tools.clear();
     state.pending = None;
     let connect_started = Instant::now();
@@ -2627,13 +2642,29 @@ pub(crate) enum ShutdownOutcome {
 
 fn close_bridge_relays(state: &mut Store, deadline: Instant) -> ShutdownOutcome {
     let relays = [state.ai_relay.take(), state.proxy_relay.take()];
-    for relay in relays.iter().flatten() {
+    for relay in relays.into_iter().flatten() {
         relay.revoke();
+        state.retiring_relays.push(relay);
     }
-    let results = relays.map(|relay| relay.map(|mut relay| relay.close_until(deadline)));
-    if results.iter().flatten().any(|report| report.failed) {
+    reap_retiring_relays(state, deadline)
+}
+
+fn reap_retiring_relays(state: &mut Store, deadline: Instant) -> ShutdownOutcome {
+    let mut failed = false;
+    let mut incomplete = false;
+    state.retiring_relays.retain_mut(|relay| {
+        let report = relay.close_until(deadline);
+        failed |= report.failed;
+        if report.complete() {
+            false
+        } else {
+            incomplete = true;
+            true
+        }
+    });
+    if failed {
         ShutdownOutcome::Failed
-    } else if results.iter().flatten().any(|report| !report.complete()) {
+    } else if incomplete {
         ShutdownOutcome::TimedOut
     } else {
         ShutdownOutcome::Completed
@@ -3084,6 +3115,43 @@ mod vscode_launch_tests {
             open_vscode_with_setup(|| Err("vscodeMissing".into()), || Ok(())).unwrap_err(),
             "vscodeMissing"
         );
+    }
+
+    #[test]
+    fn timed_out_bridge_relays_stay_owned_until_connections_drain() {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: upstream.local_addr().unwrap().port(),
+            protocol: ProxyProtocol::Http,
+        };
+        let relay = authenticated_relay::AuthenticatedRelay::start(
+            endpoint,
+            authenticated_relay::RelayMode::AiHttp,
+        )
+        .unwrap();
+        let port = relay.port();
+        let held = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut state = Store {
+            ai_relay: Some(relay),
+            ..Store::default()
+        };
+
+        assert_eq!(
+            close_bridge_relays(&mut state, Instant::now()),
+            ShutdownOutcome::TimedOut
+        );
+        assert!(state.ai_relay.is_none());
+        assert_eq!(state.retiring_relays.len(), 1);
+
+        drop(held);
+        assert_eq!(
+            reap_retiring_relays(&mut state, Instant::now() + Duration::from_secs(2)),
+            ShutdownOutcome::Completed
+        );
+        assert!(state.retiring_relays.is_empty());
     }
 }
 fn capability_ready(ssh_running: bool, status: Option<Status>) -> bool {

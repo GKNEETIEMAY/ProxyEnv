@@ -287,7 +287,7 @@ pub fn sessions_from(input: &str) -> Vec<Session> {
         let user = fields
             .get(2)
             .map(|value| value.trim())
-            .filter(|value| super::ssh::safe_name(value))
+            .filter(|value| super::ssh::safe_ssh_user(value))
             .map(str::to_owned);
         // MobaXterm officially supports `-bookmark` only for first-level
         // bookmarks. Nested entries remain visible but are not launchable.

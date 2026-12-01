@@ -1213,6 +1213,119 @@ fn runtime_boundaries_report_application_exit_and_exhausted_budget() {
 }
 
 #[test]
+fn offline_ai_retiring_relay_retains_ownership_until_connections_drain() {
+    use crate::features::remote_bridge::{
+        cc_service::{CcDetection, CcDetectionState, CcServiceState},
+        target_os::WindowsAiState,
+    };
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let service = CcDetection {
+        state: CcDetectionState::Confirmed,
+        local_port: upstream.local_addr().unwrap().port(),
+        service: CcServiceState::Recognized,
+        revision: 1,
+    };
+    let fixture = Fixture::new();
+    let layout = Layout::new();
+    let plan = fixture.plan();
+    let args = verification_args(&fixture, &plan, &layout);
+    let (mut runtime, task) = prepare(&fixture, &plan, &layout);
+    let witness = activate(&mut runtime, &task, &fixture);
+    let mut proof = runtime
+        .begin_verification(&task, fixture.input(), &args, || fixture.clock(1))
+        .unwrap();
+    receive_proof(&mut proof, &fixture);
+    runtime
+        .finish_verification(proof, fixture.input(), &args, || fixture.clock(2))
+        .unwrap();
+
+    let attempt = runtime
+        .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+        .unwrap();
+    runtime
+        .finish_ai(
+            &task,
+            attempt,
+            || fixture.input(),
+            || service,
+            || fixture.clock(2),
+        )
+        .unwrap();
+    let relay_port = runtime.ai_relay_fixture().unwrap().port();
+    let held_client = TcpStream::connect((Ipv4Addr::LOCALHOST, relay_port)).unwrap();
+
+    // Force an immediate deadline miss before the listener/connection threads finish draining.
+    assert_eq!(
+        runtime.stop_ai_until(&task, Instant::now()),
+        Some(WindowsAiState::CleanupIncomplete)
+    );
+    assert!(
+        runtime.ai_retiring_relay_retained(),
+        "Retiring AuthenticatedRelay must stay owned while cleanup is incomplete"
+    );
+    assert_eq!(
+        runtime
+            .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+            .err()
+            .as_deref(),
+        Some("bridgeBusy")
+    );
+
+    drop(held_client);
+    let (resolved_state, report) = runtime
+        .recheck_ai_cleanup(&task, Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    let report = report.expect("Retiring relay recheck returns RelayClose evidence");
+    assert!(report.listener_stopped);
+    assert_eq!(report.pending_connections, 0);
+    assert!(!report.failed);
+    assert_eq!(resolved_state, WindowsAiState::Closed);
+    assert!(!runtime.ai_retiring_relay_retained());
+    assert!(TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port)),
+        Duration::from_millis(100)
+    )
+    .is_err());
+
+    let next = runtime
+        .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+        .unwrap();
+    runtime
+        .finish_ai(
+            &task,
+            next,
+            || fixture.input(),
+            || service,
+            || fixture.clock(2),
+        )
+        .unwrap();
+    let second_port = runtime.ai_relay_fixture().unwrap().port();
+    let held_second = TcpStream::connect((Ipv4Addr::LOCALHOST, second_port)).unwrap();
+
+    // Also verify LocalRuntime::stop records incomplete AI close report without dropping the owner.
+    let shutdown = runtime.stop(&task, End::Cancelled, Instant::now()).unwrap();
+    assert_eq!(shutdown.ai, WindowsAiState::CleanupIncomplete);
+    assert!(shutdown.ai_close.is_some_and(|close| !close.complete()));
+    assert!(runtime.ai_retiring_relay_retained());
+
+    drop(held_second);
+    let (post_stop_state, post_stop_report) = runtime
+        .recheck_ai_cleanup(&task, Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(post_stop_state, WindowsAiState::Closed);
+    assert!(post_stop_report.is_some_and(|close| close.complete()));
+    assert!(!runtime.ai_retiring_relay_retained());
+    let updated = runtime
+        .stop(&task, End::Cancelled, shutdown_deadline())
+        .unwrap();
+    assert_eq!(updated.ai, WindowsAiState::Closed);
+    assert!(updated.ai_close.is_some_and(|close| close.complete()));
+    confirm_exit(&witness);
+}
+
+#[test]
 fn runtime_boundaries_drop_reaps_job_and_removes_frozen_files() {
     process::run_isolated("runtime-drop");
 }

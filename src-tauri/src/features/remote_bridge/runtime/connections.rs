@@ -115,7 +115,7 @@ fn destination_host(value: &str) -> bool {
 fn destination(value: &str) -> BridgeResult<(Option<String>, String)> {
     let value = value.trim();
     let (user, host) = if let Some((user, host)) = value.rsplit_once('@') {
-        if user.contains('@') || !super::ssh::safe_name(user) {
+        if user.contains('@') || !super::ssh::safe_ssh_user(user) {
             return Err("invalidConnectionDestination".into());
         }
         (Some(user.to_owned()), host)
@@ -314,12 +314,23 @@ mod tests {
             destination("student@192.168.10.24").unwrap(),
             (Some("student".into()), "192.168.10.24".into())
         );
+        assert_eq!(
+            destination(r"CONTOSO\alice@192.168.10.24").unwrap(),
+            (Some(r"CONTOSO\alice".into()), "192.168.10.24".into())
+        );
+        assert_eq!(
+            destination(r"corp.example\dev_01@[2001:db8::1]").unwrap(),
+            (Some(r"corp.example\dev_01".into()), "2001:db8::1".into())
+        );
         for invalid in [
             "",
             "bad host",
             "student@",
             "student;cmd@host",
             "a@b@host",
+            r"\alice@192.168.10.24",
+            r"CONTOSO\@192.168.10.24",
+            r"CONTOSO\TEAM\alice@192.168.10.24",
             "999.168.1.1",
             "192.168.1",
             "192.168.1.1:22",

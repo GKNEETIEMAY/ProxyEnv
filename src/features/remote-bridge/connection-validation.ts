@@ -23,13 +23,21 @@ export function hostInputValid(value: string): boolean {
     && /^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$/.test(label)
   ));
 }
+const sshSafeSegmentPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
+
+export function sshUserInputValid(value: string): boolean {
+  if (!value || value.length > 253) return false;
+  if (sshSafeSegmentPattern.test(value)) return true;
+  const parts = value.split("\\");
+  return parts.length === 2 && sshSafeSegmentPattern.test(parts[0]) && sshSafeSegmentPattern.test(parts[1]);
+}
 export function destinationInputValid(value: string): boolean {
   const destination = value.trim();
   if (!destination || destination.length > 320) return false;
   const parts = destination.split("@");
   if (parts.length > 2) return false;
   const hostInput = parts.length === 2 ? parts[1] : parts[0];
-  if (parts.length === 2 && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/.test(parts[0])) return false;
+  if (parts.length === 2 && !sshUserInputValid(parts[0])) return false;
   const bracketed = hostInput.startsWith("[") || hostInput.endsWith("]");
   if (bracketed) {
     return hostInput.startsWith("[") && hostInput.endsWith("]") && ipv6InputValid(hostInput.slice(1, -1));

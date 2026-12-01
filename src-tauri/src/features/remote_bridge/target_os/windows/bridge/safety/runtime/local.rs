@@ -2,6 +2,7 @@ use super::{Phase, Runtime, Task};
 pub(in super::super) mod ai;
 pub(in super::super) mod managed;
 use crate::features::remote_bridge::{
+    authenticated_relay::RelayClose,
     target_os::windows_bridge::safety::{
         frozen::{FrozenProfile, HostTrustEvidence},
         frozen_resources::{FrozenResources, PendingCleanup},
@@ -69,6 +70,7 @@ pub(in super::super) struct Shutdown {
     pub process: Option<CloseReport>,
     pub terminal: Option<CloseReport>,
     pub ai: WindowsAiState,
+    pub ai_close: Option<RelayClose>,
     pub pending: Vec<PendingCleanup>,
     pub setup_error: Option<io::Error>,
 }
@@ -170,6 +172,7 @@ impl LocalResources {
             process: processes[0].or(processes[1]),
             terminal: processes[1],
             ai: WindowsAiState::NotEnabled,
+            ai_close: None,
             pending,
             setup_error,
         }
@@ -610,7 +613,7 @@ impl<'p, 'review> LocalRuntime<'p, 'review> {
         } else {
             deadline
         };
-        let ai = self.ai.close(
+        let (ai, ai_close) = self.ai.close(
             if matches!(end, End::Cancelled | End::ApplicationExit) {
                 WindowsAiState::Closed
             } else {
@@ -625,6 +628,7 @@ impl<'p, 'review> LocalRuntime<'p, 'review> {
         self.runtime.close(task, |owned| {
             let mut report = owned.unwrap_or(staged).close(end, deadline, pending, error);
             report.ai = ai;
+            report.ai_close = ai_close;
             if ai == WindowsAiState::CleanupIncomplete && report.completion == Completion::Complete
             {
                 report.completion = Completion::Partial;

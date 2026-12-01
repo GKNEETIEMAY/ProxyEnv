@@ -351,7 +351,7 @@ fn target_authority(target: &super::RemoteTarget) -> BridgeResult<String> {
         || target
             .user
             .as_deref()
-            .is_some_and(|user| !ssh::safe_name(user) || user == "root")
+            .is_some_and(|user| !ssh::safe_ssh_user(user) || user.eq_ignore_ascii_case("root"))
         || target.port == Some(0)
     {
         return Err("invalidTarget".into());
@@ -595,6 +595,36 @@ mod tests {
             "Code - Insiders.exe"
         )));
         assert!(!is_vscode_process_name(std::ffi::OsStr::new("Cursor.exe")));
+    }
+
+    #[test]
+    fn direct_target_authority_supports_domain_accounts_and_rejects_malformed_users() {
+        let mut target = super::super::RemoteTarget {
+            id: "manual|fixed".into(),
+            display_name: "WinLab".into(),
+            source: super::super::RemoteTargetSource::Manual,
+            source_label: "Manual".into(),
+            config_path: String::new(),
+            ssh_alias: None,
+            host: Some("192.168.10.24".into()),
+            user: Some(r"CONTOSO\alice".into()),
+            port: Some(22),
+            identity_file: None,
+            authentication_method: super::super::SshAuthMethod::Password,
+            available: true,
+            compatibility: super::super::RemoteTargetCompatibility::Compatible,
+            unavailable_reason: None,
+            can_open_vscode: true,
+            can_open_mobaxterm: false,
+        };
+        let authority = target_authority(&target).unwrap();
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&hex::decode(authority).unwrap()).unwrap();
+        assert_eq!(decoded["hostName"], "192.168.10.24");
+        assert_eq!(decoded["user"], r"CONTOSO\alice");
+        assert_eq!(decoded["port"], 22);
+        target.user = Some(r"CONTOSO\TEAM\alice".into());
+        assert_eq!(target_authority(&target), Err("invalidTarget".into()));
     }
 
     #[test]

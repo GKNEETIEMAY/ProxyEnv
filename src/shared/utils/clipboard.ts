@@ -10,8 +10,9 @@ export async function copyText(value: string): Promise<void> {
     fallback.style.opacity = "0";
     fallback.style.pointerEvents = "none";
     const previousFocus = document.activeElement;
-    // Nodes outside a modal dialog are inert and cannot be selected for fallback copying.
-    (document.querySelector("dialog[open]") ?? document.body).appendChild(fallback);
+    // Nodes outside the topmost modal dialog are inert and cannot be selected for fallback copying.
+    const openDialogs = document.querySelectorAll("dialog[open]");
+    (openDialogs[openDialogs.length - 1] ?? document.querySelector("dialog[open]") ?? document.body).appendChild(fallback);
     try {
       fallback.select();
       if (!document.execCommand("copy")) throw new Error("clipboard permission denied");

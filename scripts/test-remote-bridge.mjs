@@ -1993,6 +1993,91 @@ test("remote target paths reuse the Windows extended-path display cleanup",async
   assert.match(page,/withoutWindowsExtendedPathPrefix\(activeTarget\.configPath\)/);
 });
 
+test("Windows connection info assistant keeps PowerShell query strictly read-only and localized across four locales", async () => {
+  const helperSource = readFileSync("src/features/remote-bridge/windows-connection-help.ts", "utf8");
+  const helperCompiled = ts.transpileModule(helperSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { WINDOWS_CONNECTION_QUERY_COMMAND, WINDOWS_SSH_ADDRESS_EXAMPLES } = await import(
+    `data:text/javascript;base64,${Buffer.from(helperCompiled).toString("base64")}`
+  );
+  for (const required of [
+    "$env:COMPUTERNAME",
+    "whoami",
+    "$env:USERNAME",
+    "Get-Service -Name sshd",
+    "Get-NetIPAddress -AddressFamily IPv4",
+    "-notlike '127.*'",
+    "-notlike '169.254.*'",
+    "DefaultSSHPort    : 22",
+    "local IP != remotely reachable",
+  ]) {
+    assert.ok(WINDOWS_CONNECTION_QUERY_COMMAND.includes(required), `missing ${required}`);
+  }
+  for (const forbidden of [
+    "New-LocalUser",
+    "Set-LocalUser",
+    "net user",
+    "Add-WindowsCapability",
+    "Start-Service",
+    "Set-Service",
+    "Set-NetFirewall",
+    "New-NetFirewall",
+    "netsh",
+    "Invoke-WebRequest",
+    "Invoke-RestMethod",
+    "curl ",
+    "Out-File",
+    "Set-Content",
+    "Set-ItemProperty",
+    "Get-Credential",
+    "ConvertFrom-SecureString",
+  ]) {
+    assert.ok(!WINDOWS_CONNECTION_QUERY_COMMAND.toLowerCase().includes(forbidden.toLowerCase()), `forbidden ${forbidden}`);
+  }
+  assert.equal(WINDOWS_SSH_ADDRESS_EXAMPLES.localAccount, "alice@192.168.1.24");
+  assert.equal(WINDOWS_SSH_ADDRESS_EXAMPLES.domainAccount, "CONTOSO\\alice@192.168.10.50");
+
+  const page = readFileSync("src/features/remote-bridge/components/RemoteBridgePage.vue", "utf8");
+  const dialog = page.slice(page.indexOf('<dialog ref="connectionDialog"'), page.indexOf('<dialog ref="removeConnectionDialog"'));
+  assert.match(dialog, /class="text-action remote-connection-help-trigger"[^>]*@click="connectionHelpDialog\?\.open\(\)">\{\{ copy\.rbWinConnHelpTrigger \}\}<\/button>/);
+  assert.match(page, /<WindowsConnectionHelpDialog ref="connectionHelpDialog" :copy="copy" \/>/);
+
+  const clipboardSource = readFileSync("src/shared/utils/clipboard.ts", "utf8");
+  assert.match(clipboardSource, /querySelectorAll\("dialog\[open\]"\)/);
+
+  const localeSource = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
+  const localeCompiled = ts.transpileModule(localeSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { remoteBridgeMessages } = await import(`data:text/javascript;base64,${Buffer.from(localeCompiled).toString("base64")}`);
+  assert.equal(remoteBridgeMessages["zh-CN"].rbWinConnHelpTrigger, "如何获取连接信息？");
+  const helpKeys = [
+    "rbWinConnHelpTrigger",
+    "rbWinConnHelpTitle",
+    "rbWinConnHelpIntro",
+    "rbWinConnHelpWhereTitle",
+    "rbWinConnHelpWhereBody",
+    "rbWinConnHelpCommandTitle",
+    "rbWinConnHelpCopyCommand",
+    "rbWinConnHelpCopyError",
+    "rbWinConnHelpReadTitle",
+    "rbWinConnHelpStepUser",
+    "rbWinConnHelpStepIp",
+    "rbWinConnHelpStepSshd",
+    "rbWinConnHelpStepFill",
+    "rbWinConnHelpExamplesLabel",
+    "rbWinConnHelpAuthTitle",
+    "rbWinConnHelpAuthPassword",
+    "rbWinConnHelpAuthPin",
+    "rbWinConnHelpAuthKey",
+    "rbWinConnHelpAuthMsa",
+    "rbWinConnHelpAuthDomain",
+    "rbWinConnHelpAuthPasswordless",
+  ];
+  for (const key of helpKeys) {
+    const values = Object.values(remoteBridgeMessages).map((copy) => copy[key]);
+    assert.ok(values.every((value) => typeof value === "string" && value.trim().length > 0), `empty ${key}`);
+    assert.equal(new Set(values).size, 4, `untranslated ${key}`);
+  }
+});
+
 test("failed atomic replace rolls back and preserves a usable recovery journal",{skip:!available || !python},()=>{
   const f=fixture();try {
     assert.equal(f.run("apply").configured,true);
