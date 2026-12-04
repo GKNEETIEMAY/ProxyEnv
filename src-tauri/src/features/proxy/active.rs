@@ -58,6 +58,26 @@ impl ActiveProxyContext {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ObservationFreshness {
+    #[default]
+    Historical,
+    Current,
+    ScanFailed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyObservation {
+    pub context: ActiveProxyContext,
+    pub freshness: ObservationFreshness,
+}
+
+impl ProxyObservation {
+    pub fn is_current(&self) -> bool {
+        self.freshness == ObservationFreshness::Current
+    }
+}
+
 #[derive(Default)]
 struct ActiveProxyStore {
     context: ActiveProxyContext,
@@ -65,6 +85,8 @@ struct ActiveProxyStore {
     selection_epoch: u64,
     next_scan_seq: u64,
     applied_scan_seq: u64,
+    last_scan_outcome_seq: u64,
+    observation_freshness: ObservationFreshness,
 }
 
 impl ActiveProxyStore {
@@ -80,6 +102,7 @@ impl ActiveProxyStore {
 
     fn select(&mut self, candidate: ProxyCandidate, source: SelectionSource) {
         self.selection_epoch += 1;
+        self.observation_freshness = ObservationFreshness::Current;
         self.context = ActiveProxyContext {
             selected_candidate_id: Some(candidate.id.clone()),
             available: usable(&candidate),
@@ -207,8 +230,23 @@ impl ActiveProxyStore {
             return false;
         }
         self.applied_scan_seq = scan_seq;
+        if scan_seq > self.last_scan_outcome_seq {
+            self.last_scan_outcome_seq = scan_seq;
+        }
+        self.observation_freshness = ObservationFreshness::Current;
         self.reconcile_with_guard(candidates, manual, locked_by_active_usage);
         true
+    }
+
+    /// Marks the retained observation stale after a discovery failure while keeping
+    /// the last snapshot readable for diagnostics. An older failed scan cannot
+    /// downgrade a newer successful scan or explicit user selection.
+    fn record_scan_failure(&mut self, started_selection_epoch: u64, scan_seq: u64) {
+        if self.selection_epoch == started_selection_epoch && scan_seq > self.last_scan_outcome_seq
+        {
+            self.last_scan_outcome_seq = scan_seq;
+            self.observation_freshness = ObservationFreshness::ScanFailed;
+        }
     }
 
     fn status(&self, selected: &[ProxyVariable]) -> Result<ProxyEnvironmentStatus> {
@@ -369,8 +407,17 @@ where
         store.begin_scan()
     };
 
-    // Propagate discovery errors without mutating existing candidates or active selection.
-    let candidates = detect()?;
+    // Record scan failure so callers never mistake a retained historical snapshot
+    // for a fresh live observation, while preserving candidates/context for diagnostics.
+    let candidates = match detect() {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            if let Ok(mut store) = store_lock.lock() {
+                store.record_scan_failure(started_selection_epoch, scan_seq);
+            }
+            return Err(error);
+        }
+    };
     let manual = manual_candidate.map(|mut candidate| {
         candidate.listening = inspect(&endpoint(&candidate))
             .is_ok_and(|inspection| inspection.listening && inspection.protocol_matches);
@@ -413,6 +460,35 @@ fn with_store<T>(operation: impl FnOnce(&mut ActiveProxyStore) -> Result<T>) -> 
 /// A report may read the latest observation, but must never trigger discovery or probes.
 pub fn snapshot() -> Result<ActiveProxyContext> {
     with_snapshot(|store| Ok(store.context.clone()))
+}
+
+/// Returns the retained context along with whether it reflects the latest live scan.
+pub fn observation() -> Result<ProxyObservation> {
+    with_snapshot(|store| {
+        Ok(ProxyObservation {
+            context: store.context.clone(),
+            freshness: store.observation_freshness,
+        })
+    })
+}
+
+/// Returns the active proxy context only when the latest observation is current.
+/// Historical snapshots and post-failure snapshots are rejected for recovery/connect use.
+pub fn verified_snapshot() -> Result<ActiveProxyContext> {
+    let obs = observation()?;
+    if !obs.is_current() {
+        return Err(ProxyEnvError::Detection(
+            "active proxy observation is stale or last scan failed".into(),
+        ));
+    }
+    Ok(obs.context)
+}
+
+/// Runs a live proxy discovery outside the Store lock and returns a verified context
+/// only if discovery succeeds.
+pub fn refresh_and_verify() -> Result<ActiveProxyContext> {
+    refresh_store()?;
+    verified_snapshot()
 }
 
 pub fn snapshot_status(selected: &[ProxyVariable]) -> Result<ProxyEnvironmentStatus> {
@@ -497,7 +573,15 @@ where
     if !inspection.listening || !inspection.protocol_matches {
         return Err(ProxyEnvError::ActiveProxyMissing);
     }
-    let fresh_candidates = detect_fresh()?;
+    let fresh_candidates = match detect_fresh() {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            if let Ok(mut store) = store_lock.lock() {
+                store.record_scan_failure(started_selection_epoch, tx_scan_seq);
+            }
+            return Err(error);
+        }
+    };
     let verified = verify_target_candidate_in_scan(&candidate, &fresh_candidates)?;
 
     let mut store = store_lock
@@ -1278,5 +1362,80 @@ mod tests {
             "apply_env must not run when newer scan removed candidate"
         );
         assert!(matches!(err, ProxyEnvError::ActiveProxyMissing));
+    }
+
+    #[test]
+    fn scan_failure_marks_observation_stale_while_preserving_diagnostic_snapshot_and_ordering() {
+        let lock = Mutex::new(ActiveProxyStore::default());
+        assert_eq!(
+            lock.lock().unwrap().observation_freshness,
+            ObservationFreshness::Historical
+        );
+
+        let clash = {
+            let mut c = candidate(7897, 10);
+            c.client_name = Some("Clash Verge Rev".into());
+            c.client_identity = Some("client:clash-verge-rev:1111".into());
+            c.instance_id = Some("10:100".into());
+            c
+        };
+        refresh_store_with(
+            &lock,
+            || Ok(vec![clash.clone()]),
+            |_| unreachable!(),
+            || false,
+        )
+        .unwrap();
+        {
+            let store = lock.lock().unwrap();
+            assert_eq!(store.observation_freshness, ObservationFreshness::Current);
+            assert!(store.context.available);
+        }
+
+        // Subsequent discovery failure marks observation ScanFailed while keeping retained snapshot.
+        let err = refresh_store_with(
+            &lock,
+            || {
+                Err(ProxyEnvError::Detection(
+                    "listener enumeration failed".into(),
+                ))
+            },
+            |_| unreachable!(),
+            || false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProxyEnvError::Detection(_)));
+        {
+            let store = lock.lock().unwrap();
+            assert_eq!(
+                store.observation_freshness,
+                ObservationFreshness::ScanFailed
+            );
+            assert_eq!(
+                store.context.candidate.as_ref().map(|c| c.port),
+                Some(7897),
+                "retained historical snapshot must remain available for diagnostics"
+            );
+        }
+
+        // Older scan failure finishing after a newer successful scan must NOT downgrade Current.
+        let (epoch_old, seq_old, _) = lock.lock().unwrap().begin_scan();
+        refresh_store_with(
+            &lock,
+            || Ok(vec![clash.clone()]),
+            |_| unreachable!(),
+            || false,
+        )
+        .unwrap();
+        {
+            let mut store = lock.lock().unwrap();
+            assert_eq!(store.observation_freshness, ObservationFreshness::Current);
+            store.record_scan_failure(epoch_old, seq_old);
+            assert_eq!(
+                store.observation_freshness,
+                ObservationFreshness::Current,
+                "stale older scan failure must not overwrite newer Current observation"
+            );
+        }
     }
 }
