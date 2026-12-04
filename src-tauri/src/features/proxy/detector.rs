@@ -109,11 +109,52 @@ const CLIENTS: &[ClientRule] = &[
     },
 ];
 
-fn client_identity_key(rule: &ClientRule) -> String {
-    format!(
-        "client:{}",
-        rule.name.to_ascii_lowercase().replace([' ', '.'], "-")
-    )
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn normalized_dir_hash(path: Option<&Path>) -> Option<String> {
+    let dir = path.and_then(|p| {
+        if p.extension().is_some() {
+            p.parent()
+        } else {
+            Some(p)
+        }
+    })?;
+    let normalized = dir
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{:016x}", fnv1a_64(trimmed.as_bytes())))
+}
+
+fn client_category_slug(rule: &ClientRule) -> String {
+    rule.name.to_ascii_lowercase().replace([' ', '.'], "-")
+}
+
+fn client_identity_key(rule: &ClientRule, install_path: Option<&Path>) -> String {
+    let slug = client_category_slug(rule);
+    match normalized_dir_hash(install_path) {
+        Some(hash) => format!("client:{slug}:{hash}"),
+        None => format!("client:{slug}:exclusive"),
+    }
+}
+
+struct ClientAttribution {
+    rule: &'static ClientRule,
+    /// Present only when backed by strong attribution (exclusive binary, parent chain,
+    /// install directory affinity, or path hint). Weak sole-frontend fallbacks leave this None
+    /// so UI category grouping works without authorizing automatic recovery.
+    trusted_identity: Option<String>,
 }
 
 fn dirs_related(core_dir: &Path, frontend_dir: &Path) -> bool {
@@ -131,10 +172,10 @@ fn dirs_related(core_dir: &Path, frontend_dir: &Path) -> bool {
             .any(|ancestor| ancestor == core_dir)
 }
 
-fn identify_by_parent_chain(
-    process: &processes::RunningProcess,
-    processes: &HashMap<u32, processes::RunningProcess>,
-) -> Option<&'static ClientRule> {
+fn identify_by_parent_chain<'a>(
+    process: &'a processes::RunningProcess,
+    processes: &'a HashMap<u32, processes::RunningProcess>,
+) -> Option<(&'static ClientRule, Option<&'a Path>)> {
     let core_name = process.name.as_str();
     let mut visited = HashSet::from([process.pid]);
     let mut cursor = process.parent_pid;
@@ -149,49 +190,53 @@ fn identify_by_parent_chain(
             rule.cores.contains(&core_name)
                 && (rule.frontends.contains(&parent_name) || rule.exclusive.contains(&parent_name))
         }) {
-            return Some(rule);
+            let install_path = parent.exe_path.as_deref().or(process.exe_path.as_deref());
+            return Some((rule, install_path));
         }
         cursor = parent.parent_pid;
     }
     None
 }
 
-fn identify_by_exe_directory(
-    process: &processes::RunningProcess,
-    processes: &HashMap<u32, processes::RunningProcess>,
-) -> Option<&'static ClientRule> {
+fn identify_by_exe_directory<'a>(
+    process: &'a processes::RunningProcess,
+    processes: &'a HashMap<u32, processes::RunningProcess>,
+) -> Option<(&'static ClientRule, Option<&'a Path>)> {
     let core_dir = process.exe_path.as_deref().and_then(Path::parent)?;
     let core_name = process.name.as_str();
-    let mut matched: Vec<&'static ClientRule> = Vec::new();
+    let mut matched: Vec<(&'static ClientRule, &'a Path)> = Vec::new();
     for rule in CLIENTS
         .iter()
         .filter(|rule| rule.cores.contains(&core_name))
     {
-        let same_install = processes.values().any(|other| {
-            other.pid != process.pid
-                && (rule.frontends.contains(&other.name.as_str())
-                    || rule.exclusive.contains(&other.name.as_str()))
-                && other
-                    .exe_path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .is_some_and(|dir| dirs_related(core_dir, dir))
-        });
-        if same_install {
-            matched.push(rule);
+        let related_dirs = processes
+            .values()
+            .filter(|other| {
+                other.pid != process.pid
+                    && (rule.frontends.contains(&other.name.as_str())
+                        || rule.exclusive.contains(&other.name.as_str()))
+            })
+            .filter_map(|other| other.exe_path.as_deref().and_then(Path::parent))
+            .filter(|dir| dirs_related(core_dir, dir))
+            .collect::<Vec<_>>();
+        if related_dirs.len() == 1 {
+            matched.push((rule, related_dirs[0]));
+        } else if related_dirs.len() > 1 {
+            // Multiple distinct installs in the same category are ambiguous.
+            return None;
         }
     }
     if matched.len() == 1 {
-        Some(matched[0])
+        Some((matched[0].0, Some(matched[0].1)))
     } else {
         None
     }
 }
 
-fn identify_by_path_hint(
-    process: &processes::RunningProcess,
+fn identify_by_path_hint<'a>(
+    process: &'a processes::RunningProcess,
     running_names: &HashSet<&str>,
-) -> Option<&'static ClientRule> {
+) -> Option<(&'static ClientRule, &'a Path)> {
     let path = process.exe_path.as_deref()?;
     let core_name = process.name.as_str();
     let segments = path
@@ -222,34 +267,59 @@ fn identify_by_path_hint(
         })
         .collect::<Vec<_>>();
     if matches.len() == 1 {
-        Some(matches[0])
+        Some((matches[0], path))
     } else {
         None
     }
 }
 
-fn identify_process(
+fn identify_process_attribution(
     process: Option<&processes::RunningProcess>,
     processes: &HashMap<u32, processes::RunningProcess>,
     running_names: &HashSet<&str>,
-) -> Option<&'static ClientRule> {
+) -> Option<ClientAttribution> {
     let process = process?;
     let process_name = process.name.as_str();
     if let Some(rule) = CLIENTS.iter().find(|rule| {
         rule.frontends.contains(&process_name) || rule.exclusive.contains(&process_name)
     }) {
-        return Some(rule);
+        return Some(ClientAttribution {
+            rule,
+            trusted_identity: Some(client_identity_key(rule, process.exe_path.as_deref())),
+        });
     }
-    if let Some(rule) = identify_by_parent_chain(process, processes) {
-        return Some(rule);
+    if let Some((rule, install_path)) = identify_by_parent_chain(process, processes) {
+        return Some(ClientAttribution {
+            rule,
+            trusted_identity: Some(client_identity_key(rule, install_path)),
+        });
     }
-    if let Some(rule) = identify_by_exe_directory(process, processes) {
-        return Some(rule);
+    if let Some((rule, install_path)) = identify_by_exe_directory(process, processes) {
+        return Some(ClientAttribution {
+            rule,
+            trusted_identity: Some(client_identity_key(rule, install_path)),
+        });
     }
-    if let Some(rule) = identify_by_path_hint(process, running_names) {
-        return Some(rule);
+    if let Some((rule, path)) = identify_by_path_hint(process, running_names) {
+        return Some(ClientAttribution {
+            rule,
+            trusted_identity: Some(client_identity_key(rule, Some(path))),
+        });
     }
-    identify(Some(process_name), running_names)
+    // Weak sole-frontend fallback: display category in UI, but do NOT issue trusted_identity.
+    identify(Some(process_name), running_names).map(|rule| ClientAttribution {
+        rule,
+        trusted_identity: None,
+    })
+}
+
+#[cfg(test)]
+fn identify_process(
+    process: Option<&processes::RunningProcess>,
+    processes: &HashMap<u32, processes::RunningProcess>,
+    running_names: &HashSet<&str>,
+) -> Option<&'static ClientRule> {
+    identify_process_attribution(process, processes, running_names).map(|attr| attr.rule)
 }
 
 fn identify(
@@ -308,16 +378,23 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
         .values()
         .map(|process| process.name.as_str())
         .collect::<HashSet<_>>();
-    let listeners = listeners::enumerate().unwrap_or_default();
-    let system_endpoint = system_proxy::read();
+    // Propagate listener enumeration failures so callers report stale/unknown state
+    // instead of misinterpreting a scan failure as "zero proxy clients running".
+    let listeners = listeners::enumerate()?;
+    let system_observation = system_proxy::observe();
+    let system_endpoint = system_observation.as_ref().map(|obs| &obs.endpoint);
+    let system_is_pac = system_observation
+        .as_ref()
+        .is_some_and(|obs| obs.kind == system_proxy::SystemProxyKind::PacScript);
     let mut candidates = Vec::new();
 
     for listener in &listeners {
-        let is_system = system_endpoint.as_ref().is_some_and(|endpoint| {
+        let is_system = system_endpoint.is_some_and(|endpoint| {
             matches_system_endpoint(&listener.host, listener.port, endpoint)
         });
         let process = owner(listener, &processes);
-        let client = identify_process(process, &processes, &running_names);
+        let attribution = identify_process_attribution(process, &processes, &running_names);
+        let client = attribution.as_ref().map(|attr| attr.rule);
         if !is_system && process.is_some_and(|process| is_frontend_only(process.name.as_str())) {
             continue;
         }
@@ -338,10 +415,15 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
         if !matches!(protocol, ProxyProtocol::Unknown) {
             source.push(DetectionSource::ProtocolProbe);
         }
-        let confidence = match (is_system, client.is_some()) {
-            (true, true) => Confidence::VeryHigh,
-            (true, false) | (false, true) => Confidence::High,
-            _ => Confidence::Medium,
+        let confidence = if is_system && system_is_pac && matches!(protocol, ProxyProtocol::Unknown)
+        {
+            Confidence::Low
+        } else {
+            match (is_system, client.is_some()) {
+                (true, true) => Confidence::VeryHigh,
+                (true, false) | (false, true) => Confidence::High,
+                _ => Confidence::Medium,
+            }
         };
         candidates.push(ProxyCandidate {
             id: format!(
@@ -353,7 +435,7 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
             ),
             client_name: Some(client.map_or("其他代理", |client| client.name).into()),
             icon_key: Some(client.map_or("generic-proxy", |client| client.icon).into()),
-            client_identity: client.map(client_identity_key),
+            client_identity: attribution.and_then(|attr| attr.trusted_identity),
             instance_id: process.map(|process| format!("{}:{}", process.pid, process.start_time)),
             process_name: process.map(|process| process.name.clone()),
             pid: process.map(|process| process.pid),
@@ -366,7 +448,9 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
         });
     }
 
-    if let Some(endpoint) = system_endpoint {
+    if let Some(obs) = system_observation {
+        let endpoint = obs.endpoint;
+        let is_pac = obs.kind == system_proxy::SystemProxyKind::PacScript;
         if !candidates
             .iter()
             .any(|candidate| matches_system_endpoint(&candidate.host, candidate.port, &endpoint))
@@ -379,16 +463,17 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
             };
             // Dual-stack IPv6 sockets ([::]:port) accept 127.0.0.1:port on Windows while
             // netstat2 reports them only under IPv6. Inherit ownership from a unique same-port
-            // listener so we do not create a phantom "Other proxy" group.
+            // listener only when the endpoint actually speaks a proxy protocol.
             let same_port = candidates
                 .iter()
                 .filter(|candidate| candidate.port == endpoint.port)
                 .collect::<Vec<_>>();
-            let dual_stack_peer = if same_port.len() == 1 {
-                Some(same_port[0].clone())
-            } else {
-                None
-            };
+            let dual_stack_peer =
+                if same_port.len() == 1 && !matches!(protocol, ProxyProtocol::Unknown) {
+                    Some(same_port[0].clone())
+                } else {
+                    None
+                };
 
             let (
                 client_name,
@@ -442,6 +527,14 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
                 source.push(DetectionSource::ProtocolProbe);
             }
 
+            let confidence = if is_pac && matches!(protocol, ProxyProtocol::Unknown) {
+                Confidence::Low
+            } else if identified {
+                Confidence::VeryHigh
+            } else {
+                Confidence::High
+            };
+
             candidates.push(ProxyCandidate {
                 id: if let Some(pid) = pid {
                     format!("{}:{}:{}:{:?}", endpoint.host, endpoint.port, pid, protocol)
@@ -458,11 +551,7 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
                 port: endpoint.port,
                 protocol,
                 source,
-                confidence: if identified {
-                    Confidence::VeryHigh
-                } else {
-                    Confidence::High
-                },
+                confidence,
                 listening,
             });
         }
@@ -713,14 +802,21 @@ mod tests {
             .collect::<HashSet<_>>();
 
         // Parent chain disambiguates even when both Clash Verge and v2rayN run.
-        let by_parent = identify_process(Some(&child_mihomo), &processes, &running).unwrap();
-        assert_eq!(by_parent.name, "Clash Verge Rev");
-        assert_eq!(client_identity_key(by_parent), "client:clash-verge-rev");
+        let by_parent =
+            identify_process_attribution(Some(&child_mihomo), &processes, &running).unwrap();
+        assert_eq!(by_parent.rule.name, "Clash Verge Rev");
+        assert!(by_parent
+            .trusted_identity
+            .as_deref()
+            .is_some_and(|id| id.starts_with("client:clash-verge-rev:")));
 
         // Directory affinity disambiguates when parent is detached.
-        let by_dir = identify_process(Some(&dir_mihomo), &processes, &running).unwrap();
-        assert_eq!(by_dir.name, "v2rayN");
-        assert_eq!(client_identity_key(by_dir), "client:v2rayn");
+        let by_dir = identify_process_attribution(Some(&dir_mihomo), &processes, &running).unwrap();
+        assert_eq!(by_dir.rule.name, "v2rayN");
+        assert!(by_dir
+            .trusted_identity
+            .as_deref()
+            .is_some_and(|id| id.starts_with("client:v2rayn:")));
 
         // Shared core without parent or directory affinity stays ambiguous (None).
         assert!(identify_process(Some(&ambiguous_mihomo), &processes, &running).is_none());
@@ -735,7 +831,39 @@ mod tests {
                 r"C:\Users\Dev\AppData\Roaming\v2rayN\bin\mihomo\mihomo.exe",
             )),
         };
-        let by_path_hint = identify_process(Some(&appdata_v2rayn), &processes, &running).unwrap();
-        assert_eq!(by_path_hint.name, "v2rayN");
+        let by_path_hint =
+            identify_process_attribution(Some(&appdata_v2rayn), &processes, &running).unwrap();
+        assert_eq!(by_path_hint.rule.name, "v2rayN");
+        // Two different install directories of the same client category get distinct identities.
+        assert_ne!(by_dir.trusted_identity, by_path_hint.trusted_identity);
+
+        // Weak sole-frontend fallback displays the category in UI but does NOT grant trusted_identity.
+        let mut solo_processes = HashMap::new();
+        solo_processes.insert(
+            20,
+            processes::RunningProcess {
+                pid: 20,
+                name: "v2rayn.exe".into(),
+                start_time: 101,
+                parent_pid: None,
+                exe_path: Some(PathBuf::from(r"C:\Apps\v2rayN\v2rayN.exe")),
+            },
+        );
+        let detached_solo = processes::RunningProcess {
+            pid: 40,
+            name: "mihomo.exe".into(),
+            start_time: 106,
+            parent_pid: Some(999),
+            exe_path: Some(PathBuf::from(r"C:\Standalone\mihomo.exe")),
+        };
+        solo_processes.insert(40, detached_solo.clone());
+        let solo_names = solo_processes
+            .values()
+            .map(|p| p.name.as_str())
+            .collect::<HashSet<_>>();
+        let weak = identify_process_attribution(Some(&detached_solo), &solo_processes, &solo_names)
+            .unwrap();
+        assert_eq!(weak.rule.name, "v2rayN");
+        assert!(weak.trusted_identity.is_none());
     }
 }

@@ -62,12 +62,24 @@ impl ActiveProxyContext {
 struct ActiveProxyStore {
     context: ActiveProxyContext,
     candidates: Vec<ProxyCandidate>,
-    scan_epoch: u64,
+    selection_epoch: u64,
+    next_scan_seq: u64,
+    applied_scan_seq: u64,
 }
 
 impl ActiveProxyStore {
+    fn begin_scan(&mut self) -> (u64, u64, Option<ProxyCandidate>) {
+        self.next_scan_seq += 1;
+        let manual = if self.context.selection_source == SelectionSource::Manual {
+            self.context.candidate.clone()
+        } else {
+            None
+        };
+        (self.selection_epoch, self.next_scan_seq, manual)
+    }
+
     fn select(&mut self, candidate: ProxyCandidate, source: SelectionSource) {
-        self.scan_epoch += 1;
+        self.selection_epoch += 1;
         self.context = ActiveProxyContext {
             selected_candidate_id: Some(candidate.id.clone()),
             available: usable(&candidate),
@@ -92,6 +104,7 @@ impl ActiveProxyStore {
     ) {
         self.candidates = candidates;
         if let Some(previous) = self.context.candidate.clone() {
+            let mut ambiguous_multi_instance = false;
             let current = if self.context.selection_source == SelectionSource::Manual {
                 manual.as_ref()
             } else {
@@ -99,9 +112,24 @@ impl ActiveProxyStore {
                     .iter()
                     .find(|candidate| same_identity(&previous, candidate))
                     .or_else(|| {
-                        self.candidates
+                        let restarted = self
+                            .candidates
                             .iter()
-                            .find(|candidate| same_restarted_client(&previous, candidate))
+                            .filter(|candidate| same_restarted_client(&previous, candidate))
+                            .collect::<Vec<_>>();
+                        if restarted.len() > 1 {
+                            ambiguous_multi_instance = true;
+                            return None;
+                        }
+                        if let Some(prev_id) = effective_client_identity(&previous) {
+                            let distinct_instances =
+                                distinct_running_instances_for(&self.candidates, prev_id);
+                            if distinct_instances > 1 {
+                                ambiguous_multi_instance = true;
+                                return None;
+                            }
+                        }
+                        restarted.into_iter().next()
                     })
             };
             if let Some(candidate) = current.filter(|candidate| usable(candidate)).cloned() {
@@ -123,6 +151,7 @@ impl ActiveProxyStore {
                 self.context.selection_source,
                 SelectionSource::Auto | SelectionSource::SystemProxy
             ) && !locked_by_active_usage
+                && !ambiguous_multi_instance
             {
                 if let Some(replacement) = self
                     .candidates
@@ -143,12 +172,13 @@ impl ActiveProxyStore {
             if let Some(candidate) = self.context.candidate.as_mut() {
                 candidate.listening = false;
             }
-            let (recovery_candidate, recovery_reason) =
-                if self.context.selection_source == SelectionSource::Manual {
-                    (None, Some(ProxyRecoveryReason::ClientStopped))
-                } else {
-                    compute_recovery_hint(&previous, &self.candidates)
-                };
+            let (recovery_candidate, recovery_reason) = if ambiguous_multi_instance {
+                (None, Some(ProxyRecoveryReason::AmbiguousCandidates))
+            } else if self.context.selection_source == SelectionSource::Manual {
+                (None, Some(ProxyRecoveryReason::ClientStopped))
+            } else {
+                compute_recovery_hint(&previous, &self.candidates)
+            };
             self.context.recovery_candidate = recovery_candidate;
             self.context.recovery_reason = recovery_reason;
             return;
@@ -167,14 +197,16 @@ impl ActiveProxyStore {
 
     fn apply_scan_if_current(
         &mut self,
-        started_epoch: u64,
+        started_selection_epoch: u64,
+        scan_seq: u64,
         candidates: Vec<ProxyCandidate>,
         manual: Option<ProxyCandidate>,
         locked_by_active_usage: bool,
     ) -> bool {
-        if self.scan_epoch != started_epoch {
+        if self.selection_epoch != started_selection_epoch || scan_seq <= self.applied_scan_seq {
             return false;
         }
+        self.applied_scan_seq = scan_seq;
         self.reconcile_with_guard(candidates, manual, locked_by_active_usage);
         true
     }
@@ -199,23 +231,27 @@ fn auto_selection_source(candidate: &ProxyCandidate) -> SelectionSource {
     }
 }
 
-fn effective_client_identity(candidate: &ProxyCandidate) -> Option<String> {
-    if let Some(identity) = candidate
+fn effective_client_identity(candidate: &ProxyCandidate) -> Option<&str> {
+    candidate
         .client_identity
         .as_deref()
         .filter(|value| !value.is_empty())
-    {
-        return Some(identity.to_owned());
+}
+
+fn distinct_running_instances_for(candidates: &[ProxyCandidate], client_identity: &str) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for candidate in candidates.iter().filter(|candidate| {
+        usable(candidate) && effective_client_identity(candidate) == Some(client_identity)
+    }) {
+        if let Some(instance) = candidate.instance_id.as_deref() {
+            seen.insert(instance.to_owned());
+        } else if let Some(pid) = candidate.pid {
+            seen.insert(format!("pid:{pid}"));
+        } else {
+            seen.insert(format!("id:{}", candidate.id));
+        }
     }
-    let icon = candidate
-        .icon_key
-        .as_deref()
-        .filter(|key| !key.is_empty() && *key != "generic-proxy")?;
-    let name = candidate
-        .client_name
-        .as_deref()
-        .filter(|value| !value.is_empty())?;
-    Some(format!("legacy:{icon}:{name}"))
+    seen.len()
 }
 
 fn compute_recovery_hint(
@@ -226,9 +262,7 @@ fn compute_recovery_hint(
         let matches = candidates
             .iter()
             .filter(|candidate| {
-                usable(candidate)
-                    && effective_client_identity(candidate).as_deref()
-                        == Some(prev_identity.as_str())
+                usable(candidate) && effective_client_identity(candidate) == Some(prev_identity)
             })
             .collect::<Vec<_>>();
         return match matches.len() {
@@ -273,11 +307,12 @@ fn same_identity(previous: &ProxyCandidate, current: &ProxyCandidate) -> bool {
         && previous.pid == current.pid
         && previous.process_name == current.process_name
         && previous.instance_id == current.instance_id
+        && previous.client_identity == current.client_identity
 }
 
 fn same_restarted_client(previous: &ProxyCandidate, current: &ProxyCandidate) -> bool {
-    // A known client can restart or update its core without changing the selected endpoint.
-    // Never recover by port alone, never cross clients, and never guess on ambiguous shared cores.
+    // A known client with proven attribution can restart or update its core without
+    // changing the selected endpoint. Never recover by category name, icon, PID, or port alone.
     let Some(prev_identity) = effective_client_identity(previous) else {
         return false;
     };
@@ -316,32 +351,58 @@ fn is_active_proxy_in_use() -> bool {
         || crate::features::remote_bridge::has_active_proxy_bridge()
 }
 
-/// Runs process/listener discovery and probes outside the store mutex, then applies
-/// the observation only if no newer explicit selection occurred while scanning.
-fn refresh_store() -> Result<()> {
-    let (started_epoch, manual_candidate) = with_snapshot(|store| {
-        let manual = if store.context.selection_source == SelectionSource::Manual {
-            store.context.candidate.clone()
-        } else {
-            None
-        };
-        Ok((store.scan_epoch, manual))
-    })?;
-
-    let Ok(candidates) = super::detect() else {
-        return Ok(());
+fn refresh_store_with<FDetect, FInspect, FInUse>(
+    store_lock: &Mutex<ActiveProxyStore>,
+    detect: FDetect,
+    inspect: FInspect,
+    in_use: FInUse,
+) -> Result<()>
+where
+    FDetect: FnOnce() -> Result<Vec<ProxyCandidate>>,
+    FInspect: FnOnce(&ProxyEndpoint) -> Result<super::ProxyEndpointInspection>,
+    FInUse: FnOnce() -> bool,
+{
+    let (started_selection_epoch, scan_seq, manual_candidate) = {
+        let mut store = store_lock
+            .lock()
+            .map_err(|_| ProxyEnvError::Detection("active proxy state is unavailable".into()))?;
+        store.begin_scan()
     };
+
+    // Propagate discovery errors without mutating existing candidates or active selection.
+    let candidates = detect()?;
     let manual = manual_candidate.map(|mut candidate| {
-        candidate.listening = super::inspect_endpoint(&endpoint(&candidate))
+        candidate.listening = inspect(&endpoint(&candidate))
             .is_ok_and(|inspection| inspection.listening && inspection.protocol_matches);
         candidate
     });
-    let locked_by_active_usage = is_active_proxy_in_use();
+    let locked_by_active_usage = in_use();
 
-    with_snapshot(|store| {
-        store.apply_scan_if_current(started_epoch, candidates, manual, locked_by_active_usage);
-        Ok(())
-    })
+    let mut store = store_lock
+        .lock()
+        .map_err(|_| ProxyEnvError::Detection("active proxy state is unavailable".into()))?;
+    store.apply_scan_if_current(
+        started_selection_epoch,
+        scan_seq,
+        candidates,
+        manual,
+        locked_by_active_usage,
+    );
+    Ok(())
+}
+
+/// Runs process/listener discovery and probes outside the store mutex, then applies
+/// the observation only if no newer explicit selection or newer scan committed first.
+/// Discovery failures are propagated so callers mark observations stale instead of
+/// treating a scan error as "no proxy clients running".
+fn refresh_store() -> Result<()> {
+    let store_lock = STORE.get_or_init(|| Mutex::new(ActiveProxyStore::default()));
+    refresh_store_with(
+        store_lock,
+        super::detect,
+        super::inspect_endpoint,
+        is_active_proxy_in_use,
+    )
 }
 
 fn with_store<T>(operation: impl FnOnce(&mut ActiveProxyStore) -> Result<T>) -> Result<T> {
@@ -379,45 +440,106 @@ pub fn select(candidate_id: &str, selected: &[ProxyVariable]) -> Result<ProxyEnv
     })
 }
 
-/// Atomically verifies the target candidate is live, applies environment variables
-/// (with snapshot + rollback inside EnvironmentManager), and commits the selection.
+fn verify_target_candidate_in_scan(
+    target: &ProxyCandidate,
+    fresh_candidates: &[ProxyCandidate],
+) -> Result<ProxyCandidate> {
+    if let Some(matched) = fresh_candidates
+        .iter()
+        .find(|candidate| same_identity(target, candidate) && usable(candidate))
+    {
+        return Ok(matched.clone());
+    }
+    // Check whether the endpoint is now owned by another instance or client.
+    let endpoint_occupied_by_other = fresh_candidates.iter().any(|candidate| {
+        candidate.host == target.host && candidate.port == target.port && candidate.listening
+    });
+    if endpoint_occupied_by_other {
+        Err(ProxyEnvError::ActiveProxyChanged)
+    } else {
+        Err(ProxyEnvError::ActiveProxyMissing)
+    }
+}
+
+fn select_and_apply_with<FInspect, FDetect, FApply>(
+    store_lock: &Mutex<ActiveProxyStore>,
+    candidate_id: &str,
+    expected_revision: Option<u64>,
+    inspect: FInspect,
+    detect_fresh: FDetect,
+    apply_env: FApply,
+) -> Result<ProxyCandidate>
+where
+    FInspect: FnOnce(&ProxyEndpoint) -> Result<super::ProxyEndpointInspection>,
+    FDetect: FnOnce() -> Result<Vec<ProxyCandidate>>,
+    FApply: FnOnce(&ProxyCandidate) -> Result<()>,
+{
+    let (started_selection_epoch, candidate) = {
+        let store = store_lock
+            .lock()
+            .map_err(|_| ProxyEnvError::Detection("active proxy state is unavailable".into()))?;
+        if expected_revision.is_some_and(|revision| revision != store.context.revision) {
+            return Err(ProxyEnvError::ActiveProxyChanged);
+        }
+        let target = store
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == candidate_id && usable(candidate))
+            .cloned()
+            .ok_or(ProxyEnvError::ActiveProxyMissing)?;
+        (store.selection_epoch, target)
+    };
+
+    // Re-verify live endpoint protocol AND process/client ownership outside the store lock
+    // immediately prior to mutating user environment variables.
+    let inspection = inspect(&endpoint(&candidate))?;
+    if !inspection.listening || !inspection.protocol_matches {
+        return Err(ProxyEnvError::ActiveProxyMissing);
+    }
+    let fresh_candidates = detect_fresh()?;
+    let verified = verify_target_candidate_in_scan(&candidate, &fresh_candidates)?;
+
+    let mut store = store_lock
+        .lock()
+        .map_err(|_| ProxyEnvError::Detection("active proxy state is unavailable".into()))?;
+    if store.selection_epoch != started_selection_epoch
+        || expected_revision.is_some_and(|revision| revision != store.context.revision)
+    {
+        return Err(ProxyEnvError::ActiveProxyChanged);
+    }
+    apply_env(&verified)?;
+    store.candidates = fresh_candidates;
+    store.select(verified.clone(), SelectionSource::User);
+    Ok(verified)
+}
+
+/// Atomically verifies the target candidate's live protocol and process/client identity,
+/// applies environment variables (with snapshot + rollback inside EnvironmentManager),
+/// and commits the selection.
 pub fn select_and_apply(
     candidate_id: &str,
     expected_revision: Option<u64>,
     selected: &[ProxyVariable],
 ) -> Result<ProxyEnvironmentStatus> {
     refresh_store()?;
-    let candidate = with_snapshot(|store| {
-        if expected_revision.is_some_and(|revision| revision != store.context.revision) {
-            return Err(ProxyEnvError::ActiveProxyChanged);
-        }
-        store
-            .candidates
-            .iter()
-            .find(|candidate| candidate.id == candidate_id && usable(candidate))
-            .cloned()
-            .ok_or(ProxyEnvError::ActiveProxyMissing)
-    })?;
-
-    // Re-verify endpoint liveness outside the store lock before mutating user env.
-    let inspection = super::inspect_endpoint(&endpoint(&candidate))?;
-    if !inspection.listening || !inspection.protocol_matches {
-        return Err(ProxyEnvError::ActiveProxyMissing);
-    }
-
-    with_snapshot(|store| {
-        if expected_revision.is_some_and(|revision| revision != store.context.revision) {
-            return Err(ProxyEnvError::ActiveProxyChanged);
-        }
-        ProxyEnvironmentService::sync(
-            &candidate.host,
-            candidate.port,
-            candidate.protocol,
-            selected,
-        )?;
-        store.select(candidate, SelectionSource::User);
-        store.status(selected)
-    })
+    let store_lock = STORE.get_or_init(|| Mutex::new(ActiveProxyStore::default()));
+    select_and_apply_with(
+        store_lock,
+        candidate_id,
+        expected_revision,
+        super::inspect_endpoint,
+        super::detect,
+        |candidate| {
+            ProxyEnvironmentService::sync(
+                &candidate.host,
+                candidate.port,
+                candidate.protocol,
+                selected,
+            )
+            .map(|_| ())
+        },
+    )?;
+    with_snapshot(|store| store.status(selected))
 }
 
 /// Selection and a synchronous operation are serialized, so a write/launch cannot change target mid-flight.
@@ -745,18 +867,214 @@ mod tests {
     fn stale_scan_epoch_cannot_overwrite_newer_explicit_selection() {
         let mut store = ActiveProxyStore::default();
         store.reconcile(vec![candidate(7897, 1)], None);
-        let started_epoch = store.scan_epoch;
+        let (started_epoch, scan_seq, _) = store.begin_scan();
 
         // User explicitly selects a different proxy while the earlier scan was in flight.
         store.select(candidate(10809, 2), SelectionSource::User);
         let user_revision = store.context.revision;
 
         // Stale scan arrives with only the old candidate; must be discarded.
-        let applied =
-            store.apply_scan_if_current(started_epoch, vec![candidate(7897, 1)], None, false);
+        let applied = store.apply_scan_if_current(
+            started_epoch,
+            scan_seq,
+            vec![candidate(7897, 1)],
+            None,
+            false,
+        );
         assert!(!applied);
         assert_eq!(store.context.candidate.as_ref().unwrap().port, 10809);
         assert_eq!(store.context.revision, user_revision);
+    }
+
+    #[test]
+    fn out_of_order_concurrent_scans_cannot_overwrite_newer_observation() {
+        let mut store = ActiveProxyStore::default();
+        let initial = known_client(1);
+        store.select(initial.clone(), SelectionSource::User);
+
+        // Scan 1 starts first (slow), scan 2 starts second (fast).
+        let (epoch1, seq1, _) = store.begin_scan();
+        let (epoch2, seq2, _) = store.begin_scan();
+        assert!(seq2 > seq1);
+
+        // Scan 2 finishes first observing a restarted client (pid 20).
+        let newer = known_client(20);
+        assert!(store.apply_scan_if_current(epoch2, seq2, vec![newer.clone()], None, false));
+        let rev_after_scan2 = store.context.revision;
+        assert_eq!(store.context.candidate.as_ref().unwrap().pid, Some(20));
+
+        // Scan 1 arrives late with stale pid 1; MUST be rejected without altering state or revision.
+        assert!(!store.apply_scan_if_current(epoch1, seq1, vec![initial], None, false));
+        assert_eq!(store.context.candidate.as_ref().unwrap().pid, Some(20));
+        assert_eq!(store.context.revision, rev_after_scan2);
+    }
+
+    #[test]
+    fn multi_instance_same_client_ambiguity_refuses_auto_recovery() {
+        let mut store = ActiveProxyStore::default();
+        let first = known_client(1);
+        store.select(first, SelectionSource::User);
+
+        // Two distinct running instances share the exact same client_identity.
+        let instance_a = known_client(10);
+        let mut instance_b = known_client(20);
+        instance_b.port = 7898;
+        instance_b.id = "127.0.0.1:7898:20:Mixed".into();
+        store.reconcile(vec![instance_a, instance_b], None);
+        assert!(!store.context.available);
+        assert!(store.context.recovery_candidate.is_none());
+        assert_eq!(
+            store.context.recovery_reason,
+            Some(ProxyRecoveryReason::AmbiguousCandidates)
+        );
+    }
+
+    #[test]
+    fn category_name_and_icon_without_trusted_identity_never_auto_recover() {
+        let mut store = ActiveProxyStore::default();
+        let mut weak_prev = known_client(1);
+        weak_prev.client_identity = None;
+        store.select(weak_prev, SelectionSource::User);
+
+        let mut weak_next = known_client(2);
+        weak_next.client_identity = None;
+        store.reconcile(vec![weak_next], None);
+        assert!(!store.context.available);
+    }
+
+    #[test]
+    fn select_and_apply_rechecks_target_identity_instance_and_concurrent_changes() {
+        let ok_inspection = |_ep: &ProxyEndpoint| {
+            Ok(super::super::ProxyEndpointInspection {
+                listening: true,
+                detected_protocol: ProxyProtocol::Mixed,
+                protocol_matches: true,
+            })
+        };
+
+        let target = known_client(10);
+        let other = candidate(10809, 2);
+
+        // 1. Candidate disappears before apply -> ActiveProxyMissing, env & selection untouched.
+        let lock = Mutex::new(ActiveProxyStore::default());
+        lock.lock()
+            .unwrap()
+            .reconcile(vec![other.clone(), target.clone()], None);
+        let rev = lock.lock().unwrap().context.revision;
+        let mut applied = false;
+        let res = select_and_apply_with(
+            &lock,
+            &target.id,
+            Some(rev),
+            ok_inspection,
+            || Ok(vec![other.clone()]),
+            |_| {
+                applied = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(ProxyEnvError::ActiveProxyMissing)));
+        assert!(!applied);
+        assert_eq!(
+            lock.lock()
+                .unwrap()
+                .context
+                .candidate
+                .as_ref()
+                .unwrap()
+                .port,
+            10809
+        );
+
+        // 2. Candidate PID/instance changed (or hijacked by another client) on same port -> ActiveProxyChanged.
+        let mut hijacked = target.clone();
+        hijacked.instance_id = Some("10:9999".into());
+        hijacked.client_identity = Some("client:v2rayn:abcd".into());
+        let res = select_and_apply_with(
+            &lock,
+            &target.id,
+            Some(rev),
+            ok_inspection,
+            || Ok(vec![other.clone(), hijacked]),
+            |_| {
+                applied = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(ProxyEnvError::ActiveProxyChanged)));
+        assert!(!applied);
+
+        // 3. Concurrent explicit selection during pre-commit recheck -> ActiveProxyChanged.
+        let res = select_and_apply_with(
+            &lock,
+            &target.id,
+            Some(rev),
+            ok_inspection,
+            || {
+                lock.lock()
+                    .unwrap()
+                    .select(other.clone(), SelectionSource::User);
+                Ok(vec![other.clone(), target.clone()])
+            },
+            |_| {
+                applied = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(ProxyEnvError::ActiveProxyChanged)));
+        assert!(!applied);
+
+        // 4. Env apply failure leaves selection unchanged.
+        let rev = lock.lock().unwrap().context.revision;
+        let res = select_and_apply_with(
+            &lock,
+            &target.id,
+            Some(rev),
+            ok_inspection,
+            || Ok(vec![other.clone(), target.clone()]),
+            |_| {
+                Err(ProxyEnvError::EnvironmentApplyRolledBack(
+                    "disk full".into(),
+                ))
+            },
+        );
+        assert!(matches!(
+            res,
+            Err(ProxyEnvError::EnvironmentApplyRolledBack(_))
+        ));
+        assert_eq!(
+            lock.lock()
+                .unwrap()
+                .context
+                .candidate
+                .as_ref()
+                .unwrap()
+                .port,
+            10809
+        );
+
+        // 5. Verified match commits cleanly.
+        let res = select_and_apply_with(
+            &lock,
+            &target.id,
+            Some(rev),
+            ok_inspection,
+            || Ok(vec![other.clone(), target.clone()]),
+            |_| {
+                applied = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(applied);
+        assert_eq!(
+            lock.lock()
+                .unwrap()
+                .context
+                .selected_candidate_id
+                .as_deref(),
+            Some(target.id.as_str())
+        );
     }
 
     #[test]
@@ -827,5 +1145,32 @@ mod tests {
         store.reconcile(vec![candidate(7897, 2)], Some(manual));
         assert_eq!(store.context.require_candidate(None).unwrap().port, 9000);
         assert_eq!(store.context.selection_source, SelectionSource::Manual);
+    }
+
+    #[test]
+    fn listener_enumeration_failure_propagates_error_and_preserves_previous_observation() {
+        let lock = Mutex::new(ActiveProxyStore::default());
+        let clash = known_client(10);
+        lock.lock().unwrap().reconcile(vec![clash.clone()], None);
+        let rev_before = lock.lock().unwrap().context.revision;
+
+        let err = refresh_store_with(
+            &lock,
+            || {
+                Err(ProxyEnvError::Detection(
+                    "GetExtendedTcpTable failed".into(),
+                ))
+            },
+            |_| unreachable!("inspect should not run on failed detect"),
+            || false,
+        );
+        assert!(matches!(err, Err(ProxyEnvError::Detection(_))));
+
+        // Previous observation and active selection remain intact (never interpreted as 0 proxies).
+        let store = lock.lock().unwrap();
+        assert!(store.context.available);
+        assert_eq!(store.context.revision, rev_before);
+        assert_eq!(store.candidates.len(), 1);
+        assert_eq!(store.context.candidate.as_ref().unwrap().id, clash.id);
     }
 }

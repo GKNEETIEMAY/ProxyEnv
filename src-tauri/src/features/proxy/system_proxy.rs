@@ -15,6 +15,19 @@ pub struct ProxyEndpoint {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemProxyKind {
+    DirectEndpoint,
+    ProtocolList,
+    PacScript,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemProxyObservation {
+    pub endpoint: ProxyEndpoint,
+    pub kind: SystemProxyKind,
+}
+
 struct RegistryKey(HKEY);
 
 impl Drop for RegistryKey {
@@ -95,24 +108,28 @@ fn read_string(key: HKEY, name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&words))
 }
 
-pub fn read() -> Option<ProxyEndpoint> {
+pub fn observe() -> Option<SystemProxyObservation> {
     let key = open_internet_settings()?;
     if read_dword(key.0, "ProxyEnable").unwrap_or(0) != 0 {
         if let Some(server) = read_string(key.0, "ProxyServer") {
-            if let Some(endpoint) = parse_proxy_server(&server) {
-                return Some(endpoint);
+            if let Some(obs) = observe_proxy_server(&server) {
+                return Some(obs);
             }
         }
     }
     if let Some(pac_url) = read_string(key.0, "AutoConfigURL") {
-        if let Some(endpoint) = parse_single_endpoint(&pac_url) {
-            return Some(endpoint);
+        if let Some(obs) = observe_pac_url(&pac_url) {
+            return Some(obs);
         }
     }
     None
 }
 
-fn parse_single_endpoint(raw: &str) -> Option<ProxyEndpoint> {
+pub fn read() -> Option<ProxyEndpoint> {
+    observe().map(|obs| obs.endpoint)
+}
+
+fn parse_single_endpoint(raw: &str, allow_path: bool) -> Option<ProxyEndpoint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -130,7 +147,18 @@ fn parse_single_endpoint(raw: &str) -> Option<ProxyEndpoint> {
     } else {
         trimmed
     };
-    let authority = without_scheme.split('/').next()?.trim();
+    if !allow_path && (without_scheme.contains(';') || without_scheme.contains('=')) {
+        return None;
+    }
+    let authority = if allow_path {
+        without_scheme.split('/').next()?.trim()
+    } else {
+        let authority = without_scheme.split('/').next()?.trim();
+        if without_scheme.contains('?') {
+            return None;
+        }
+        authority
+    };
     let authority = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host_port)| host_port);
@@ -155,35 +183,84 @@ fn parse_single_endpoint(raw: &str) -> Option<ProxyEndpoint> {
     Some(ProxyEndpoint { host, port })
 }
 
-pub fn parse_proxy_server(value: &str) -> Option<ProxyEndpoint> {
+pub fn observe_pac_url(raw: &str) -> Option<SystemProxyObservation> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    let endpoint = parse_single_endpoint(trimmed, true)?;
+    Some(SystemProxyObservation {
+        endpoint,
+        kind: SystemProxyKind::PacScript,
+    })
+}
+
+pub fn observe_proxy_server(value: &str) -> Option<SystemProxyObservation> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(endpoint) = parse_single_endpoint(trimmed) {
-        return Some(endpoint);
+    let looks_like_url = trimmed
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains('=') && !scheme.contains(';'));
+    if looks_like_url && trimmed.contains('?') {
+        // Query-bearing URLs belong to PAC scripts, not manual ProxyServer entries.
+        return None;
     }
-    if trimmed.contains('=') {
+    if !looks_like_url && trimmed.contains('=') {
         let entries = trimmed
             .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
             .filter_map(|part| part.split_once('='))
             .map(|(scheme, addr)| (scheme.trim().to_ascii_lowercase(), addr.trim()))
-            .filter(|(_, addr)| !addr.is_empty())
+            .filter(|(scheme, addr)| !scheme.is_empty() && !addr.is_empty())
             .collect::<Vec<_>>();
         for preferred in ["http", "https", "all", "socks", "socks5"] {
             if let Some(endpoint) = entries
                 .iter()
                 .filter(|(scheme, _)| scheme == preferred)
-                .find_map(|(_, addr)| parse_single_endpoint(addr))
+                .find_map(|(_, addr)| parse_single_endpoint(addr, false))
             {
-                return Some(endpoint);
+                return Some(SystemProxyObservation {
+                    endpoint,
+                    kind: SystemProxyKind::ProtocolList,
+                });
             }
         }
         return entries
             .iter()
-            .find_map(|(_, addr)| parse_single_endpoint(addr));
+            .find_map(|(_, addr)| parse_single_endpoint(addr, false))
+            .map(|endpoint| SystemProxyObservation {
+                endpoint,
+                kind: SystemProxyKind::ProtocolList,
+            });
     }
-    trimmed.split(';').find_map(parse_single_endpoint)
+    let parts = trimmed
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.len() > 1 {
+        return parts
+            .into_iter()
+            .find_map(|part| parse_single_endpoint(part, false))
+            .map(|endpoint| SystemProxyObservation {
+                endpoint,
+                kind: SystemProxyKind::ProtocolList,
+            });
+    }
+    let single = parts.into_iter().next()?;
+    parse_single_endpoint(single, false).map(|endpoint| SystemProxyObservation {
+        endpoint,
+        kind: SystemProxyKind::DirectEndpoint,
+    })
+}
+
+#[cfg(test)]
+pub fn parse_proxy_server(value: &str) -> Option<ProxyEndpoint> {
+    observe_proxy_server(value).map(|obs| obs.endpoint)
 }
 
 #[cfg(test)]
@@ -193,54 +270,100 @@ mod tests {
     #[test]
     fn parses_simple_and_protocol_specific_values() {
         assert_eq!(
-            parse_proxy_server("127.0.0.1:7897"),
-            Some(ProxyEndpoint {
-                host: "127.0.0.1".into(),
-                port: 7897
+            observe_proxy_server("127.0.0.1:7897"),
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7897
+                },
+                kind: SystemProxyKind::DirectEndpoint,
             })
         );
         assert_eq!(
-            parse_proxy_server("socks=127.0.0.1:10808;http=127.0.0.1:10809"),
-            Some(ProxyEndpoint {
-                host: "127.0.0.1".into(),
-                port: 10809
+            observe_proxy_server("socks=127.0.0.1:10808;http=127.0.0.1:10809"),
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 10809
+                },
+                kind: SystemProxyKind::ProtocolList,
             })
         );
     }
 
     #[test]
-    fn parses_diverse_client_formats_and_pac_urls() {
+    fn distinguishes_direct_protocol_list_and_pac_urls() {
         assert_eq!(
-            parse_proxy_server("socks://127.0.0.1:10808"),
-            Some(ProxyEndpoint {
-                host: "127.0.0.1".into(),
-                port: 10808
+            observe_proxy_server("socks://127.0.0.1:10808"),
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 10808
+                },
+                kind: SystemProxyKind::DirectEndpoint,
             })
         );
         assert_eq!(
-            parse_proxy_server("HTTP://localhost:10809;"),
-            Some(ProxyEndpoint {
-                host: "127.0.0.1".into(),
-                port: 10809
+            observe_proxy_server("HTTP://localhost:10809;"),
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 10809
+                },
+                kind: SystemProxyKind::DirectEndpoint,
             })
         );
         assert_eq!(
-            parse_proxy_server(
+            observe_proxy_server(
                 "ftp=;https = http://127.0.0.1:10809;socks=socks5h://127.0.0.1:10808"
             ),
-            Some(ProxyEndpoint {
-                host: "127.0.0.1".into(),
-                port: 10809
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 10809
+                },
+                kind: SystemProxyKind::ProtocolList,
             })
+        );
+        // Complex list with non-loopback HTTP falls back only to a valid loopback protocol entry.
+        assert_eq!(
+            observe_proxy_server("http=proxy.corp.example:8080;socks=127.0.0.1:10808"),
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 10808
+                },
+                kind: SystemProxyKind::ProtocolList,
+            })
+        );
+        // IPv6 loopback preserved.
+        assert_eq!(
+            observe_proxy_server("[::1]:7897"),
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "::1".into(),
+                    port: 7897
+                },
+                kind: SystemProxyKind::DirectEndpoint,
+            })
+        );
+        // PAC URLs are classified distinctly as PacScript and rejected by manual ProxyServer parsing.
+        assert_eq!(
+            observe_proxy_server("http://127.0.0.1:10809/pac?t=12345"),
+            None
         );
         assert_eq!(
-            parse_proxy_server("http://127.0.0.1:10809/pac?t=12345"),
-            Some(ProxyEndpoint {
-                host: "127.0.0.1".into(),
-                port: 10809
+            observe_pac_url("http://127.0.0.1:10809/pac?t=12345"),
+            Some(SystemProxyObservation {
+                endpoint: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 10809
+                },
+                kind: SystemProxyKind::PacScript,
             })
         );
-        assert_eq!(parse_proxy_server("https://example.com/proxy.pac"), None);
+        assert_eq!(observe_pac_url("socks://127.0.0.1:10808/pac"), None);
+        assert_eq!(observe_pac_url("https://example.com/proxy.pac"), None);
         assert_eq!(parse_proxy_server("127.0.0.1:0"), None);
     }
 }
