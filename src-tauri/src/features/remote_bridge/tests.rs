@@ -697,6 +697,9 @@ fn cc_route_discovery_tracks_changed_ports_and_excludes_foreign_listeners() {
             RunningProcess {
                 pid: 1,
                 name: "cc-switch.exe".into(),
+                start_time: 0,
+                parent_pid: None,
+                exe_path: None,
             },
         ),
         (
@@ -704,6 +707,9 @@ fn cc_route_discovery_tracks_changed_ports_and_excludes_foreign_listeners() {
             RunningProcess {
                 pid: 2,
                 name: "other.exe".into(),
+                start_time: 0,
+                parent_pid: None,
+                exe_path: None,
             },
         ),
     ]);
@@ -1188,4 +1194,106 @@ fn bridge_request_preserves_optional_ports_and_rejects_invalid_input() {
         input[field] = invalid;
         assert!(serde_json::from_value::<Request>(input).is_err());
     }
+}
+
+#[test]
+fn proxy_relay_disables_on_upstream_exit_recovers_same_endpoint_and_keeps_ai_isolated() {
+    use super::authenticated_relay::{AuthenticatedRelay, RelayMode};
+    use super::{reconcile_proxy_relay_state, Endpoint, Store};
+    use crate::features::proxy::{Confidence, ProxyCandidate};
+
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let ai_upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ai_port = ai_upstream.local_addr().unwrap().port();
+
+    let proxy_relay = AuthenticatedRelay::start(
+        ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: upstream_port,
+            protocol: ProxyProtocol::Mixed,
+        },
+        RelayMode::General(ProxyProtocol::Mixed),
+    )
+    .unwrap();
+    let ai_relay = AuthenticatedRelay::start(
+        ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: ai_port,
+            protocol: ProxyProtocol::Http,
+        },
+        RelayMode::AiHttp,
+    )
+    .unwrap();
+
+    let mut state = Store::default();
+    state.summary.proxy = Some(Endpoint {
+        local: ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: upstream_port,
+            protocol: ProxyProtocol::Mixed,
+        },
+        remote_port: 17897,
+    });
+    state.summary.active_proxy_revision = Some(4);
+    state.proxy_relay = Some(proxy_relay);
+    state.ai_relay = Some(ai_relay);
+
+    let make_ctx = |port: u16, rev: u64, available: bool| active::ActiveProxyContext {
+        available,
+        revision: rev,
+        candidate: Some(ProxyCandidate {
+            id: format!("127.0.0.1:{port}:100:Mixed"),
+            client_name: Some("Clash Verge Rev".into()),
+            icon_key: Some("clash-verge-rev".into()),
+            client_identity: Some("client:clash-verge-rev".into()),
+            instance_id: Some("100:1000".into()),
+            process_name: Some("verge-mihomo.exe".into()),
+            pid: Some(100),
+            host: "127.0.0.1".into(),
+            port,
+            protocol: ProxyProtocol::Mixed,
+            source: Vec::new(),
+            confidence: Confidence::High,
+            listening: available,
+        }),
+        ..Default::default()
+    };
+
+    // T34: upstream exit -> proxy_status Unavailable and proxy_relay disabled, AI relay untouched.
+    let down = make_ctx(upstream_port, 5, false);
+    reconcile_proxy_relay_state(&mut state, Some(&down), false);
+    assert_eq!(state.proxy_status, Status::Unavailable);
+    assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+    assert!(state.ai_relay.as_ref().unwrap().is_enabled());
+
+    // T35: same client restarts on same endpoint -> revision syncs and proxy_relay re-enables.
+    let recovered = make_ctx(upstream_port, 6, true);
+    reconcile_proxy_relay_state(&mut state, Some(&recovered), true);
+    assert_eq!(state.proxy_status, Status::Connected);
+    assert_eq!(state.summary.active_proxy_revision, Some(6));
+    assert!(state.proxy_relay.as_ref().unwrap().is_enabled());
+
+    // T36: port changes -> Stale, revision NOT synced, proxy_relay disabled, AI relay still enabled.
+    let port_changed = make_ctx(upstream_port.wrapping_add(1), 7, true);
+    reconcile_proxy_relay_state(&mut state, Some(&port_changed), true);
+    assert_eq!(state.proxy_status, Status::Stale);
+    assert_eq!(state.summary.active_proxy_revision, Some(6));
+    assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+    assert!(state.ai_relay.as_ref().unwrap().is_enabled());
+
+    // T37: stopped/unavailable relay cannot resurrect even when local proxy is available.
+    reconcile_proxy_relay_state(&mut state, Some(&recovered), false);
+    assert_eq!(state.proxy_status, Status::Unavailable);
+    assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    if let Some(mut relay) = state.proxy_relay.take() {
+        let _ = relay.close_until(deadline);
+    }
+    if let Some(mut relay) = state.ai_relay.take() {
+        let _ = relay.close_until(deadline);
+    }
+    drop(upstream);
+    drop(ai_upstream);
 }

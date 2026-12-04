@@ -256,6 +256,8 @@ mod tests {
                 id: "fixture-proxy".into(),
                 client_name: None,
                 icon_key: None,
+                client_identity: None,
+                instance_id: None,
                 process_name: None,
                 pid: None,
                 host: "127.0.0.1".into(),

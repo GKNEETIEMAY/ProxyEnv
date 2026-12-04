@@ -255,6 +255,9 @@ mod tests {
         let cc_process = |pid| RunningProcess {
             pid,
             name: "cc-switch.exe".into(),
+            start_time: 0,
+            parent_pid: None,
+            exe_path: None,
         };
         let processes = HashMap::from([(1, cc_process(1)), (2, cc_process(2))]);
         let listener = |port, pid| TcpListener {

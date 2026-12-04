@@ -570,6 +570,46 @@ fn remote_environment(endpoint: &Endpoint) -> BridgeResult<String> {
     lines.push("export NO_PROXY=localhost,127.0.0.1,::1".to_owned());
     Ok(lines.join("\n"))
 }
+pub fn has_active_proxy_bridge() -> bool {
+    STORE
+        .get()
+        .and_then(|store| store.try_lock().ok())
+        .is_some_and(|state| state.child.is_some() && state.summary.proxy.is_some())
+}
+
+fn reconcile_proxy_relay_state(
+    state: &mut Store,
+    current: Option<&active::ActiveProxyContext>,
+    proxy_available: bool,
+) {
+    if let (Some(bound), Some(ctx)) = (state.summary.proxy.as_ref(), current) {
+        if proxy_available
+            && state.paused_proxy.is_none()
+            && ctx.available
+            && ctx
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| active::endpoint(candidate) == bound.local)
+            && state.summary.active_proxy_revision != Some(ctx.revision)
+        {
+            state.summary.active_proxy_revision = Some(ctx.revision);
+            if let Some(request) = state.last_request.as_mut() {
+                request.expected_revision = ctx.revision;
+            }
+        }
+    }
+
+    state.proxy_status = observed_status(&state.summary, current, proxy_available);
+
+    if state.summary.proxy.is_some() {
+        if let Some(relay) = state.proxy_relay.as_ref() {
+            relay.set_enabled(
+                state.proxy_status == Status::Connected && state.paused_proxy.is_none(),
+            );
+        }
+    }
+}
+
 fn observed_status(
     summary: &Summary,
     current: Option<&active::ActiveProxyContext>,
@@ -659,7 +699,7 @@ fn refresh(state: &mut Store) {
                     .as_ref()
                     .is_some_and(|relay| relay.is_running())
             });
-        state.proxy_status = observed_status(&state.summary, current.as_ref(), proxy_available);
+        reconcile_proxy_relay_state(state, current.as_ref(), proxy_available);
         state.cc_status = if cc_available {
             Status::Connected
         } else {

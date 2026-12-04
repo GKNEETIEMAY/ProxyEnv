@@ -320,6 +320,11 @@ impl AuthenticatedRelay {
         self.session.set_enabled(enabled);
     }
 
+    #[cfg(test)]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.session.enabled.load(Ordering::Acquire)
+    }
+
     pub(super) fn set_ai_route(&self, route: Option<AiRoute>) {
         if let Ok(mut current) = self.ai_route.lock() {
             *current = route;
