@@ -1236,46 +1236,68 @@ fn proxy_relay_disables_on_upstream_exit_recovers_same_endpoint_and_keeps_ai_iso
         remote_port: 17897,
     });
     state.summary.active_proxy_revision = Some(4);
+    state.bound_proxy_client_identity = Some("client:clash-verge-rev:1111".into());
     state.proxy_relay = Some(proxy_relay);
     state.ai_relay = Some(ai_relay);
 
-    let make_ctx = |port: u16, rev: u64, available: bool| active::ActiveProxyContext {
-        available,
-        revision: rev,
-        candidate: Some(ProxyCandidate {
-            id: format!("127.0.0.1:{port}:100:Mixed"),
-            client_name: Some("Clash Verge Rev".into()),
-            icon_key: Some("clash-verge-rev".into()),
-            client_identity: Some("client:clash-verge-rev".into()),
-            instance_id: Some("100:1000".into()),
-            process_name: Some("verge-mihomo.exe".into()),
-            pid: Some(100),
-            host: "127.0.0.1".into(),
-            port,
-            protocol: ProxyProtocol::Mixed,
-            source: Vec::new(),
-            confidence: Confidence::High,
-            listening: available,
-        }),
-        ..Default::default()
-    };
+    let make_ctx =
+        |port: u16, rev: u64, available: bool, identity: Option<&str>| active::ActiveProxyContext {
+            available,
+            revision: rev,
+            candidate: Some(ProxyCandidate {
+                id: format!("127.0.0.1:{port}:100:Mixed"),
+                client_name: Some("Clash Verge Rev".into()),
+                icon_key: Some("clash-verge-rev".into()),
+                client_identity: identity.map(str::to_owned),
+                instance_id: Some("100:1000".into()),
+                process_name: Some("verge-mihomo.exe".into()),
+                pid: Some(100),
+                host: "127.0.0.1".into(),
+                port,
+                protocol: ProxyProtocol::Mixed,
+                source: Vec::new(),
+                confidence: Confidence::High,
+                listening: available,
+            }),
+            ..Default::default()
+        };
 
     // T34: upstream exit -> proxy_status Unavailable and proxy_relay disabled, AI relay untouched.
-    let down = make_ctx(upstream_port, 5, false);
+    let down = make_ctx(upstream_port, 5, false, Some("client:clash-verge-rev:1111"));
     reconcile_proxy_relay_state(&mut state, Some(&down), false);
     assert_eq!(state.proxy_status, Status::Unavailable);
     assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
     assert!(state.ai_relay.as_ref().unwrap().is_enabled());
 
-    // T35: same client restarts on same endpoint -> revision syncs and proxy_relay re-enables.
-    let recovered = make_ctx(upstream_port, 6, true);
+    // A-F01: DIFFERENT client occupying the EXACT SAME endpoint MUST NOT auto-recover!
+    let other_client_same_port = make_ctx(upstream_port, 6, true, Some("client:v2rayn:2222"));
+    reconcile_proxy_relay_state(&mut state, Some(&other_client_same_port), true);
+    assert_eq!(state.proxy_status, Status::Stale);
+    assert_eq!(state.summary.active_proxy_revision, Some(4));
+    assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+    assert!(state.ai_relay.as_ref().unwrap().is_enabled());
+
+    // A-F01: Unproven client attribution (None) on the same endpoint MUST NOT auto-recover!
+    let unproven_same_port = make_ctx(upstream_port, 6, true, None);
+    reconcile_proxy_relay_state(&mut state, Some(&unproven_same_port), true);
+    assert_eq!(state.proxy_status, Status::Stale);
+    assert_eq!(state.summary.active_proxy_revision, Some(4));
+    assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+
+    // T35: same trusted client restarts on same endpoint -> revision syncs and proxy_relay re-enables.
+    let recovered = make_ctx(upstream_port, 6, true, Some("client:clash-verge-rev:1111"));
     reconcile_proxy_relay_state(&mut state, Some(&recovered), true);
     assert_eq!(state.proxy_status, Status::Connected);
     assert_eq!(state.summary.active_proxy_revision, Some(6));
     assert!(state.proxy_relay.as_ref().unwrap().is_enabled());
 
     // T36: port changes -> Stale, revision NOT synced, proxy_relay disabled, AI relay still enabled.
-    let port_changed = make_ctx(upstream_port.wrapping_add(1), 7, true);
+    let port_changed = make_ctx(
+        upstream_port.wrapping_add(1),
+        7,
+        true,
+        Some("client:clash-verge-rev:1111"),
+    );
     reconcile_proxy_relay_state(&mut state, Some(&port_changed), true);
     assert_eq!(state.proxy_status, Status::Stale);
     assert_eq!(state.summary.active_proxy_revision, Some(6));
@@ -1296,4 +1318,56 @@ fn proxy_relay_disables_on_upstream_exit_recovers_same_endpoint_and_keeps_ai_iso
     }
     drop(upstream);
     drop(ai_upstream);
+}
+
+#[test]
+fn remote_proxy_in_use_guard_is_conservative_for_paused_connecting_reconnecting_and_busy_store() {
+    use super::{has_active_proxy_bridge, store, store_uses_local_proxy, Endpoint, Request, Store};
+
+    let idle = Store::default();
+    assert!(!store_uses_local_proxy(&idle));
+
+    // Paused proxy lane still reserves the port and depends on the active proxy.
+    let paused = Store {
+        paused_proxy: Some(Endpoint {
+            local: ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: 7897,
+                protocol: ProxyProtocol::Mixed,
+            },
+            remote_port: 17897,
+        }),
+        ..Store::default()
+    };
+    assert!(store_uses_local_proxy(&paused));
+
+    // Connecting / interactive preparation state protects against auto-reselection.
+    let mut connecting = Store::default();
+    connecting.summary.status = Status::Connecting;
+    assert!(store_uses_local_proxy(&connecting));
+
+    let interactive = Store {
+        interactive_connect: Some("attempt-1".into()),
+        ..Store::default()
+    };
+    assert!(store_uses_local_proxy(&interactive));
+
+    // Reconnecting session with proxy_port protects against auto-reselection.
+    let reconnecting = Store {
+        reconnect: Some(super::reconnect::Retry::new()),
+        last_request: Some(Request {
+            target_id: "manual|demo".into(),
+            proxy_port: Some(17897),
+            cc_port: None,
+            cc_local_port: 15721,
+            expected_revision: 1,
+        }),
+        ..Store::default()
+    };
+    assert!(store_uses_local_proxy(&reconnecting));
+
+    // When the global StateStore mutex is currently held (busy), has_active_proxy_bridge()
+    // MUST fail conservatively (return true) instead of falsely reporting idle.
+    let _held = store().lock().unwrap();
+    assert!(has_active_proxy_bridge());
 }

@@ -343,6 +343,7 @@ struct Store {
     child: Option<Box<dyn ssh::ManagedSsh>>,
     additional_tunnels: Vec<Box<dyn ssh::ManagedSsh>>,
     paused_proxy: Option<Endpoint>,
+    bound_proxy_client_identity: Option<String>,
     paused_cc: Option<Endpoint>,
     paused_tools: Vec<tool_adapter::RemoteToolId>,
     capability_vscode_managed: bool,
@@ -383,6 +384,7 @@ impl Default for Store {
             child: None,
             additional_tunnels: Vec::new(),
             paused_proxy: None,
+            bound_proxy_client_identity: None,
             paused_cc: None,
             paused_tools: Vec::new(),
             capability_vscode_managed: false,
@@ -570,11 +572,42 @@ fn remote_environment(endpoint: &Endpoint) -> BridgeResult<String> {
     lines.push("export NO_PROXY=localhost,127.0.0.1,::1".to_owned());
     Ok(lines.join("\n"))
 }
+fn store_uses_local_proxy(state: &Store) -> bool {
+    state.summary.proxy.is_some()
+        || state.paused_proxy.is_some()
+        || state.interactive_connect.is_some()
+        || state.summary.status == Status::Connecting
+        || (state
+            .last_request
+            .as_ref()
+            .is_some_and(|request| request.proxy_port.is_some())
+            && (state.child.is_some()
+                || state.reconnect.is_some()
+                || state.connect_started_at.is_some()))
+}
+
 pub fn has_active_proxy_bridge() -> bool {
-    STORE
-        .get()
-        .and_then(|store| store.try_lock().ok())
-        .is_some_and(|state| state.child.is_some() && state.summary.proxy.is_some())
+    let Some(store) = STORE.get() else {
+        return false;
+    };
+    match store.try_lock() {
+        Ok(state) => store_uses_local_proxy(&state),
+        // Lock is contended by an in-flight bridge mutation (connect, reconnect,
+        // capability change, or refresh). Fail conservatively so local proxy
+        // auto-reselection never switches clients underneath an active operation.
+        Err(_) => true,
+    }
+}
+
+fn bound_proxy_identity_for(expected_revision: u64) -> Option<String> {
+    let context = active::snapshot().ok()?;
+    if !context.available || context.revision != expected_revision {
+        return None;
+    }
+    context
+        .candidate
+        .and_then(|candidate| candidate.client_identity)
+        .filter(|identity| !identity.is_empty())
 }
 
 fn reconcile_proxy_relay_state(
@@ -582,14 +615,22 @@ fn reconcile_proxy_relay_state(
     current: Option<&active::ActiveProxyContext>,
     proxy_available: bool,
 ) {
-    if let (Some(bound), Some(ctx)) = (state.summary.proxy.as_ref(), current) {
+    if let (Some(bound), Some(bound_identity), Some(ctx)) = (
+        state.summary.proxy.as_ref(),
+        state
+            .bound_proxy_client_identity
+            .as_deref()
+            .filter(|id| !id.is_empty()),
+        current,
+    ) {
+        let same_authorized_upstream = ctx.available
+            && ctx.candidate.as_ref().is_some_and(|candidate| {
+                active::endpoint(candidate) == bound.local
+                    && candidate.client_identity.as_deref() == Some(bound_identity)
+            });
         if proxy_available
             && state.paused_proxy.is_none()
-            && ctx.available
-            && ctx
-                .candidate
-                .as_ref()
-                .is_some_and(|candidate| active::endpoint(candidate) == bound.local)
+            && same_authorized_upstream
             && state.summary.active_proxy_revision != Some(ctx.revision)
         {
             state.summary.active_proxy_revision = Some(ctx.revision);
@@ -2432,6 +2473,10 @@ pub(super) fn complete_interactive_connect(
     if let Some(started) = state.connect_started_at.take() {
         summary.timings.push(timing("bridge.total", started, true));
     }
+    state.bound_proxy_client_identity = summary
+        .proxy
+        .as_ref()
+        .and_then(|_| bound_proxy_identity_for(request.expected_revision));
     state.summary = summary;
     state.last_request = Some(request);
     state.proxy_status = Status::Connected;
@@ -2534,6 +2579,10 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         next.timings
             .push(timing("coreBridge.total", connect_started, true));
         prepare_post_connect(&mut next);
+        state.bound_proxy_client_identity = next
+            .proxy
+            .as_ref()
+            .and_then(|_| bound_proxy_identity_for(request.expected_revision));
         state.summary = next;
         state.last_request = Some(request.clone());
         state.proxy_status = Status::Connected;
@@ -2609,6 +2658,7 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     state.profile_syncing = None;
     state.additional_tunnels.clear();
     state.paused_proxy = None;
+    state.bound_proxy_client_identity = None;
     state.paused_cc = None;
     state.paused_tools.clear();
     state.capability_vscode_managed = false;

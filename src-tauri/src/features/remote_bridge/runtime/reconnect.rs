@@ -231,6 +231,7 @@ pub(super) fn cancel(state: &mut Store) {
         state.additional_tunnels.clear();
         let _ = close_bridge_relays(state, Instant::now() + authenticated_relay::SHUTDOWN_BUDGET);
         state.paused_proxy = None;
+        state.bound_proxy_client_identity = None;
         state.paused_cc = None;
         state.paused_tools.clear();
         state.capability_vscode_managed = false;

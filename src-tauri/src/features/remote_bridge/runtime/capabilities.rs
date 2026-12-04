@@ -474,16 +474,17 @@ fn add_lane(
     cc_port: u16,
     fingerprint: &str,
 ) -> BridgeResult<()> {
+    let mut bound_client_identity = None;
     let local = match change.capability {
         Capability::Proxy => {
             let context = active::snapshot().map_err(|_| "activeChanged")?;
             if context.revision != change.expected_revision {
                 return Err("activeChanged".into());
             }
-            plan::validate_and_normalize_endpoint(&active::endpoint(
-                context.available_candidate().ok_or("proxyUnavailable")?,
-            ))
-            .map_err(|_| "proxyUnavailable")?
+            let candidate = context.available_candidate().ok_or("proxyUnavailable")?;
+            bound_client_identity = candidate.client_identity.clone();
+            plan::validate_and_normalize_endpoint(&active::endpoint(candidate))
+                .map_err(|_| "proxyUnavailable")?
         }
         Capability::Cc => ProxyEndpoint {
             host: "127.0.0.1".into(),
@@ -582,6 +583,7 @@ fn add_lane(
     match change.capability {
         Capability::Proxy => {
             state.paused_proxy = Some(endpoint);
+            state.bound_proxy_client_identity = bound_client_identity;
             state.proxy_relay = Some(relay);
             state.summary.active_proxy_revision = Some(change.expected_revision);
         }
