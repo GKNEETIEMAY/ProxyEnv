@@ -188,6 +188,46 @@ fn identify_by_exe_directory(
     }
 }
 
+fn identify_by_path_hint(
+    process: &processes::RunningProcess,
+    running_names: &HashSet<&str>,
+) -> Option<&'static ClientRule> {
+    let path = process.exe_path.as_deref()?;
+    let core_name = process.name.as_str();
+    let segments = path
+        .components()
+        .map(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .replace([' ', '_', '.'], "-")
+        })
+        .collect::<Vec<_>>();
+    let matches = CLIENTS
+        .iter()
+        .filter(|rule| {
+            rule.cores.contains(&core_name)
+                && rule
+                    .frontends
+                    .iter()
+                    .any(|name| running_names.contains(name))
+                && {
+                    let slug = rule.name.to_ascii_lowercase().replace([' ', '_', '.'], "-");
+                    let icon = rule.icon;
+                    segments
+                        .iter()
+                        .any(|seg| seg == &slug || seg == icon || seg.contains(&slug))
+                }
+        })
+        .collect::<Vec<_>>();
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
 fn identify_process(
     process: Option<&processes::RunningProcess>,
     processes: &HashMap<u32, processes::RunningProcess>,
@@ -204,6 +244,9 @@ fn identify_process(
         return Some(rule);
     }
     if let Some(rule) = identify_by_exe_directory(process, processes) {
+        return Some(rule);
+    }
+    if let Some(rule) = identify_by_path_hint(process, running_names) {
         return Some(rule);
     }
     identify(Some(process_name), running_names)
@@ -265,7 +308,7 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
         .values()
         .map(|process| process.name.as_str())
         .collect::<HashSet<_>>();
-    let listeners = listeners::enumerate()?;
+    let listeners = listeners::enumerate().unwrap_or_default();
     let system_endpoint = system_proxy::read();
     let mut candidates = Vec::new();
 
@@ -681,5 +724,18 @@ mod tests {
 
         // Shared core without parent or directory affinity stays ambiguous (None).
         assert!(identify_process(Some(&ambiguous_mihomo), &processes, &running).is_none());
+
+        // Detached core in AppData\<client> is disambiguated by path hint equally alongside Clash.
+        let appdata_v2rayn = processes::RunningProcess {
+            pid: 33,
+            name: "mihomo.exe".into(),
+            start_time: 105,
+            parent_pid: Some(999),
+            exe_path: Some(PathBuf::from(
+                r"C:\Users\Dev\AppData\Roaming\v2rayN\bin\mihomo\mihomo.exe",
+            )),
+        };
+        let by_path_hint = identify_process(Some(&appdata_v2rayn), &processes, &running).unwrap();
+        assert_eq!(by_path_hint.name, "v2rayN");
     }
 }

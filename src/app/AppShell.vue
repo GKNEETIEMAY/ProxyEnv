@@ -157,7 +157,11 @@ watch(() => connectivity.result, result => {
 });
 function refreshLocalClock() {
   localNow.value = Date.now();
-  checkAutomaticConnectivity();
+  if (!reviewPreview && !toggling.value && !refreshPending) {
+    void refresh(true).then(checkAutomaticConnectivity);
+  } else {
+    checkAutomaticConnectivity();
+  }
 }
 function checkAutomaticConnectivity() {
   if (!reviewPreview && !toggling.value && !refreshPending && !localStale.value) void connectivitySession.testIfDue();

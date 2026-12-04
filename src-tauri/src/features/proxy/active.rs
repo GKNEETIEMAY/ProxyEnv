@@ -328,7 +328,9 @@ fn refresh_store() -> Result<()> {
         Ok((store.scan_epoch, manual))
     })?;
 
-    let candidates = super::detect().unwrap_or_default();
+    let Ok(candidates) = super::detect() else {
+        return Ok(());
+    };
     let manual = manual_candidate.map(|mut candidate| {
         candidate.listening = super::inspect_endpoint(&endpoint(&candidate))
             .is_ok_and(|inspection| inspection.listening && inspection.protocol_matches);
