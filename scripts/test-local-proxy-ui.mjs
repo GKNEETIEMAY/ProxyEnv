@@ -20,6 +20,8 @@ try {
   assert.equal(await page.locator('.variables-section').isVisible(), true, 'Actual environment values are visible in overview');
   assert.equal(await page.locator('.network-observation-panel').isVisible(), true, 'System observations remain directly visible in overview');
   assert.equal(await page.locator('.network-observation-panel').evaluate(node => node.previousElementSibling.classList.contains('local-active')), true, 'Observations stay below the selected proxy');
+  assert.equal(await page.locator('.local-quick-switch').isVisible(), true, 'Overview exposes quick port/client switching');
+  assert.equal(await page.locator('.local-quick-chip').count(), 2, 'Dual-stack IPv6 duplicate does not clutter overview quick switch');
   assert.equal(await page.locator('.local-connectivity-trigger').isVisible(), true);
   assert.equal(await page.locator('.local-connectivity').count(), 0, 'Overview uses the inline status, not another section');
   assert.match(await page.locator('.variable-table').innerText(), /HTTP_PROXY.*http:\/\/127.0.0.1:10809/s);
@@ -44,9 +46,11 @@ try {
   assert.equal(await page.locator('.network-observation-panel').isVisible(), true, 'Advanced retains network observation details');
   assert.match(await page.locator('.variable-table').innerText(), /NO_PROXY/);
   assert.equal(await page.locator('.variable-row').filter({ hasText: 'NO_PROXY' }).locator('input').count(), 0, 'NO_PROXY remains read-only in Advanced');
-  assert.equal(await page.locator('.local-endpoint-details button').first().isVisible(), false);
-  await page.locator('.local-endpoint-details summary').click();
-  await page.locator(".local-endpoint-details button").nth(1).click();
+  assert.equal(await page.locator('.local-port-pill').count(), 2, 'Distinct ports render as inline pills without hiding in details');
+  assert.equal(await page.locator('.local-endpoint-details button').first().isVisible(), false, 'Dual-stack IPv6 address stays tucked inside More addresses');
+  await page.locator('.local-port-pill').nth(1).click();
+  // Inline port pill already switched to 10808 socks5 above.
+  assert.equal(await page.locator('.local-candidate-list > li').first().evaluate(node => node.classList.contains('is-selected')), true, 'Selected client is pinned to the top of the candidate list');
   assert.equal(await page.locator(".local-active-address > code").textContent(), "127.0.0.1:10808");
   assert.equal(await page.locator(".local-active-address > span").textContent(), "socks5");
   assert.equal(await page.locator('.local-sync-action').isDisabled(), true, 'SOCKS-only selection must not silently clear an HTTP-only scope');
@@ -54,7 +58,7 @@ try {
   assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c[0])), ["select"], "Selection does not sync");
   assert.equal(await page.locator(".local-client-choice").last().isDisabled(), true);
   assert.match(await page.locator('.variable-table').innerText(), /http:\/\/127.0.0.1:10809/, 'Selecting another proxy does not pretend the actual values changed');
-  await page.locator('.local-endpoint-details summary').click();
+  // Inline port pill already switched to 10808 socks5 above.
   await overview.click(); await page.locator(".local-scope-adjust").click();
   assert.equal(await advanced.getAttribute("aria-pressed"), "true");
   const choices = page.locator('.variable-choice input');
@@ -216,6 +220,12 @@ try {
   await advanced.click();
   await page.locator('.local-apply-choice').first().click();
   assert.deepEqual(await page.evaluate(() => fixture.calls.at(-1)), ['selectAndApply', 'a'], 'Explicit Select & apply button emits selectAndApply');
+  await page.evaluate(() => { fixture.state.candidates[3].listening = true; });
+  await page.locator('.local-candidate-list > li').nth(1).locator('.local-client-choice').click();
+  assert.match(await page.locator('.local-candidate-list > li').first().innerText(), /Clash Verge Rev/, 'Selecting a lower client pins it to the top of the list');
+  await page.locator('.local-candidate-list > li').nth(1).locator('.local-client-choice').click();
+  assert.match(await page.locator('.local-candidate-list > li').first().innerText(), /v2rayN/, 'Switching back re-pins v2rayN to the top');
+  await page.evaluate(() => { fixture.state.candidates[3].listening = false; });
   await page.evaluate(() => {
     fixture.state.environment.activeProxy.available=false;
     fixture.state.environment.activeProxy.candidate.listening=false;

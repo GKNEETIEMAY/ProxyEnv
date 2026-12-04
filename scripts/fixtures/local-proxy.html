@@ -9,6 +9,7 @@ import "/src/shared/styles/index.css";
 import "/src/shared/theme/palettes.css";
 const candidates = [
   { id: "a", clientName: "v2rayN", iconKey: "v2rayn", processName: "v2rayN.exe", pid: 42, host: "127.0.0.1", port: 10809, protocol: "http", source: ["processListener"], confidence: "high", listening: true },
+  { id: "a-v6", clientName: "v2rayN", iconKey: "v2rayn", processName: "v2rayN.exe", pid: 42, host: "::1", port: 10809, protocol: "http", source: ["processListener"], confidence: "high", listening: true },
   { id: "b", clientName: "v2rayN", iconKey: "v2rayn", processName: "v2rayN.exe", pid: 42, host: "127.0.0.1", port: 10808, protocol: "socks5", source: ["processListener"], confidence: "high", listening: true },
   { id: "c", clientName: "Clash Verge Rev", iconKey: "clash-verge-rev", host: "127.0.0.1", port: 7897, protocol: "mixed", source: ["clientConfig"], confidence: "high", listening: false }
 ];

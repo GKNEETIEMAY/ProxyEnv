@@ -3,7 +3,7 @@ import { computed, nextTick, ref } from "vue";
 import type { Copy } from "../../../shared/i18n";
 import type { EnvironmentStatus, ManagedProxyVariable, ProxyCandidate, ProxyEndpoint, ProxyEndpointInspection, TunObservation } from "../../../shared/types";
 import type { ConnectivityView } from "../connectivity";
-import { candidateEndpoint, candidateIcon, candidateUsable, groupProxyCandidates, supportsProxyVariable, useGenericIcon } from "../client-presentation";
+import { candidateEndpoint, candidateHostTag, candidateIcon, candidateUsable, groupProxyCandidates, supportsProxyVariable, useGenericIcon } from "../client-presentation";
 import HelpTooltip from "../../../shared/components/HelpTooltip.vue";
 import StatusIndicator from "../../../shared/components/StatusIndicator.vue";
 import NetworkObservationPanel from "../../network-observation/components/NetworkObservationPanel.vue";
@@ -17,6 +17,13 @@ const localView = ref<"overview" | "advanced">("overview");
 const content = ref<HTMLElement>();
 const active = computed(() => props.environment.activeProxy);
 const clientGroups = computed(() => groupProxyCandidates(props.candidates, active.value.selectedCandidateId));
+const activeGroup = computed(() => clientGroups.value.find(group => group.selected));
+const otherUsableGroups = computed(() => clientGroups.value.filter(group => !group.selected && candidateUsable(group.candidate)));
+const showOverviewQuickSwitch = computed(() =>
+  localView.value === "overview" &&
+  active.value.available &&
+  ((activeGroup.value?.primaryEndpoints.length ?? 0) > 1 || otherUsableGroups.value.length > 0)
+);
 const recommended = computed(() => props.candidates.find(candidateUsable));
 const source = computed(() => ({ auto: props.copy.activeProxyAuto, user: props.copy.activeProxyUser, systemProxy: props.copy.activeProxySystem, manual: props.copy.manualProxy })[active.value.selectionSource]);
 const stateLabel = computed(() => ({ disabled: props.copy.environmentDisabled, partial: props.copy.environmentPartial, enabled: props.copy.environmentEnabled, mismatch: props.copy.environmentMismatch })[props.environment.state]);
@@ -65,6 +72,36 @@ function showOverview() { localView.value = "overview"; if (content.value) conte
               <button class="local-copy-button" type="button" :aria-label="copiedEndpoint ? copy.endpointCopied : copy.copyEndpoint" :title="copiedEndpoint ? copy.endpointCopied : copy.copyEndpoint" @click="emit('copyEndpoint', detected)"><svg viewBox="0 0 20 20" aria-hidden="true"><path v-if="copiedEndpoint" d="m4.5 10.2 3.2 3.2 7.8-7.8"/><template v-else><rect x="6.5" y="6.5" width="9" height="9" rx="1.6"/><path d="M13.5 6.5V5A1.5 1.5 0 0 0 12 3.5H5A1.5 1.5 0 0 0 3.5 5v7A1.5 1.5 0 0 0 5 13.5h1.5"/></template></svg></button>
             </div>
           </div>
+          <div v-if="showOverviewQuickSwitch" class="local-quick-switch" role="group" :aria-label="copy.localQuickSwitch">
+            <span class="local-quick-label">{{ copy.localQuickSwitch }}</span>
+            <template v-if="activeGroup && activeGroup.primaryEndpoints.length > 1">
+              <button
+                v-for="endpoint in activeGroup.primaryEndpoints"
+                :key="endpoint.id"
+                class="local-quick-chip"
+                type="button"
+                :aria-pressed="endpoint.id === active.selectedCandidateId"
+                :disabled="toggling || !candidateUsable(endpoint)"
+                @click="emit('selectActive', endpoint.id)"
+              >
+                <code>:{{ endpoint.port }}</code>
+                <small>{{ endpoint.protocol }}</small>
+              </button>
+            </template>
+            <button
+              v-for="group in otherUsableGroups"
+              :key="group.key"
+              class="local-quick-chip"
+              type="button"
+              :aria-pressed="false"
+              :disabled="toggling"
+              @click="emit('selectActive', group.candidate.id)"
+            >
+              <img :src="candidateIcon(group.candidate)" alt="" @error="useGenericIcon" />
+              <span>{{ group.candidate.clientName || group.candidate.processName || copy.localProxy }}</span>
+              <code>:{{ group.candidate.port }}</code>
+            </button>
+          </div>
           <div v-if="!active.available" class="local-recovery-box" role="status">
             <p class="local-caption">
               {{
@@ -97,7 +134,7 @@ function showOverview() { localView.value = "overview"; if (content.value) conte
         <section v-show="localView === 'advanced'" class="local-candidates local-section">
           <header class="local-section-heading"><div class="local-title-help"><h2>{{ copy.localCandidates }} <span class="local-caption">{{ clientGroups.length }}</span></h2><HelpTooltip :label="copy.localRecommendationTitle" :text="`${copy.localRecommendationHint} ${copy.localSelectionHint}`" pinnable /></div><button class="local-text-button" type="button" @click="showAdvanced('.local-manual')">{{ copy.localManual }}</button></header>
           <ul v-if="candidates.length" class="local-candidate-list">
-            <li v-for="group in clientGroups" :key="group.key">
+            <li v-for="group in clientGroups" :key="group.key" class="local-candidate-card" :class="{ 'is-selected': group.selected }">
               <div class="local-candidate-row">
                 <button class="local-client-choice" type="button" :aria-pressed="group.candidate.id === active.selectedCandidateId" :disabled="toggling || !candidateUsable(group.candidate)" @click="emit('selectActive', group.candidate.id)">
                   <img :src="candidateIcon(group.candidate)" alt="" @error="useGenericIcon" />
@@ -106,9 +143,17 @@ function showOverview() { localView.value = "overview"; if (content.value) conte
                 </button>
                 <button v-if="candidateUsable(group.candidate)" class="secondary-action local-apply-choice" type="button" :disabled="toggling || !supportsScope(group.candidate.protocol)" @click="emit('selectAndApply', group.candidate.id)">{{ copy.localSelectAndApply }}</button>
               </div>
-              <details v-if="group.endpoints.length > 1" class="local-endpoint-details">
-                <summary>{{ copy.localEndpointCount.replace('{count}', String(group.endpoints.length)) }}</summary>
-                <button v-for="endpoint in group.endpoints" :key="endpoint.id" type="button" :aria-pressed="endpoint.id === active.selectedCandidateId" :disabled="toggling || !candidateUsable(endpoint)" @click="emit('selectActive', endpoint.id)"><code>{{ candidateEndpoint(endpoint) }} · {{ endpoint.protocol }}</code><span>{{ endpoint.id === active.selectedCandidateId ? copy.localSelected : endpoint.id === recommended?.id ? copy.localRecommended : candidateUsable(endpoint) ? copy.localProtocolRecognized : endpoint.listening ? copy.localUnconfirmed : copy.notListening }}</span></button>
+              <div v-if="group.primaryEndpoints.length > 1" class="local-port-bar" role="group" :aria-label="copy.localEndpointCount.replace('{count}', String(group.primaryEndpoints.length))">
+                <button v-for="endpoint in group.primaryEndpoints" :key="endpoint.id" class="local-port-pill" type="button" :aria-pressed="endpoint.id === active.selectedCandidateId" :disabled="toggling || !candidateUsable(endpoint)" @click="emit('selectActive', endpoint.id)">
+                  <code>:{{ endpoint.port }}</code>
+                  <span>{{ endpoint.protocol }}</span>
+                </button>
+              </div>
+              <details v-if="group.extraEndpoints.length" class="local-endpoint-details">
+                <summary>{{ copy.localMoreAddresses.replace('{count}', String(group.extraEndpoints.length)) }}</summary>
+                <div class="local-endpoint-extra-list">
+                  <button v-for="endpoint in group.extraEndpoints" :key="endpoint.id" type="button" :aria-pressed="endpoint.id === active.selectedCandidateId" :disabled="toggling || !candidateUsable(endpoint)" @click="emit('selectActive', endpoint.id)"><code>{{ candidateEndpoint(endpoint) }}</code><span>{{ endpoint.protocol }} · {{ candidateHostTag(endpoint) }}</span></button>
+                </div>
               </details>
             </li>
           </ul>

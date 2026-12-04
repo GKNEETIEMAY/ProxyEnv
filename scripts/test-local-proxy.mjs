@@ -41,8 +41,22 @@ test("one client groups IPv4, IPv6 and ports while retaining the chosen endpoint
   const grouped = groupProxyCandidates(candidates, "http");
   assert.equal(grouped.length, 2);
   assert.equal(grouped[0].endpoints.length, 3);
+  assert.equal(grouped[0].primaryEndpoints.map(item => item.id).join(","), "v4,http", "Dual-stack IPv6 duplicate is moved to secondary addresses");
+  assert.equal(grouped[0].extraEndpoints.map(item => item.id).join(","), "v6");
   assert.equal(grouped[0].candidate.id, "http");
+  assert.equal(grouped[0].selected, true);
   assert.equal(groupProxyCandidates(candidates, null)[0].candidate.id, "v4");
+
+  // Selecting the second client pins it to the top of the list.
+  const pinned = groupProxyCandidates(candidates, "clash");
+  assert.equal(pinned[0].candidate.id, "clash");
+  assert.equal(pinned[0].selected, true);
+  assert.equal(pinned[1].candidate.id, "v4");
+
+  // Explicitly selecting an IPv6 endpoint keeps it visible in primaryEndpoints.
+  const ipv6Selected = groupProxyCandidates(candidates, "v6");
+  assert.equal(ipv6Selected[0].primaryEndpoints.map(item => item.id).join(","), "v6,http");
+  assert.equal(ipv6Selected[0].extraEndpoints.map(item => item.id).join(","), "v4");
 });
 
 test("unknown proxies are not conflated and unavailable selections remain explicit", () => {

@@ -44,7 +44,9 @@ const en = {
   localRedetect: "Re-detect",
   localProtocolMismatch: "Protocol mismatch",
   localSelectedNotApplied: "Proxy selected, not yet applied to user environment variables.",
-  localAppliedUnavailable: "Environment variables are configured, but the selected proxy is currently unavailable."
+  localAppliedUnavailable: "Environment variables are configured, but the selected proxy is currently unavailable.",
+  localQuickSwitch: "Quick switch",
+  localMoreAddresses: "More addresses ({count})"
 };
 type LocalCopy = { [K in keyof typeof en]: string };
 const zh: LocalCopy = {
@@ -93,7 +95,9 @@ const zh: LocalCopy = {
   localRedetect: "重新检测",
   localProtocolMismatch: "协议不匹配",
   localSelectedNotApplied: "已选择代理，尚未应用到用户环境变量。",
-  localAppliedUnavailable: "环境变量已配置，但当前所选代理不可用。"
+  localAppliedUnavailable: "环境变量已配置，但当前所选代理不可用。",
+  localQuickSwitch: "快速切换",
+  localMoreAddresses: "更多地址（{count}）"
 };
 const ja: LocalCopy = {
   localCollapseValue: "値を折りたたむ",
@@ -141,7 +145,9 @@ const ja: LocalCopy = {
   localRedetect: "再検出",
   localProtocolMismatch: "方式が不一致",
   localSelectedNotApplied: "選択済みですが、ユーザー環境変数には未適用です。",
-  localAppliedUnavailable: "環境変数は設定済みですが、選択中のプロキシは利用できません。"
+  localAppliedUnavailable: "環境変数は設定済みですが、選択中のプロキシは利用できません。",
+  localQuickSwitch: "クイック切替",
+  localMoreAddresses: "その他のアドレス（{count}）"
 };
 const ko: LocalCopy = {
   localCollapseValue: "값 접기",
@@ -189,6 +195,8 @@ const ko: LocalCopy = {
   localRedetect: "다시 감지",
   localProtocolMismatch: "프로토콜 불일치",
   localSelectedNotApplied: "프록시가 선택되었지만 아직 사용자 환경 변수에 적용되지 않았습니다.",
-  localAppliedUnavailable: "환경 변수는 설정되어 있으나 선택한 프록시를 현재 사용할 수 없습니다."
+  localAppliedUnavailable: "환경 변수는 설정되어 있으나 선택한 프록시를 현재 사용할 수 없습니다.",
+  localQuickSwitch: "빠른 전환",
+  localMoreAddresses: "추가 주소 ({count})"
 };
 export const localProxyMessages = { en, "zh-CN": zh, ja, ko };
