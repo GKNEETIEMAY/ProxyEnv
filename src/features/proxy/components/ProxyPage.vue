@@ -17,12 +17,11 @@ const localView = ref<"overview" | "advanced">("overview");
 const content = ref<HTMLElement>();
 const active = computed(() => props.environment.activeProxy);
 const clientGroups = computed(() => groupProxyCandidates(props.candidates, active.value.selectedCandidateId));
-const activeGroup = computed(() => clientGroups.value.find(group => group.selected));
-const otherUsableGroups = computed(() => clientGroups.value.filter(group => !group.selected && candidateUsable(group.candidate)));
+const usableClientGroups = computed(() => clientGroups.value.filter(group => candidateUsable(group.candidate)));
 const showOverviewQuickSwitch = computed(() =>
   localView.value === "overview" &&
   active.value.available &&
-  ((activeGroup.value?.primaryEndpoints.length ?? 0) > 1 || otherUsableGroups.value.length > 0)
+  usableClientGroups.value.length > 1
 );
 const recommended = computed(() => props.candidates.find(candidateUsable));
 const source = computed(() => ({ auto: props.copy.activeProxyAuto, user: props.copy.activeProxyUser, systemProxy: props.copy.activeProxySystem, manual: props.copy.manualProxy })[active.value.selectionSource]);
@@ -74,26 +73,12 @@ function showOverview() { localView.value = "overview"; if (content.value) conte
           </div>
           <div v-if="showOverviewQuickSwitch" class="local-quick-switch" role="group" :aria-label="copy.localQuickSwitch">
             <span class="local-quick-label">{{ copy.localQuickSwitch }}</span>
-            <template v-if="activeGroup && activeGroup.primaryEndpoints.length > 1">
-              <button
-                v-for="endpoint in activeGroup.primaryEndpoints"
-                :key="endpoint.id"
-                class="local-quick-chip"
-                type="button"
-                :aria-pressed="endpoint.id === active.selectedCandidateId"
-                :disabled="toggling || !candidateUsable(endpoint)"
-                @click="emit('selectActive', endpoint.id)"
-              >
-                <code>:{{ endpoint.port }}</code>
-                <small>{{ endpoint.protocol }}</small>
-              </button>
-            </template>
             <button
-              v-for="group in otherUsableGroups"
+              v-for="group in usableClientGroups"
               :key="group.key"
               class="local-quick-chip"
               type="button"
-              :aria-pressed="false"
+              :aria-pressed="group.selected"
               :disabled="toggling"
               @click="emit('selectActive', group.candidate.id)"
             >

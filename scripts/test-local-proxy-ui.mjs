@@ -20,8 +20,11 @@ try {
   assert.equal(await page.locator('.variables-section').isVisible(), true, 'Actual environment values are visible in overview');
   assert.equal(await page.locator('.network-observation-panel').isVisible(), true, 'System observations remain directly visible in overview');
   assert.equal(await page.locator('.network-observation-panel').evaluate(node => node.previousElementSibling.classList.contains('local-active')), true, 'Observations stay below the selected proxy');
-  assert.equal(await page.locator('.local-quick-switch').isVisible(), true, 'Overview exposes quick port/client switching');
-  assert.equal(await page.locator('.local-quick-chip').count(), 2, 'Dual-stack IPv6 duplicate does not clutter overview quick switch');
+  assert.equal(await page.locator('.local-quick-switch').count(), 0, 'Overview stays minimal when only one usable client is running');
+  await page.evaluate(() => { fixture.state.candidates[3].listening = true; });
+  assert.equal(await page.locator('.local-quick-switch').isVisible(), true, 'Overview exposes quick switching when multiple clients are usable');
+  assert.equal(await page.locator('.local-quick-chip').count(), 2, 'Overview quick switch lists distinct proxy clients only');
+  await page.evaluate(() => { fixture.state.candidates[3].listening = false; });
   assert.equal(await page.locator('.local-connectivity-trigger').isVisible(), true);
   assert.equal(await page.locator('.local-connectivity').count(), 0, 'Overview uses the inline status, not another section');
   assert.match(await page.locator('.variable-table').innerText(), /HTTP_PROXY.*http:\/\/127.0.0.1:10809/s);
