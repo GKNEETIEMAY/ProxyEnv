@@ -44,6 +44,7 @@
 | M3.2-E / M3.3 / M3.4 | [桌面集成审查](V0.3.0_M3_2E_DESKTOP_INTEGRATION_REVIEW.md) · [Windows 进程环境](V0.3.0_M3_3_WINDOWS_PROCESS_ENVIRONMENT_REVIEW.md) · [Windows 桥接前端集成](V0.3.0_M3_4_WINDOWS_BRIDGE_INTEGRATION_REVIEW.md) |
 | M4 / M5-Ready | [CC Switch 与 AI 集成](V0.3.0_M4_CC_SWITCH_AI_INTEGRATION_REVIEW.md) · [Windows 桌面生产接线决策](V0.3.0_WINDOWS_DESKTOP_PRODUCTION_DECISION.md) · [M5-Ready 生产集成审查](V0.3.0_M5_READINESS_REVIEW.md) · [M5 人工验收手册](V0.3.0_M5_MANUAL_ACCEPTANCE.md) |
 | 工作包 A | [本地代理历史缺陷整改验收报告](V0.3.0_LOCAL_PROXY_REMEDIATION_REVIEW.md) |
+| 工作包 B | [远程连接、认证与状态缺陷整改验收报告](V0.3.0_REMOTE_CONNECTION_REMEDIATION_REVIEW.md) |
 
 ## v0.2.2 本机环境
 
