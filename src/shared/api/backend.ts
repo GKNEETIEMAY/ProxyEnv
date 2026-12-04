@@ -8,6 +8,8 @@ export const backend = {
   enableProxyEnvironment: (expectedRevision: number) => invoke<EnvironmentStatus>("enable_proxy_environment", { expectedRevision }),
   syncProxyEnvironment: (expectedRevision: number) => invoke<EnvironmentStatus>("sync_proxy_environment", { expectedRevision }),
   selectActiveProxy: (candidateId: string) => invoke<EnvironmentStatus>("select_active_proxy", { candidateId }),
+  selectAndApplyProxy: (candidateId: string, expectedRevision?: number) =>
+    invoke<EnvironmentStatus>("select_and_apply_proxy", { candidateId, expectedRevision: expectedRevision ?? null }),
   activeProxyContext: () => invoke<ActiveProxyContext>("get_active_proxy_context"),
   testCurrentProxyConnectivity: (expectedRevision: number) => invoke<ProxyConnectivityResult>("test_current_proxy_connectivity", { expectedRevision }),
   lastProxyConnectivity: () => invoke<ProxyConnectivityResult | null>("get_last_proxy_connectivity_result"),

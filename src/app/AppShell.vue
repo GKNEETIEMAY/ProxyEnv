@@ -331,6 +331,36 @@ async function selectActiveProxy(candidateId: string) {
   }
 }
 
+async function selectAndApplyProxy(candidateId: string) {
+  if (toggling.value) return;
+  refreshEpoch.invalidate();
+  toggling.value = true;
+  error.value = "";
+  try {
+    if (reviewPreview) {
+      const candidate = candidates.value.find((candidate) => candidate.id === candidateId);
+      if (candidate?.listening) {
+        environment.value.activeProxy = {
+          candidate, selectedCandidateId: candidate.id, selectionSource: "user", available: true,
+          revision: activeProxyContext.value.revision + 1
+        };
+        environment.value.matchesActiveProxy = true;
+        environment.value.state = "enabled";
+      }
+    } else {
+      await persistProxySettings();
+      acceptEnvironmentStatus(await backend.selectAndApplyProxy(candidateId, activeProxyContext.value.revision));
+      await refresh(true);
+    }
+  } catch (cause) {
+    error.value = String(cause);
+  } finally {
+    refreshEpoch.invalidate();
+    toggling.value = false;
+    await refresh(true);
+  }
+}
+
 async function applyDetectedProxy() {
   if (toggling.value) return;
   refreshEpoch.invalidate();
@@ -970,6 +1000,7 @@ onBeforeUnmount(() => {
       @refresh="refresh(false)"
       @apply-detected="applyDetectedProxy"
       @select-active="selectActiveProxy"
+      @select-and-apply="selectAndApplyProxy"
       @apply-manual="applyManualProxy"
       @disable="disableEnvironment"
       @restore="restoreEnvironment"

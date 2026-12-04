@@ -34,7 +34,17 @@ const en = {
   localSuccess: "Passed", localFailure: "Failed", localUnknown: "Unknown",
   localErrorUnavailable: "Proxy unavailable", localErrorHandshake: "Proxy handshake failed", localErrorTimeout: "Connection timed out",
   localErrorTls: "TLS negotiation failed", localErrorRejected: "Remote service rejected the request", localErrorHttp: "Unexpected HTTP status", localErrorNetwork: "Network request failed",
-  localSource: "Detection source", localSourceProcess: "Process listener", localSourceProbe: "Protocol probe", localSourceConfig: "Client configuration", localSourceComposite: "Multiple signals"
+  localSource: "Detection source", localSourceProcess: "Process listener", localSourceProbe: "Protocol probe", localSourceConfig: "Client configuration", localSourceComposite: "Multiple signals",
+  localSelectAndApply: "Select & apply",
+  localSwitchAndApplyNewEndpoint: "Switch & apply new endpoint",
+  localSelectNewEndpointOnly: "Select only",
+  localEndpointChangedHint: "This client is now listening on {endpoint}. Confirm to switch.",
+  localProtocolChangedHint: "The proxy protocol on this endpoint changed. Confirm before applying.",
+  localAmbiguousRecoveryHint: "Multiple endpoints were detected for this client. Choose one manually.",
+  localRedetect: "Re-detect",
+  localProtocolMismatch: "Protocol mismatch",
+  localSelectedNotApplied: "Proxy selected, not yet applied to user environment variables.",
+  localAppliedUnavailable: "Environment variables are configured, but the selected proxy is currently unavailable."
 };
 type LocalCopy = { [K in keyof typeof en]: string };
 const zh: LocalCopy = {
@@ -73,7 +83,17 @@ const zh: LocalCopy = {
   localSuccess: "通过", localFailure: "失败", localUnknown: "未知",
   localErrorUnavailable: "代理不可用", localErrorHandshake: "代理握手失败", localErrorTimeout: "连接超时",
   localErrorTls: "TLS 协商失败", localErrorRejected: "远端服务拒绝请求", localErrorHttp: "HTTP 状态异常", localErrorNetwork: "网络请求失败",
-  localSource: "检测来源", localSourceProcess: "进程监听", localSourceProbe: "协议探测", localSourceConfig: "客户端配置", localSourceComposite: "综合证据"
+  localSource: "检测来源", localSourceProcess: "进程监听", localSourceProbe: "协议探测", localSourceConfig: "客户端配置", localSourceComposite: "综合证据",
+  localSelectAndApply: "选择并应用",
+  localSwitchAndApplyNewEndpoint: "切换并应用新端点",
+  localSelectNewEndpointOnly: "仅选择新端点",
+  localEndpointChangedHint: "检测到该客户端的新端点 {endpoint}，请确认是否切换。",
+  localProtocolChangedHint: "该端点的代理协议已变化，请确认后再应用。",
+  localAmbiguousRecoveryHint: "检测到该客户端存在多个可用端点，请手动选择。",
+  localRedetect: "重新检测",
+  localProtocolMismatch: "协议不匹配",
+  localSelectedNotApplied: "已选择代理，尚未应用到用户环境变量。",
+  localAppliedUnavailable: "环境变量已配置，但当前所选代理不可用。"
 };
 const ja: LocalCopy = {
   localCollapseValue: "値を折りたたむ",
@@ -111,7 +131,17 @@ const ja: LocalCopy = {
   localSuccess: "成功", localFailure: "失敗", localUnknown: "不明",
   localErrorUnavailable: "プロキシ利用不可", localErrorHandshake: "プロキシ接続交渉失敗", localErrorTimeout: "接続タイムアウト",
   localErrorTls: "TLS 交渉失敗", localErrorRejected: "接続先が要求を拒否", localErrorHttp: "HTTP 状態異常", localErrorNetwork: "ネットワーク要求失敗",
-  localSource: "検出元", localSourceProcess: "プロセス待受", localSourceProbe: "方式の検出", localSourceConfig: "クライアント設定", localSourceComposite: "複数の情報"
+  localSource: "検出元", localSourceProcess: "プロセス待受", localSourceProbe: "方式の検出", localSourceConfig: "クライアント設定", localSourceComposite: "複数の情報",
+  localSelectAndApply: "選択して適用",
+  localSwitchAndApplyNewEndpoint: "新しい接続先に切替えて適用",
+  localSelectNewEndpointOnly: "選択のみ",
+  localEndpointChangedHint: "このクライアントの新しい待受先 {endpoint} を検出しました。切替を確認してください。",
+  localProtocolChangedHint: "この接続先のプロキシ方式が変更されました。確認してから適用してください。",
+  localAmbiguousRecoveryHint: "このクライアントで複数の候補が見つかりました。手動で選択してください。",
+  localRedetect: "再検出",
+  localProtocolMismatch: "方式が不一致",
+  localSelectedNotApplied: "選択済みですが、ユーザー環境変数には未適用です。",
+  localAppliedUnavailable: "環境変数は設定済みですが、選択中のプロキシは利用できません。"
 };
 const ko: LocalCopy = {
   localCollapseValue: "값 접기",
@@ -149,6 +179,16 @@ const ko: LocalCopy = {
   localSuccess: "성공", localFailure: "실패", localUnknown: "알 수 없음",
   localErrorUnavailable: "프록시 사용 불가", localErrorHandshake: "프록시 핸드셰이크 실패", localErrorTimeout: "연결 시간 초과",
   localErrorTls: "TLS 협상 실패", localErrorRejected: "원격 서비스가 요청 거부", localErrorHttp: "HTTP 상태 오류", localErrorNetwork: "네트워크 요청 실패",
-  localSource: "감지 출처", localSourceProcess: "프로세스 수신", localSourceProbe: "프로토콜 검사", localSourceConfig: "클라이언트 설정", localSourceComposite: "여러 신호"
+  localSource: "감지 출처", localSourceProcess: "프로세스 수신", localSourceProbe: "프로토콜 검사", localSourceConfig: "클라이언트 설정", localSourceComposite: "여러 신호",
+  localSelectAndApply: "선택 후 적용",
+  localSwitchAndApplyNewEndpoint: "새 주소로 전환 및 적용",
+  localSelectNewEndpointOnly: "선택만 하기",
+  localEndpointChangedHint: "이 클라이언트의 새 주소 {endpoint}가 감지되었습니다. 전환 여부를 확인하세요.",
+  localProtocolChangedHint: "이 주소의 프록시 프로토콜이 변경되었습니다. 확인 후 적용하세요.",
+  localAmbiguousRecoveryHint: "이 클라이언트에 여러 후보가 감지되었습니다. 직접 선택하세요.",
+  localRedetect: "다시 감지",
+  localProtocolMismatch: "프로토콜 불일치",
+  localSelectedNotApplied: "프록시가 선택되었지만 아직 사용자 환경 변수에 적용되지 않았습니다.",
+  localAppliedUnavailable: "환경 변수는 설정되어 있으나 선택한 프록시를 현재 사용할 수 없습니다."
 };
 export const localProxyMessages = { en, "zh-CN": zh, ja, ko };

@@ -18,6 +18,7 @@ const summary = computed(() => {
   if (!result.value) return props.copy.localNotTested;
   if (expired.value) return props.copy.localExpired;
   if (!result.value.localListenerOk) return props.copy.notListening;
+  if (!result.value.protocolOk) return props.copy.localProtocolMismatch;
   if (!result.value.targets.length) return props.copy.localUnconfirmed;
   return props.copy.localTestPassed.replace("{passed}", String(result.value.targets.filter(target => target.success).length)).replace("{total}", String(result.value.targets.length));
 });
@@ -41,7 +42,7 @@ const testHelp = computed(() => [props.copy.localTestHint, props.copy.localAutoC
         <div class="local-connectivity-summary" aria-live="polite"><StatusIndicator :state="tone" :label="summary" /></div>
         <div v-if="result && detailed" class="local-probe-stages">
           <span>{{ copy.localListener }} <StatusIndicator :state="expired ? 'idle' : result.localListenerOk ? 'healthy' : 'failed'" :label="result.localListenerOk ? copy.listening : copy.notListening" /></span>
-          <span>{{ copy.localProtocol }} <StatusIndicator :state="expired ? 'idle' : !result.localListenerOk ? 'idle' : result.protocolOk ? 'healthy' : 'warning'" :label="!result.localListenerOk ? copy.localSkipped : result.protocolOk ? copy.localConfirmed : copy.localUnconfirmed" /></span>
+          <span>{{ copy.localProtocol }} <StatusIndicator :state="expired ? 'idle' : !result.localListenerOk ? 'idle' : result.protocolOk ? 'healthy' : 'warning'" :label="!result.localListenerOk ? copy.localSkipped : result.protocolOk ? copy.localConfirmed : copy.localProtocolMismatch" /></span>
         </div>
       </div>
       <button class="secondary-action" type="button" :disabled="!available || busy || connectivity.testing" @click="emit('test')">{{ connectivity.testing ? copy.localTesting : copy.localTest }}</button>

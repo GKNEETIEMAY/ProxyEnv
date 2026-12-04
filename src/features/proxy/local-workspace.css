@@ -48,10 +48,16 @@
 .local-connectivity .secondary-action { min-height:36px; padding:8px 13px; font-size:11px; }
 .local-candidate-list,.local-targets { padding:0; margin:0; list-style:none; }
 .local-candidate-list li + li { margin-top:5px; }
-.local-candidate-list button { display:flex; align-items:center; gap:10px; width:100%; padding:10px; text-align:left; border:1px solid transparent; border-radius:10px; background:transparent; color:var(--ink); cursor:pointer; }
-.local-candidate-list button[aria-pressed="true"] { border-color:var(--line-strong); background:var(--surface-strong); }
-.local-candidate-list button:hover:not(:disabled) { background:var(--accent-soft); }
-.local-candidate-list button:disabled { cursor:default; }
+.local-candidate-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.local-candidate-list .local-client-choice { display:flex; align-items:center; gap:10px; flex:1; min-width:220px; width:100%; padding:10px; text-align:left; border:1px solid transparent; border-radius:10px; background:transparent; color:var(--ink); cursor:pointer; }
+.local-candidate-list .local-client-choice[aria-pressed="true"],.local-candidate-list .local-endpoint-details button[aria-pressed="true"] { border-color:var(--line-strong); background:var(--surface-strong); }
+.local-candidate-list .local-client-choice:hover:not(:disabled),.local-candidate-list .local-endpoint-details button:hover:not(:disabled) { background:var(--accent-soft); }
+.local-candidate-list .local-client-choice:disabled,.local-candidate-list .local-endpoint-details button:disabled { cursor:default; }
+.local-apply-choice { flex:none; min-height:32px; padding:6px 11px; font-size:11px; white-space:nowrap; }
+.local-recovery-box { margin-top:10px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface-strong); }
+.local-recovery-box .local-caption { margin:0; }
+.local-recovery-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:8px; }
+.local-recovery-actions :is(.primary-action,.secondary-action) { min-height:30px; padding:5px 10px; font-size:11px; }
 .local-candidate-list img { width:30px; height:30px; object-fit:contain; flex:none; }
 .local-candidate-copy { display:grid; gap:4px; min-width:0; flex:1; font-size:12px; }
 .local-candidate-copy :is(code,small) { color:var(--muted); font-size:10px; overflow-wrap:anywhere; }
@@ -59,7 +65,7 @@
 .local-candidate-state > small { color:var(--accent-strong); font-size:11px; }
 .local-endpoint-details { margin:0 10px 10px 50px; font-size:11px; }
 .local-endpoint-details summary { padding:8px 0; color:var(--muted); cursor:pointer; }
-.local-candidate-list .local-endpoint-details button { justify-content:space-between; flex-wrap:wrap; font-size:11px; }
+.local-candidate-list .local-endpoint-details button { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; width:100%; padding:10px; text-align:left; border:1px solid transparent; border-radius:10px; background:transparent; color:var(--ink); cursor:pointer; font-size:11px; }
 .local-endpoint-details code { overflow-wrap:anywhere; }
 .local-endpoint-details button span { color:var(--muted); }
 .local-workspace summary:focus-visible { outline:2px solid var(--focus); outline-offset:3px; }

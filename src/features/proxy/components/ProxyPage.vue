@@ -12,7 +12,7 @@ import LocalProxyManual from "./LocalProxyManual.vue";
 import LocalEnvironmentVariables from "./LocalEnvironmentVariables.vue";
 
 const props = defineProps<{ copy: Copy; environment: EnvironmentStatus; candidates: ProxyCandidate[]; detected?: ProxyCandidate; systemProxy?: ProxyCandidate; tun: TunObservation; error: string; loading: boolean; stale: boolean; toggling: boolean; copiedEndpoint: boolean; selectedVariables: ManagedProxyVariable[]; inspectManualEndpoint: (endpoint: ProxyEndpoint) => Promise<ProxyEndpointInspection>; connectivity: ConnectivityView; now: number }>();
-const emit = defineEmits<{ refresh: []; applyDetected: []; selectActive: [candidateId: string]; applyManual: [endpoint: ProxyEndpoint]; disable: []; restore: []; copyEndpoint: [candidate: ProxyCandidate]; toggleVariable: [name: string]; openAssistant: []; testConnectivity: [] }>();
+const emit = defineEmits<{ refresh: []; applyDetected: []; selectActive: [candidateId: string]; selectAndApply: [candidateId: string]; applyManual: [endpoint: ProxyEndpoint]; disable: []; restore: []; copyEndpoint: [candidate: ProxyCandidate]; toggleVariable: [name: string]; openAssistant: []; testConnectivity: [] }>();
 const localView = ref<"overview" | "advanced">("overview");
 const content = ref<HTMLElement>();
 const active = computed(() => props.environment.activeProxy);
@@ -22,7 +22,10 @@ const source = computed(() => ({ auto: props.copy.activeProxyAuto, user: props.c
 const stateLabel = computed(() => ({ disabled: props.copy.environmentDisabled, partial: props.copy.environmentPartial, enabled: props.copy.environmentEnabled, mismatch: props.copy.environmentMismatch })[props.environment.state]);
 const stateHint = computed(() => ({ disabled: props.copy.environmentOffHint, partial: props.copy.partialHint, enabled: props.copy.environmentOnHint, mismatch: props.copy.mismatchHint })[props.environment.state]);
 const scope = computed(() => (["http", "https", "all"] as const).filter(name => props.selectedVariables.includes(name)).map(name => `${name.toUpperCase()}_PROXY`));
-const scopeSupported = computed(() => props.selectedVariables.some(name => supportsProxyVariable(active.value.candidate?.protocol ?? "unknown", name)));
+function supportsScope(protocol?: ProxyCandidate["protocol"]) {
+  return props.selectedVariables.some(name => supportsProxyVariable(protocol ?? "unknown", name));
+}
+const scopeSupported = computed(() => supportsScope(active.value.candidate?.protocol));
 const managedCount = computed(() => props.environment.entries.filter(entry => entry.exists && /^(HTTP|HTTPS|ALL)_PROXY$/i.test(entry.name)).length);
 const detectionSources = computed(() => ({ windowsSystemProxy: props.copy.windowsSystemProxy, processListener: props.copy.localSourceProcess, protocolProbe: props.copy.localSourceProbe, clientConfig: props.copy.localSourceConfig, composite: props.copy.localSourceComposite }));
 async function showAdvanced(target?: string) {
@@ -62,7 +65,30 @@ function showOverview() { localView.value = "overview"; if (content.value) conte
               <button class="local-copy-button" type="button" :aria-label="copiedEndpoint ? copy.endpointCopied : copy.copyEndpoint" :title="copiedEndpoint ? copy.endpointCopied : copy.copyEndpoint" @click="emit('copyEndpoint', detected)"><svg viewBox="0 0 20 20" aria-hidden="true"><path v-if="copiedEndpoint" d="m4.5 10.2 3.2 3.2 7.8-7.8"/><template v-else><rect x="6.5" y="6.5" width="9" height="9" rx="1.6"/><path d="M13.5 6.5V5A1.5 1.5 0 0 0 12 3.5H5A1.5 1.5 0 0 0 3.5 5v7A1.5 1.5 0 0 0 5 13.5h1.5"/></template></svg></button>
             </div>
           </div>
-          <p v-if="!active.available" class="local-caption">{{ detected ? copy.localUnavailableHint : copy.noProxyHint }} <button class="local-text-button" type="button" @click="showAdvanced('.local-manual')">{{ copy.localManual }}</button></p>
+          <div v-if="!active.available" class="local-recovery-box" role="status">
+            <p class="local-caption">
+              {{
+                !detected
+                  ? copy.noProxyHint
+                  : active.recoveryCandidate
+                    ? active.recoveryReason === "protocolChanged"
+                      ? copy.localProtocolChangedHint
+                      : copy.localEndpointChangedHint.replace("{endpoint}", candidateEndpoint(active.recoveryCandidate))
+                    : active.recoveryReason === "ambiguousCandidates"
+                      ? copy.localAmbiguousRecoveryHint
+                      : copy.localUnavailableHint
+              }}
+            </p>
+            <div class="local-recovery-actions">
+              <template v-if="active.recoveryCandidate">
+                <button class="primary-action" type="button" :disabled="toggling || !supportsScope(active.recoveryCandidate.protocol)" @click="emit('selectAndApply', active.recoveryCandidate.id)">{{ copy.localSwitchAndApplyNewEndpoint }}</button>
+                <button class="secondary-action" type="button" :disabled="toggling" @click="emit('selectActive', active.recoveryCandidate.id)">{{ copy.localSelectNewEndpointOnly }}</button>
+              </template>
+              <button class="secondary-action" type="button" :disabled="loading || toggling" @click="emit('refresh')">{{ copy.localRedetect }}</button>
+              <button v-if="candidates.length" class="local-text-button" type="button" @click="showAdvanced('.local-candidates')">{{ copy.localSwitch }}</button>
+              <button class="local-text-button" type="button" @click="showAdvanced('.local-manual')">{{ copy.localManual }}</button>
+            </div>
+          </div>
         </section>
 
         <NetworkObservationPanel :copy="copy" :system-proxy="systemProxy" :tun="tun" :loading="loading" :compact="localView === 'overview'" context="console" />
@@ -72,11 +98,14 @@ function showOverview() { localView.value = "overview"; if (content.value) conte
           <header class="local-section-heading"><div class="local-title-help"><h2>{{ copy.localCandidates }} <span class="local-caption">{{ clientGroups.length }}</span></h2><HelpTooltip :label="copy.localRecommendationTitle" :text="`${copy.localRecommendationHint} ${copy.localSelectionHint}`" pinnable /></div><button class="local-text-button" type="button" @click="showAdvanced('.local-manual')">{{ copy.localManual }}</button></header>
           <ul v-if="candidates.length" class="local-candidate-list">
             <li v-for="group in clientGroups" :key="group.key">
-              <button class="local-client-choice" type="button" :aria-pressed="group.candidate.id === active.selectedCandidateId" :disabled="toggling || !candidateUsable(group.candidate)" @click="emit('selectActive', group.candidate.id)">
-                <img :src="candidateIcon(group.candidate)" alt="" @error="useGenericIcon" />
-                <span class="local-candidate-copy"><strong>{{ group.candidate.clientName || group.candidate.processName || copy.localProxy }}</strong><code>{{ candidateEndpoint(group.candidate) }} · {{ group.candidate.protocol }}</code><small>{{ group.candidate.source.map(item => detectionSources[item]).join(' · ') }}</small></span>
-                <span class="local-candidate-state"><small v-if="group.candidate.id === recommended?.id">{{ copy.localRecommended }}</small><StatusIndicator :state="group.candidate.id === active.selectedCandidateId ? active.available ? 'healthy' : 'warning' : 'idle'" :label="group.candidate.id === active.selectedCandidateId ? copy.localSelected : candidateUsable(group.candidate) ? copy.localProtocolRecognized : group.candidate.listening ? copy.localUnconfirmed : copy.notListening" /></span>
-              </button>
+              <div class="local-candidate-row">
+                <button class="local-client-choice" type="button" :aria-pressed="group.candidate.id === active.selectedCandidateId" :disabled="toggling || !candidateUsable(group.candidate)" @click="emit('selectActive', group.candidate.id)">
+                  <img :src="candidateIcon(group.candidate)" alt="" @error="useGenericIcon" />
+                  <span class="local-candidate-copy"><strong>{{ group.candidate.clientName || group.candidate.processName || copy.localProxy }}</strong><code>{{ candidateEndpoint(group.candidate) }} · {{ group.candidate.protocol }}</code><small>{{ group.candidate.source.map(item => detectionSources[item]).join(' · ') }}</small></span>
+                  <span class="local-candidate-state"><small v-if="group.candidate.id === recommended?.id">{{ copy.localRecommended }}</small><StatusIndicator :state="group.candidate.id === active.selectedCandidateId ? active.available ? 'healthy' : 'warning' : 'idle'" :label="group.candidate.id === active.selectedCandidateId ? copy.localSelected : candidateUsable(group.candidate) ? copy.localProtocolRecognized : group.candidate.listening ? copy.localUnconfirmed : copy.notListening" /></span>
+                </button>
+                <button v-if="candidateUsable(group.candidate)" class="secondary-action local-apply-choice" type="button" :disabled="toggling || !supportsScope(group.candidate.protocol)" @click="emit('selectAndApply', group.candidate.id)">{{ copy.localSelectAndApply }}</button>
+              </div>
               <details v-if="group.endpoints.length > 1" class="local-endpoint-details">
                 <summary>{{ copy.localEndpointCount.replace('{count}', String(group.endpoints.length)) }}</summary>
                 <button v-for="endpoint in group.endpoints" :key="endpoint.id" type="button" :aria-pressed="endpoint.id === active.selectedCandidateId" :disabled="toggling || !candidateUsable(endpoint)" @click="emit('selectActive', endpoint.id)"><code>{{ candidateEndpoint(endpoint) }} · {{ endpoint.protocol }}</code><span>{{ endpoint.id === active.selectedCandidateId ? copy.localSelected : endpoint.id === recommended?.id ? copy.localRecommended : candidateUsable(endpoint) ? copy.localProtocolRecognized : endpoint.listening ? copy.localUnconfirmed : copy.notListening }}</span></button>
@@ -92,6 +121,8 @@ function showOverview() { localView.value = "overview"; if (content.value) conte
             <div class="local-environment-tools"><StatusIndicator :state="stale || environment.state === 'disabled' ? 'idle' : environment.state === 'enabled' ? 'healthy' : 'warning'" :label="stateLabel" /><button v-if="localView === 'overview'" class="local-text-button local-scope-adjust" type="button" :title="scope.join(' · ')" @click="showAdvanced('.variables-section')">{{ copy.localScopeAction }}<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5" /></svg></button></div>
           </header>
           <p v-if="environment.state === 'partial' || environment.state === 'mismatch'" class="local-scope-warning">{{ stateHint }}</p>
+          <p v-else-if="environment.state === 'disabled' && active.available" class="local-caption">{{ copy.localSelectedNotApplied }}</p>
+          <p v-if="environment.state !== 'disabled' && !active.available && detected" class="local-scope-warning" role="status">{{ copy.localAppliedUnavailable }}</p>
           <LocalEnvironmentVariables :copy="copy" :environment="environment" :selected-variables="selectedVariables" :toggling="toggling" :editable="localView === 'advanced'" @toggle-variable="emit('toggleVariable', $event)" />
           <p v-if="active.available && !scopeSupported" class="local-scope-warning" role="status">{{ copy.localScopeUnsupported }}</p>
           <div class="environment-actions">

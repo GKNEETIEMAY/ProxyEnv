@@ -83,12 +83,16 @@ export interface ProxyConnectivityResult {
 
 export type CheckState = "idle" | "checking" | "healthy" | "warning" | "failed" | "disabled";
 
+export type ProxyRecoveryReason = "endpointChanged" | "protocolChanged" | "ambiguousCandidates" | "clientStopped";
+
 export interface ActiveProxyContext {
   selectedCandidateId: string | null;
   candidate: ProxyCandidate | null;
   selectionSource: "auto" | "user" | "systemProxy" | "manual";
   available: boolean;
   revision: number;
+  recoveryCandidate?: ProxyCandidate | null;
+  recoveryReason?: ProxyRecoveryReason | null;
 }
 
 export interface ProxyEndpointInspection {
@@ -101,6 +105,8 @@ export interface ProxyCandidate {
   id: string;
   clientName?: string;
   iconKey?: string;
+  clientIdentity?: string;
+  instanceId?: string;
   processName?: string;
   pid?: number;
   host: string;
