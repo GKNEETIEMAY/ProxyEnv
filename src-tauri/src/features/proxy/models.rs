@@ -63,6 +63,10 @@ pub struct ProxyCandidate {
     pub id: String,
     pub client_name: Option<String>,
     pub icon_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     pub process_name: Option<String>,
     pub pid: Option<u32>,
     pub host: String,

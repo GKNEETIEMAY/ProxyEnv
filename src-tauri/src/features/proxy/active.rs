@@ -20,6 +20,15 @@ pub enum SelectionSource {
     Manual,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProxyRecoveryReason {
+    EndpointChanged,
+    ProtocolChanged,
+    AmbiguousCandidates,
+    ClientStopped,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveProxyContext {
@@ -29,6 +38,10 @@ pub struct ActiveProxyContext {
     pub selection_source: SelectionSource,
     pub available: bool,
     pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_candidate: Option<ProxyCandidate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_reason: Option<ProxyRecoveryReason>,
 }
 
 impl ActiveProxyContext {
@@ -49,83 +62,121 @@ impl ActiveProxyContext {
 struct ActiveProxyStore {
     context: ActiveProxyContext,
     candidates: Vec<ProxyCandidate>,
+    scan_epoch: u64,
 }
 
 impl ActiveProxyStore {
     fn select(&mut self, candidate: ProxyCandidate, source: SelectionSource) {
+        self.scan_epoch += 1;
         self.context = ActiveProxyContext {
             selected_candidate_id: Some(candidate.id.clone()),
             available: usable(&candidate),
             candidate: Some(candidate),
             selection_source: source,
             revision: self.context.revision + 1,
+            recovery_candidate: None,
+            recovery_reason: None,
         };
     }
 
+    #[cfg(test)]
     fn reconcile(&mut self, candidates: Vec<ProxyCandidate>, manual: Option<ProxyCandidate>) {
+        self.reconcile_with_guard(candidates, manual, false);
+    }
+
+    fn reconcile_with_guard(
+        &mut self,
+        candidates: Vec<ProxyCandidate>,
+        manual: Option<ProxyCandidate>,
+        locked_by_active_usage: bool,
+    ) {
         self.candidates = candidates;
-        if let Some(previous) = self.context.candidate.as_ref() {
+        if let Some(previous) = self.context.candidate.clone() {
             let current = if self.context.selection_source == SelectionSource::Manual {
                 manual.as_ref()
             } else {
                 self.candidates
                     .iter()
-                    .find(|candidate| same_identity(previous, candidate))
+                    .find(|candidate| same_identity(&previous, candidate))
                     .or_else(|| {
                         self.candidates
                             .iter()
-                            .find(|candidate| same_restarted_client(previous, candidate))
+                            .find(|candidate| same_restarted_client(&previous, candidate))
                     })
             };
-            let available = current.is_some_and(usable);
-            if available != self.context.available
-                || current.is_some_and(|candidate| {
-                    usable(candidate) && !same_identity(previous, candidate)
-                })
+            if let Some(candidate) = current.filter(|candidate| usable(candidate)).cloned() {
+                if !self.context.available || !same_identity(&previous, &candidate) {
+                    self.context.revision += 1;
+                }
+                self.context.available = true;
+                self.context.selected_candidate_id = Some(candidate.id.clone());
+                self.context.candidate = Some(candidate);
+                self.context.recovery_candidate = None;
+                self.context.recovery_reason = None;
+                return;
+            }
+
+            // LP01: Auto/SystemProxy selections may re-select a usable candidate when
+            // nothing is actively using the previous proxy (no configured env vars and
+            // no active general-proxy remote bridge session).
+            if matches!(
+                self.context.selection_source,
+                SelectionSource::Auto | SelectionSource::SystemProxy
+            ) && !locked_by_active_usage
             {
+                if let Some(replacement) = self
+                    .candidates
+                    .iter()
+                    .find(|candidate| usable(candidate))
+                    .cloned()
+                {
+                    let source = auto_selection_source(&replacement);
+                    self.select(replacement, source);
+                    return;
+                }
+            }
+
+            if self.context.available {
                 self.context.revision += 1;
             }
-            self.context.available = available;
-            if let Some(candidate) = current.filter(|candidate| usable(candidate)) {
-                self.context.selected_candidate_id = Some(candidate.id.clone());
-                self.context.candidate = Some(candidate.clone());
-            } else if let Some(candidate) = self.context.candidate.as_mut() {
+            self.context.available = false;
+            if let Some(candidate) = self.context.candidate.as_mut() {
                 candidate.listening = false;
             }
+            let (recovery_candidate, recovery_reason) =
+                if self.context.selection_source == SelectionSource::Manual {
+                    (None, Some(ProxyRecoveryReason::ClientStopped))
+                } else {
+                    compute_recovery_hint(&previous, &self.candidates)
+                };
+            self.context.recovery_candidate = recovery_candidate;
+            self.context.recovery_reason = recovery_reason;
             return;
         }
-        // Detector ranking is consulted only before the first selection in this session.
+        // Detector ranking is consulted when no selection exists yet.
         if let Some(candidate) = self
             .candidates
             .iter()
             .find(|candidate| usable(candidate))
             .cloned()
         {
-            let source = if candidate
-                .source
-                .iter()
-                .any(|source| matches!(source, DetectionSource::WindowsSystemProxy))
-            {
-                SelectionSource::SystemProxy
-            } else {
-                SelectionSource::Auto
-            };
+            let source = auto_selection_source(&candidate);
             self.select(candidate, source);
         }
     }
 
-    fn refresh(&mut self) {
-        let candidates = super::detect().unwrap_or_default();
-        let manual = if self.context.selection_source == SelectionSource::Manual {
-            self.context.candidate.clone().map(|mut candidate| {
-                candidate.listening = super::inspect_endpoint(&endpoint(&candidate))
-                    .is_ok_and(|inspection| inspection.listening && inspection.protocol_matches);
-                candidate
-            })
-        } else {
-            None
-        };
-        self.reconcile(candidates, manual);
+    fn apply_scan_if_current(
+        &mut self,
+        started_epoch: u64,
+        candidates: Vec<ProxyCandidate>,
+        manual: Option<ProxyCandidate>,
+        locked_by_active_usage: bool,
+    ) -> bool {
+        if self.scan_epoch != started_epoch {
+            return false;
+        }
+        self.reconcile_with_guard(candidates, manual, locked_by_active_usage);
+        true
     }
 
     fn status(&self, selected: &[ProxyVariable]) -> Result<ProxyEnvironmentStatus> {
@@ -133,6 +184,80 @@ impl ActiveProxyStore {
         status.active_proxy = self.context.clone();
         status.candidates = self.candidates.clone();
         Ok(status)
+    }
+}
+
+fn auto_selection_source(candidate: &ProxyCandidate) -> SelectionSource {
+    if candidate
+        .source
+        .iter()
+        .any(|source| matches!(source, DetectionSource::WindowsSystemProxy))
+    {
+        SelectionSource::SystemProxy
+    } else {
+        SelectionSource::Auto
+    }
+}
+
+fn effective_client_identity(candidate: &ProxyCandidate) -> Option<String> {
+    if let Some(identity) = candidate
+        .client_identity
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        return Some(identity.to_owned());
+    }
+    let icon = candidate
+        .icon_key
+        .as_deref()
+        .filter(|key| !key.is_empty() && *key != "generic-proxy")?;
+    let name = candidate
+        .client_name
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    Some(format!("legacy:{icon}:{name}"))
+}
+
+fn compute_recovery_hint(
+    previous: &ProxyCandidate,
+    candidates: &[ProxyCandidate],
+) -> (Option<ProxyCandidate>, Option<ProxyRecoveryReason>) {
+    if let Some(prev_identity) = effective_client_identity(previous) {
+        let matches = candidates
+            .iter()
+            .filter(|candidate| {
+                usable(candidate)
+                    && effective_client_identity(candidate).as_deref()
+                        == Some(prev_identity.as_str())
+            })
+            .collect::<Vec<_>>();
+        return match matches.len() {
+            1 => {
+                let target = matches[0].clone();
+                let reason = if target.host == previous.host
+                    && target.port == previous.port
+                    && target.protocol != previous.protocol
+                {
+                    ProxyRecoveryReason::ProtocolChanged
+                } else {
+                    ProxyRecoveryReason::EndpointChanged
+                };
+                (Some(target), Some(reason))
+            }
+            0 => (None, Some(ProxyRecoveryReason::ClientStopped)),
+            _ => (None, Some(ProxyRecoveryReason::AmbiguousCandidates)),
+        };
+    }
+
+    if candidates.iter().any(|candidate| {
+        usable(candidate)
+            && candidate.host == previous.host
+            && candidate.port == previous.port
+            && candidate.protocol != previous.protocol
+    }) {
+        (None, Some(ProxyRecoveryReason::ProtocolChanged))
+    } else {
+        (None, Some(ProxyRecoveryReason::ClientStopped))
     }
 }
 
@@ -147,29 +272,25 @@ fn same_identity(previous: &ProxyCandidate, current: &ProxyCandidate) -> bool {
         && previous.protocol == current.protocol
         && previous.pid == current.pid
         && previous.process_name == current.process_name
+        && previous.instance_id == current.instance_id
 }
 
 fn same_restarted_client(previous: &ProxyCandidate, current: &ProxyCandidate) -> bool {
-    // A known client can restart its core without changing the selected endpoint.
-    // Never recover by port alone or substitute a different client/protocol.
+    // A known client can restart or update its core without changing the selected endpoint.
+    // Never recover by port alone, never cross clients, and never guess on ambiguous shared cores.
+    let Some(prev_identity) = effective_client_identity(previous) else {
+        return false;
+    };
+    let Some(curr_identity) = effective_client_identity(current) else {
+        return false;
+    };
     usable(current)
         && previous.host == current.host
         && previous.port == current.port
         && previous.protocol == current.protocol
-        && previous
-            .process_name
-            .as_ref()
-            .is_some_and(|name| !name.is_empty())
-        && previous.process_name == current.process_name
         && previous.pid.is_some()
         && current.pid.is_some()
-        && previous.client_name.is_some()
-        && previous.client_name == current.client_name
-        && previous
-            .icon_key
-            .as_deref()
-            .is_some_and(|key| !key.is_empty() && key != "generic-proxy")
-        && previous.icon_key == current.icon_key
+        && prev_identity == curr_identity
 }
 
 pub fn endpoint(candidate: &ProxyCandidate) -> ProxyEndpoint {
@@ -190,11 +311,40 @@ fn with_snapshot<T>(operation: impl FnOnce(&mut ActiveProxyStore) -> Result<T>) 
     operation(&mut store)
 }
 
-fn with_store<T>(operation: impl FnOnce(&mut ActiveProxyStore) -> Result<T>) -> Result<T> {
+fn is_active_proxy_in_use() -> bool {
+    ProxyEnvironmentService::has_configured_proxy_variables()
+        || crate::features::remote_bridge::has_active_proxy_bridge()
+}
+
+/// Runs process/listener discovery and probes outside the store mutex, then applies
+/// the observation only if no newer explicit selection occurred while scanning.
+fn refresh_store() -> Result<()> {
+    let (started_epoch, manual_candidate) = with_snapshot(|store| {
+        let manual = if store.context.selection_source == SelectionSource::Manual {
+            store.context.candidate.clone()
+        } else {
+            None
+        };
+        Ok((store.scan_epoch, manual))
+    })?;
+
+    let candidates = super::detect().unwrap_or_default();
+    let manual = manual_candidate.map(|mut candidate| {
+        candidate.listening = super::inspect_endpoint(&endpoint(&candidate))
+            .is_ok_and(|inspection| inspection.listening && inspection.protocol_matches);
+        candidate
+    });
+    let locked_by_active_usage = is_active_proxy_in_use();
+
     with_snapshot(|store| {
-        store.refresh();
-        operation(store)
+        store.apply_scan_if_current(started_epoch, candidates, manual, locked_by_active_usage);
+        Ok(())
     })
+}
+
+fn with_store<T>(operation: impl FnOnce(&mut ActiveProxyStore) -> Result<T>) -> Result<T> {
+    refresh_store()?;
+    with_snapshot(operation)
 }
 
 /// A report may read the latest observation, but must never trigger discovery or probes.
@@ -227,6 +377,47 @@ pub fn select(candidate_id: &str, selected: &[ProxyVariable]) -> Result<ProxyEnv
     })
 }
 
+/// Atomically verifies the target candidate is live, applies environment variables
+/// (with snapshot + rollback inside EnvironmentManager), and commits the selection.
+pub fn select_and_apply(
+    candidate_id: &str,
+    expected_revision: Option<u64>,
+    selected: &[ProxyVariable],
+) -> Result<ProxyEnvironmentStatus> {
+    refresh_store()?;
+    let candidate = with_snapshot(|store| {
+        if expected_revision.is_some_and(|revision| revision != store.context.revision) {
+            return Err(ProxyEnvError::ActiveProxyChanged);
+        }
+        store
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == candidate_id && usable(candidate))
+            .cloned()
+            .ok_or(ProxyEnvError::ActiveProxyMissing)
+    })?;
+
+    // Re-verify endpoint liveness outside the store lock before mutating user env.
+    let inspection = super::inspect_endpoint(&endpoint(&candidate))?;
+    if !inspection.listening || !inspection.protocol_matches {
+        return Err(ProxyEnvError::ActiveProxyMissing);
+    }
+
+    with_snapshot(|store| {
+        if expected_revision.is_some_and(|revision| revision != store.context.revision) {
+            return Err(ProxyEnvError::ActiveProxyChanged);
+        }
+        ProxyEnvironmentService::sync(
+            &candidate.host,
+            candidate.port,
+            candidate.protocol,
+            selected,
+        )?;
+        store.select(candidate, SelectionSource::User);
+        store.status(selected)
+    })
+}
+
 /// Selection and a synchronous operation are serialized, so a write/launch cannot change target mid-flight.
 pub fn with_current<T>(
     expected_revision: Option<u64>,
@@ -241,8 +432,9 @@ pub fn sync_manual(
     selected: &[ProxyVariable],
 ) -> Result<ProxyEnvironmentStatus> {
     let endpoint = super::plan::validate_and_normalize_endpoint(endpoint)?;
-    with_store(|store| {
-        let listening = super::inspect_endpoint(&endpoint)?;
+    refresh_store()?;
+    let listening = super::inspect_endpoint(&endpoint)?;
+    with_snapshot(|store| {
         ProxyEnvironmentService::sync_manual(&endpoint, selected)?;
         store.select(
             ProxyCandidate {
@@ -252,6 +444,8 @@ pub fn sync_manual(
                 ),
                 client_name: None,
                 icon_key: None,
+                client_identity: None,
+                instance_id: None,
                 process_name: None,
                 pid: None,
                 host: endpoint.host,
@@ -281,6 +475,8 @@ mod tests {
             process_name: Some(format!("client-{pid}")),
             client_name: None,
             icon_key: None,
+            client_identity: None,
+            instance_id: Some(format!("{pid}:1000")),
             source: Vec::new(),
             confidence: super::super::models::Confidence::High,
             listening: true,
@@ -343,6 +539,7 @@ mod tests {
         proxy.process_name = Some("verge-mihomo.exe".into());
         proxy.client_name = Some("Clash Verge Rev".into());
         proxy.icon_key = Some("clash-verge-rev".into());
+        proxy.client_identity = Some("client:clash-verge-rev".into());
         proxy
     }
 
@@ -387,9 +584,15 @@ mod tests {
                 0 => replacement.port = 7898,
                 1 => replacement.host = "::1".into(),
                 2 => replacement.protocol = ProxyProtocol::Http,
-                3 => replacement.process_name = Some("other.exe".into()),
-                4 => replacement.client_name = Some("Other client".into()),
-                _ => replacement.icon_key = Some("generic-proxy".into()),
+                3 => replacement.client_identity = Some("client:v2rayn".into()),
+                4 => {
+                    replacement.client_identity = None;
+                    replacement.client_name = Some("Other client".into());
+                }
+                _ => {
+                    replacement.client_identity = None;
+                    replacement.icon_key = Some("generic-proxy".into());
+                }
             }
             store.reconcile(vec![replacement], None);
             assert!(
@@ -397,6 +600,29 @@ mod tests {
                 "unexpected recovery for change {change}"
             );
         }
+    }
+
+    #[test]
+    fn core_binary_upgrade_within_same_client_recovers_on_same_endpoint() {
+        let mut store = ActiveProxyStore::default();
+        store.select(known_client(1), SelectionSource::User);
+        let original_revision = store.context.revision;
+        let mut upgraded = known_client(42);
+        upgraded.process_name = Some("verge-mihomo-alpha.exe".into());
+        store.reconcile(vec![upgraded.clone()], None);
+        assert!(store.context.available);
+        assert_eq!(store.context.candidate.as_ref().unwrap().pid, Some(42));
+        assert_eq!(
+            store
+                .context
+                .candidate
+                .as_ref()
+                .unwrap()
+                .process_name
+                .as_deref(),
+            Some("verge-mihomo-alpha.exe")
+        );
+        assert_eq!(store.context.revision, original_revision + 1);
     }
 
     #[test]
@@ -426,12 +652,121 @@ mod tests {
     }
 
     #[test]
-    fn automatic_selection_is_not_replaced_when_it_disappears() {
+    fn automatic_selection_reselects_when_unused_but_locks_when_in_use() {
+        // T01: unused auto selection switches when previous proxy disappears.
+        let mut unused = ActiveProxyStore::default();
+        unused.reconcile_with_guard(vec![candidate(7897, 1)], None, false);
+        assert_eq!(unused.context.candidate.as_ref().unwrap().port, 7897);
+        unused.reconcile_with_guard(vec![candidate(10809, 2)], None, false);
+        assert!(unused.context.available);
+        assert_eq!(unused.context.candidate.as_ref().unwrap().port, 10809);
+        assert_eq!(unused.context.selection_source, SelectionSource::Auto);
+
+        // T02: in-use auto selection stays locked and becomes unavailable instead of silently switching.
+        let mut in_use = ActiveProxyStore::default();
+        in_use.reconcile_with_guard(vec![candidate(7897, 1)], None, false);
+        in_use.reconcile_with_guard(vec![candidate(10809, 2)], None, true);
+        assert!(!in_use.context.available);
+        assert_eq!(in_use.context.candidate.as_ref().unwrap().port, 7897);
+
+        // T03: running auto selection never switches while still usable.
+        let mut running = ActiveProxyStore::default();
+        running.reconcile_with_guard(vec![candidate(7897, 1)], None, false);
+        running.reconcile_with_guard(vec![candidate(10809, 2), candidate(7897, 1)], None, false);
+        assert!(running.context.available);
+        assert_eq!(running.context.candidate.as_ref().unwrap().port, 7897);
+    }
+
+    #[test]
+    fn same_client_port_change_exposes_single_recovery_candidate_without_auto_switch() {
+        let mut store = ActiveProxyStore::default();
+        store.select(known_client(1), SelectionSource::User);
+        let mut moved = known_client(5);
+        moved.port = 7898;
+        moved.id = "127.0.0.1:7898:5:Mixed".into();
+        store.reconcile(vec![moved.clone()], None);
+        assert!(!store.context.available);
+        assert_eq!(store.context.candidate.as_ref().unwrap().port, 7897);
+        assert_eq!(
+            store.context.recovery_reason,
+            Some(ProxyRecoveryReason::EndpointChanged)
+        );
+        assert_eq!(
+            store.context.recovery_candidate.as_ref().map(|c| c.port),
+            Some(7898)
+        );
+    }
+
+    #[test]
+    fn multiple_endpoints_for_same_client_report_ambiguous_recovery() {
+        let mut store = ActiveProxyStore::default();
+        store.select(known_client(1), SelectionSource::User);
+        let mut ep1 = known_client(5);
+        ep1.port = 7898;
+        ep1.id = "127.0.0.1:7898:5:Mixed".into();
+        let mut ep2 = known_client(5);
+        ep2.port = 7899;
+        ep2.id = "127.0.0.1:7899:5:Mixed".into();
+        store.reconcile(vec![ep1, ep2], None);
+        assert!(!store.context.available);
+        assert!(store.context.recovery_candidate.is_none());
+        assert_eq!(
+            store.context.recovery_reason,
+            Some(ProxyRecoveryReason::AmbiguousCandidates)
+        );
+    }
+
+    #[test]
+    fn pid_reuse_is_detected_via_instance_id() {
+        // Unknown client with reused PID -> rejected (not available).
+        let mut store = ActiveProxyStore::default();
+        let original = candidate(7897, 100);
+        store.select(original.clone(), SelectionSource::User);
+        let mut reused_unknown = original.clone();
+        reused_unknown.instance_id = Some("100:2000".into());
+        store.reconcile(vec![reused_unknown], None);
+        assert!(!store.context.available);
+
+        // Same known client with reused PID -> recovers and bumps revision.
+        let mut known_store = ActiveProxyStore::default();
+        let known = known_client(100);
+        known_store.select(known.clone(), SelectionSource::User);
+        let before = known_store.context.revision;
+        let mut reused_known = known;
+        reused_known.instance_id = Some("100:2000".into());
+        known_store.reconcile(vec![reused_known], None);
+        assert!(known_store.context.available);
+        assert_eq!(known_store.context.revision, before + 1);
+    }
+
+    #[test]
+    fn stale_scan_epoch_cannot_overwrite_newer_explicit_selection() {
         let mut store = ActiveProxyStore::default();
         store.reconcile(vec![candidate(7897, 1)], None);
-        store.reconcile(vec![candidate(10809, 2)], None);
-        assert!(!store.context.available);
-        assert_eq!(store.context.candidate.unwrap().port, 7897);
+        let started_epoch = store.scan_epoch;
+
+        // User explicitly selects a different proxy while the earlier scan was in flight.
+        store.select(candidate(10809, 2), SelectionSource::User);
+        let user_revision = store.context.revision;
+
+        // Stale scan arrives with only the old candidate; must be discarded.
+        let applied =
+            store.apply_scan_if_current(started_epoch, vec![candidate(7897, 1)], None, false);
+        assert!(!applied);
+        assert_eq!(store.context.candidate.as_ref().unwrap().port, 10809);
+        assert_eq!(store.context.revision, user_revision);
+    }
+
+    #[test]
+    fn steady_state_reconcile_does_not_bump_revision() {
+        let mut store = ActiveProxyStore::default();
+        let proxy = known_client(1);
+        store.select(proxy.clone(), SelectionSource::User);
+        let rev = store.context.revision;
+        for _ in 0..5 {
+            store.reconcile(vec![proxy.clone()], None);
+            assert_eq!(store.context.revision, rev);
+        }
     }
 
     #[test]

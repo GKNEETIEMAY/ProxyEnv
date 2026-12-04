@@ -161,7 +161,10 @@ pub async fn test_current_proxy(candidate: &ProxyCandidate) -> Result<ProxyConne
         });
     }
 
-    if matches!(endpoint.protocol, ProxyProtocol::Unknown) {
+    if matches!(endpoint.protocol, ProxyProtocol::Unknown)
+        || (!matches!(detected_protocol, ProxyProtocol::Unknown)
+            && !protocol_matches(endpoint.protocol, detected_protocol))
+    {
         return Ok(ProxyConnectivityResult {
             state: ProxyConnectivityState::Unknown,
             endpoint,
@@ -408,6 +411,8 @@ mod tests {
             id: "127.0.0.1:7897".into(),
             client_name: Some("Test Proxy".into()),
             icon_key: Some("generic-proxy".into()),
+            client_identity: None,
+            instance_id: None,
             process_name: Some("test-proxy.exe".into()),
             pid: Some(42),
             host: "127.0.0.1".into(),
@@ -542,5 +547,38 @@ mod tests {
         let pending = cache.begin();
         assert!(!cache.commit(latest, cached(&active, Instant::now())));
         assert!(cache.commit(pending, cached(&active, Instant::now())));
+    }
+
+    #[test]
+    fn listening_endpoint_with_mismatched_protocol_reports_protocol_failure() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    if n > 0 && buf.starts_with(b"CONNECT ") {
+                        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let mut target = candidate();
+        target.port = port;
+        target.protocol = ProxyProtocol::Socks5;
+        let result = tauri::async_runtime::block_on(test_current_proxy(&target)).unwrap();
+        assert!(result.local_listener_ok);
+        assert!(!result.protocol_ok);
+        assert_eq!(result.state, ProxyConnectivityState::Unknown);
+        assert!(result.targets.is_empty());
+        let _ = server.join();
     }
 }

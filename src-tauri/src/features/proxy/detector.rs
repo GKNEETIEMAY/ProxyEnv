@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use crate::error::Result;
 
@@ -93,6 +96,106 @@ const CLIENTS: &[ClientRule] = &[
     },
 ];
 
+fn client_identity_key(rule: &ClientRule) -> String {
+    format!(
+        "client:{}",
+        rule.name.to_ascii_lowercase().replace([' ', '.'], "-")
+    )
+}
+
+fn dirs_related(core_dir: &Path, frontend_dir: &Path) -> bool {
+    if core_dir == frontend_dir {
+        return true;
+    }
+    // Common Windows client layout: <install>/clash-verge.exe and <install>/resources/sidecar/mihomo.exe
+    core_dir
+        .ancestors()
+        .take(4)
+        .any(|ancestor| ancestor == frontend_dir)
+        || frontend_dir
+            .ancestors()
+            .take(3)
+            .any(|ancestor| ancestor == core_dir)
+}
+
+fn identify_by_parent_chain(
+    process: &processes::RunningProcess,
+    processes: &HashMap<u32, processes::RunningProcess>,
+) -> Option<&'static ClientRule> {
+    let core_name = process.name.as_str();
+    let mut visited = HashSet::from([process.pid]);
+    let mut cursor = process.parent_pid;
+    for _ in 0..4 {
+        let pid = cursor?;
+        if !visited.insert(pid) {
+            break;
+        }
+        let parent = processes.get(&pid)?;
+        let parent_name = parent.name.as_str();
+        if let Some(rule) = CLIENTS.iter().find(|rule| {
+            rule.cores.contains(&core_name)
+                && (rule.frontends.contains(&parent_name) || rule.exclusive.contains(&parent_name))
+        }) {
+            return Some(rule);
+        }
+        cursor = parent.parent_pid;
+    }
+    None
+}
+
+fn identify_by_exe_directory(
+    process: &processes::RunningProcess,
+    processes: &HashMap<u32, processes::RunningProcess>,
+) -> Option<&'static ClientRule> {
+    let core_dir = process.exe_path.as_deref().and_then(Path::parent)?;
+    let core_name = process.name.as_str();
+    let mut matched: Vec<&'static ClientRule> = Vec::new();
+    for rule in CLIENTS
+        .iter()
+        .filter(|rule| rule.cores.contains(&core_name))
+    {
+        let same_install = processes.values().any(|other| {
+            other.pid != process.pid
+                && (rule.frontends.contains(&other.name.as_str())
+                    || rule.exclusive.contains(&other.name.as_str()))
+                && other
+                    .exe_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .is_some_and(|dir| dirs_related(core_dir, dir))
+        });
+        if same_install {
+            matched.push(rule);
+        }
+    }
+    if matched.len() == 1 {
+        Some(matched[0])
+    } else {
+        None
+    }
+}
+
+fn identify_process(
+    process: Option<&processes::RunningProcess>,
+    processes: &HashMap<u32, processes::RunningProcess>,
+    running_names: &HashSet<&str>,
+) -> Option<&'static ClientRule> {
+    let process = process?;
+    let process_name = process.name.as_str();
+    if let Some(rule) = CLIENTS.iter().find(|rule| {
+        rule.frontends.contains(&process_name) || rule.exclusive.contains(&process_name)
+    }) {
+        return Some(rule);
+    }
+    if let Some(rule) = identify_by_parent_chain(process, processes) {
+        return Some(rule);
+    }
+    if let Some(rule) = identify_by_exe_directory(process, processes) {
+        return Some(rule);
+    }
+    identify(Some(process_name), running_names)
+}
+
 fn identify(
     process_name: Option<&str>,
     running_names: &HashSet<&str>,
@@ -158,7 +261,7 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
             matches_system_endpoint(&listener.host, listener.port, endpoint)
         });
         let process = owner(listener, &processes);
-        let client = identify(process.map(|process| process.name.as_str()), &running_names);
+        let client = identify_process(process, &processes, &running_names);
         if !is_system && process.is_some_and(|process| is_frontend_only(process.name.as_str())) {
             continue;
         }
@@ -194,6 +297,8 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
             ),
             client_name: Some(client.map_or("其他代理", |client| client.name).into()),
             icon_key: Some(client.map_or("generic-proxy", |client| client.icon).into()),
+            client_identity: client.map(client_identity_key),
+            instance_id: process.map(|process| format!("{}:{}", process.pid, process.start_time)),
             process_name: process.map(|process| process.name.clone()),
             pid: process.map(|process| process.pid),
             host: listener.host.clone(),
@@ -228,6 +333,8 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
                 id: format!("{}:{}", endpoint.host, endpoint.port),
                 client_name: Some(client.map_or("其他代理", |client| client.name).into()),
                 icon_key: Some(client.map_or("generic-proxy", |client| client.icon).into()),
+                client_identity: None,
+                instance_id: None,
                 process_name: None,
                 pid: None,
                 host: endpoint.host,
@@ -321,6 +428,8 @@ mod tests {
             id: format!("127.0.0.1:{port}"),
             client_name: Some("test".into()),
             icon_key: Some("generic-proxy".into()),
+            client_identity: None,
+            instance_id: None,
             process_name: None,
             pid: None,
             host: "127.0.0.1".into(),
@@ -430,5 +539,73 @@ mod tests {
             identify(Some("gui.for.clash.exe"), &gui_for_clash).map(|client| client.icon),
             Some("gui-for-clash")
         );
+    }
+
+    #[test]
+    fn disambiguates_shared_core_by_parent_chain_and_exe_directory() {
+        use std::path::PathBuf;
+
+        let mut processes = HashMap::new();
+        processes.insert(
+            10,
+            processes::RunningProcess {
+                pid: 10,
+                name: "clash-verge.exe".into(),
+                start_time: 100,
+                parent_pid: None,
+                exe_path: Some(PathBuf::from(r"C:\Apps\ClashVerge\clash-verge.exe")),
+            },
+        );
+        processes.insert(
+            20,
+            processes::RunningProcess {
+                pid: 20,
+                name: "v2rayn.exe".into(),
+                start_time: 101,
+                parent_pid: None,
+                exe_path: Some(PathBuf::from(r"C:\Apps\v2rayN\v2rayN.exe")),
+            },
+        );
+        let child_mihomo = processes::RunningProcess {
+            pid: 30,
+            name: "mihomo.exe".into(),
+            start_time: 102,
+            parent_pid: Some(10),
+            exe_path: None,
+        };
+        let dir_mihomo = processes::RunningProcess {
+            pid: 31,
+            name: "mihomo.exe".into(),
+            start_time: 103,
+            parent_pid: Some(999),
+            exe_path: Some(PathBuf::from(r"C:\Apps\v2rayN\bin\mihomo\mihomo.exe")),
+        };
+        let ambiguous_mihomo = processes::RunningProcess {
+            pid: 32,
+            name: "mihomo.exe".into(),
+            start_time: 104,
+            parent_pid: Some(999),
+            exe_path: Some(PathBuf::from(r"C:\Standalone\mihomo.exe")),
+        };
+        processes.insert(30, child_mihomo.clone());
+        processes.insert(31, dir_mihomo.clone());
+        processes.insert(32, ambiguous_mihomo.clone());
+        let running = processes
+            .values()
+            .map(|p| p.name.as_str())
+            .collect::<HashSet<_>>();
+
+        // Parent chain disambiguates even when both Clash Verge and v2rayN run.
+        let by_parent = identify_process(Some(&child_mihomo), &processes, &running).unwrap();
+        assert_eq!(by_parent.name, "Clash Verge Rev");
+        assert_eq!(client_identity_key(by_parent), "client:clash-verge-rev");
+
+        // Directory affinity disambiguates when parent is detached.
+        let by_dir = identify_process(Some(&dir_mihomo), &processes, &running).unwrap();
+        assert_eq!(by_dir.name, "v2rayN");
+        assert_eq!(client_identity_key(by_dir), "client:v2rayn");
+
+        // Shared core without parent or directory affinity stays ambiguous (None).
+        assert!(identify_process(Some(&ambiguous_mihomo), &processes, &running).is_none());
     }
 }

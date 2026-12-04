@@ -124,6 +124,13 @@ impl ProxyEnvironmentService {
             selected,
         )
     }
+
+    pub fn has_configured_proxy_variables() -> bool {
+        let names = managed_variable_names();
+        EnvironmentManager::read(&names, EnvironmentScope::User)
+            .map(|entries| entries.iter().any(|entry| entry.exists))
+            .unwrap_or(false)
+    }
 }
 
 fn environment_state(

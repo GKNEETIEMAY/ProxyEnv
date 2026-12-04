@@ -18,6 +18,7 @@ pub enum ProxyEnvError {
     Detection(String),
     ActiveProxyMissing,
     ActiveProxyChanged,
+    UpdateInProgress,
     InvalidProxyEndpoint(String),
     InvalidApplication(String),
     ApplicationAuthorization(String),
@@ -62,6 +63,10 @@ impl ProxyEnvError {
             ),
             Self::ActiveProxyChanged => (
                 "the active proxy changed; refresh and review the operation again",
+                None,
+            ),
+            Self::UpdateInProgress => (
+                "an application update is being installed; wait for it to finish before changing proxy settings",
                 None,
             ),
             Self::InvalidProxyEndpoint(detail) => ("invalid proxy endpoint", Some(detail)),

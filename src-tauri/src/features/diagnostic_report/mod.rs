@@ -202,6 +202,8 @@ mod tests {
             id: "private-id".into(),
             client_name: Some("Clash Verge Rev".into()),
             icon_key: None,
+            client_identity: None,
+            instance_id: None,
             process_name: Some("private-process.exe".into()),
             pid: Some(12345),
             host: "secret.example.com".into(),
