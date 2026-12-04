@@ -213,10 +213,36 @@ try {
   assert.equal(await page.locator('.local-sync-action').isDisabled(), true);
   assert.equal(await page.locator('.local-environment .environment-actions button').nth(1).isDisabled(), true);
   await page.evaluate(() => fixture.state.busy=false);
+  await advanced.click();
+  await page.locator('.local-apply-choice').first().click();
+  assert.deepEqual(await page.evaluate(() => fixture.calls.at(-1)), ['selectAndApply', 'a'], 'Explicit Select & apply button emits selectAndApply');
+  await page.evaluate(() => {
+    fixture.state.environment.activeProxy.available=false;
+    fixture.state.environment.activeProxy.candidate.listening=false;
+    fixture.state.environment.activeProxy.recoveryReason="endpointChanged";
+    fixture.state.environment.activeProxy.recoveryCandidate={ id: "a-new", clientName: "v2rayN", iconKey: "v2rayn", host: "127.0.0.1", port: 10810, protocol: "http", source: ["processListener"], confidence: "high", listening: true };
+  });
+  assert.match(await page.locator('.local-recovery-box').innerText(), /127\.0\.0\.1:10810/);
+  assert.match(await page.locator('.local-environment').innerText(), /不可用/);
+  await page.locator('.local-recovery-actions .primary-action').click();
+  assert.deepEqual(await page.evaluate(() => fixture.calls.at(-1)), ['selectAndApply', 'a-new'], 'One-click recovery switches and applies new endpoint');
+  await page.locator('.local-recovery-actions .secondary-action').first().click();
+  assert.deepEqual(await page.evaluate(() => fixture.calls.at(-1)), ['select', 'a-new'], 'Secondary recovery action selects without applying');
+  await page.evaluate(() => {
+    fixture.state.environment.activeProxy.available=false;
+    fixture.state.environment.activeProxy.candidate=fixture.state.candidates[0];
+    fixture.state.environment.activeProxy.candidate.listening=false;
+    fixture.state.environment.activeProxy.recoveryReason=null;
+    fixture.state.environment.activeProxy.recoveryCandidate=null;
+  });
   await page.evaluate(() => { fixture.state.environment.activeProxy.available=false; fixture.state.environment.activeProxy.candidate.listening=false; });
   await page.locator('.local-connectivity-trigger').click();
   assert.equal(await page.locator('.local-connectivity .secondary-action').isDisabled(), true);
   assert.match(await page.locator('.local-active').innerText(), /10809/);
+  await page.evaluate(() => {
+    fixture.state.connectivity.result = { state: "unknown", endpoint: { host: "127.0.0.1", port: 10809, protocol: "socks5" }, localListenerOk: true, protocolOk: false, targets: [], testedAt: new Date().toISOString(), totalDurationMs: 12 };
+  });
+  assert.match(await page.locator('.local-connectivity').innerText(), /协议不匹配/);
   await page.evaluate(() => { fixture.state.candidates=[]; fixture.state.environment.activeProxy.candidate=null; });
   assert.equal(await page.locator('.local-active').getByRole('button', { name: '手动配置' }).isVisible(), true);
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => c[0] === 'test').length), 1, 'Expiry, view changes and unavailable state never start another test');

@@ -33,7 +33,7 @@ createApp({ components: { ProxyPage }, setup() {
     copy: copy.value, environment: state.environment, candidates: state.candidates, detected: state.environment.activeProxy.candidate || undefined,
     tun: state.tun, error: "", loading: state.loading, stale: state.stale, toggling: state.busy, copiedEndpoint: state.copied,
     selectedVariables: state.selected, inspectManualEndpoint: inspect, connectivity: state.connectivity, now: state.now,
-    onSelectActive: select, onToggleVariable: toggle, onTestConnectivity: () => record("test"), onApplyManual: endpoint => record("manual", endpoint),
+    onSelectActive: select, onSelectAndApply: id => record("selectAndApply", id), onToggleVariable: toggle, onTestConnectivity: () => record("test"), onApplyManual: endpoint => record("manual", endpoint),
     onApplyDetected: () => record("sync"), onDisable: () => record("disable"), onRestore: () => record("restore"),
     onCopyEndpoint: () => { state.copied = true; record("copy"); }, onRefresh: () => record("refresh"), onOpenAssistant: () => record("assistant")
   })]);

@@ -178,13 +178,14 @@ function shellHarness() {
       tunObservation: async () => ({ state: "notDetected", evidence: [] }),
       saveAppSettings: async settings => { saved.push(settings); return settings; },
       syncProxyEnvironment: async () => { writes.push("sync"); return { ...values, state: "partial" }; },
+      selectAndApplyProxy: async (candidateId, expectedRevision) => { writes.push(["selectAndApply", candidateId, expectedRevision]); return { ...values, state: "enabled", activeProxy: { ...values.activeProxy, selectedCandidateId: candidateId, revision: values.activeProxy.revision + 1 } }; },
       disableProxyEnvironment: async () => { writes.push("disable"); return { ...values, state: "disabled" }; },
       restoreProxyEnvironment: async () => { writes.push("restore"); return { ...values, state: "mismatch" }; }
     }, exports: {}
   };
   const source = shell.slice(shell.indexOf("async function refresh("), shell.indexOf("function openSettings()"))
     + shell.slice(shell.indexOf("async function flushSettings()"), shell.indexOf("async function loadDesktopAlerts()"))
-    + "\nexports.refresh=refresh;exports.sync=applyDetectedProxy;exports.disable=disableEnvironment;exports.restore=restoreEnvironment;exports.persist=persistProxySettings;exports.flush=flushSettings;";
+    + "\nexports.refresh=refresh;exports.sync=applyDetectedProxy;exports.selectAndApply=selectAndApplyProxy;exports.disable=disableEnvironment;exports.restore=restoreEnvironment;exports.persist=persistProxySettings;exports.flush=flushSettings;";
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, state);
   return { state, reads, writes, saved, values };
 }
@@ -214,4 +215,22 @@ test("settings failure blocks environment writes, refresh failures mark old obse
   const sync = h.state.exports.sync(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.writes.length, 0); assert.match(h.state.error.value, /settings denied/);
   h.reads[0].reject(Error("probe failed")); await sync; assert.equal(h.state.localStale.value, true);
+});
+test("selectAndApply persists settings, passes revision, and handles transactional failure cleanly", async () => {
+  const h = shellHarness();
+  const pending = h.state.exports.selectAndApply("b");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.writes[0], ["selectAndApply", "b", 1]);
+  h.reads[0].resolve({ ...h.values, state: "enabled", activeProxy: { ...h.values.activeProxy, selectedCandidateId: "b", revision: 2 } });
+  await pending;
+  assert.equal(h.state.environment.value.activeProxy.selectedCandidateId, "b");
+
+  const failing = shellHarness();
+  failing.state.backend.selectAndApplyProxy = async () => { throw Error("update in progress"); };
+  const runFail = failing.state.exports.selectAndApply("b");
+  await new Promise(resolve => setImmediate(resolve));
+  failing.reads[0].resolve(failing.values);
+  await runFail;
+  assert.match(failing.state.error.value, /update in progress/);
+  assert.equal(failing.state.environment.value.activeProxy.selectedCandidateId, "A");
 });
