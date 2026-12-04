@@ -6,14 +6,110 @@ use super::{
     SshAuthMethod,
 };
 use std::{
+    collections::HashMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+
+const PLATFORM_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type ActiveProbeMap = HashMap<u64, (String, Arc<AtomicBool>)>;
+type VerifiedPlatformMap = HashMap<String, (String, super::TargetPlatform, Instant)>;
+
+static ACTIVE_PROBES: OnceLock<Mutex<ActiveProbeMap>> = OnceLock::new();
+static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
+static VERIFIED_PLATFORMS: OnceLock<Mutex<VerifiedPlatformMap>> = OnceLock::new();
+
+fn active_probes() -> &'static Mutex<ActiveProbeMap> {
+    ACTIVE_PROBES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn verified_platforms() -> &'static Mutex<VerifiedPlatformMap> {
+    VERIFIED_PLATFORMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ActiveProbeRegistration {
+    id: u64,
+    flag: Arc<AtomicBool>,
+}
+
+impl ActiveProbeRegistration {
+    fn register(target_id: &str, external: Option<Arc<AtomicBool>>) -> Self {
+        let id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+        let flag = external.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        if let Ok(mut map) = active_probes().lock() {
+            map.insert(id, (target_id.to_owned(), Arc::clone(&flag)));
+        }
+        Self { id, flag }
+    }
+}
+
+impl Drop for ActiveProbeRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_probes().lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+pub(super) fn cancel_probes(target_id: Option<&str>) {
+    if let Ok(map) = active_probes().lock() {
+        for (registered_target, flag) in map.values() {
+            if target_id.is_none_or(|target| target == registered_target) {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+pub(super) fn record_verified_platform(
+    target_id: &str,
+    fingerprint: &str,
+    platform: super::TargetPlatform,
+) {
+    if let Ok(mut map) = verified_platforms().lock() {
+        if platform == super::TargetPlatform::Unknown {
+            map.remove(target_id);
+        } else {
+            map.insert(
+                target_id.to_owned(),
+                (fingerprint.to_owned(), platform, Instant::now()),
+            );
+        }
+    }
+}
+
+pub(super) fn verified_platform(
+    target_id: &str,
+    fingerprint: &str,
+) -> Option<super::TargetPlatform> {
+    let mut map = verified_platforms().lock().ok()?;
+    let entry = map.get(target_id)?;
+    if entry.0 != fingerprint || entry.2.elapsed() >= PLATFORM_CACHE_TTL {
+        map.remove(target_id);
+        return None;
+    }
+    Some(entry.1)
+}
+
+pub(super) fn clear_verified_platforms() {
+    if let Ok(mut map) = verified_platforms().lock() {
+        map.clear();
+    }
+}
+
+pub(super) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    super::is_stopping() || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
 
 #[derive(Clone, Copy)]
 enum CommandMode {
@@ -1080,9 +1176,17 @@ fn effective_resolved_target_before(
     target: &ResolvedTarget,
     deadline: Instant,
 ) -> BridgeResult<String> {
+    effective_resolved_target_before_cancellable(target, deadline, None)
+}
+
+fn effective_resolved_target_before_cancellable(
+    target: &ResolvedTarget,
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
+) -> BridgeResult<String> {
     let (mut cmd, destination) = resolved_target_command(target, CommandMode::Batch)?;
     cmd.args(["-G", &destination]);
-    let text = output_before(cmd, None, deadline)?;
+    let text = output_before_cancellable(cmd, None, deadline, cancelled)?;
     effective_target_metadata(&text)?;
     Ok(text)
 }
@@ -1177,12 +1281,24 @@ impl BoundTarget {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn check_resolved(&self, current: &ResolvedTarget, deadline: Instant) -> BridgeResult<()> {
+        self.check_resolved_cancellable(current, deadline, None)
+    }
+
+    fn check_resolved_cancellable(
+        &self,
+        current: &ResolvedTarget,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<()> {
         if current.public.id != self.target.public.id {
             return Err("sshConfigChanged".into());
         }
-        self.checked_config_fingerprint(&effective_resolved_target_before(current, deadline)?)
-            .map(|_| ())
+        self.checked_config_fingerprint(&effective_resolved_target_before_cancellable(
+            current, deadline, cancelled,
+        )?)
+        .map(|_| ())
     }
 
     fn check_fingerprint(&self, fingerprint: &str) -> BridgeResult<()> {
@@ -1193,10 +1309,21 @@ impl BoundTarget {
     }
 
     fn check_current(&self) -> BridgeResult<()> {
-        self.check_current_before(Instant::now() + Duration::from_secs(12))
+        self.check_current_before_cancellable(Instant::now() + Duration::from_secs(12), None)
     }
 
-    fn check_current_before(&self, deadline: Instant) -> BridgeResult<()> {
+    fn check_current_cancellable(&self, cancelled: Option<&AtomicBool>) -> BridgeResult<()> {
+        self.check_current_before_cancellable(Instant::now() + Duration::from_secs(12), cancelled)
+    }
+
+    fn check_current_before_cancellable(
+        &self,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<()> {
+        if is_cancelled(cancelled) {
+            return Err("operationCancelled".into());
+        }
         let current = resolve(&self.target.public.id).map_err(|code| {
             if code == "invalidTarget" {
                 "sshConfigChanged".into()
@@ -1204,7 +1331,7 @@ impl BoundTarget {
                 code
             }
         })?;
-        self.check_resolved(&current, deadline)
+        self.check_resolved_cancellable(&current, deadline, cancelled)
     }
 
     fn pin_endpoint(&self, command: &mut Command) {
@@ -1235,35 +1362,51 @@ impl BoundTarget {
 
 #[cfg(windows)]
 pub(super) fn probe_target_platform(id: String) -> BridgeResult<super::TargetPlatformProbe> {
-    probe_with_login(id, None)
+    probe_with_login_cancellable(id, None, None)
 }
 
 #[cfg(windows)]
-pub(super) fn probe_with_login(
+pub(super) fn probe_with_login_cancellable(
     id: String,
     login: Option<(&str, Option<&super::credential_cache::ProtectedPassword>)>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> BridgeResult<super::TargetPlatformProbe> {
     use super::target_os::windows::{self, WindowsProbeReason, WindowsTargetProbe};
     use super::{TargetPlatform, TargetPlatformProbe};
 
+    let registration = ActiveProbeRegistration::register(&id, cancel);
+    let cancel_flag = Arc::clone(&registration.flag);
     let deadline = Instant::now() + windows::PROBE_BUDGET;
-    let detect = || -> BridgeResult<(TargetPlatform, WindowsTargetProbe)> {
+    let detect = || -> BridgeResult<(TargetPlatform, WindowsTargetProbe, Option<String>)> {
+        if is_cancelled(Some(cancel_flag.as_ref())) {
+            return Err("operationCancelled".into());
+        }
         let target = resolve(&id)?;
-        let effective = effective_resolved_target_before(&target, deadline)?;
+        let effective =
+            effective_resolved_target_before_cancellable(&target, deadline, Some(&cancel_flag))?;
         if !windows::allows_direct_probe(&effective) {
             return Ok((
                 TargetPlatform::Unknown,
                 WindowsTargetProbe::Unknown {
                     reason: WindowsProbeReason::SshConfigUnsupported,
                 },
+                None,
             ));
         }
         let target = BoundTarget::from_effective(target, &effective)?;
         if let Some((fingerprint, _)) = login {
             target.check_fingerprint(fingerprint)?;
         }
-        let run = |remote_command: &str| {
-            target.check_current_before(deadline)?;
+        let mut first_remote_call = true;
+        let mut run = |remote_command: &str| {
+            if is_cancelled(Some(cancel_flag.as_ref())) {
+                return Err("operationCancelled".into());
+            }
+            if first_remote_call {
+                first_remote_call = false;
+            } else {
+                target.check_current_before_cancellable(deadline, Some(&cancel_flag))?;
+            }
             let (mut command, destination) = match login {
                 Some((fingerprint, Some(password))) => {
                     let (cipher, entropy) = password.askpass_payload(fingerprint);
@@ -1284,45 +1427,58 @@ pub(super) fn probe_with_login(
                 .args(windows::SSH_READ_ONLY_OPTIONS)
                 .arg(destination)
                 .arg(remote_command);
-            super::target_os::windows_bridge::capture_ssh_probe(command, deadline)
+            super::target_os::windows_bridge::capture_ssh_probe_cancellable(
+                command,
+                deadline,
+                Some(&cancel_flag),
+            )
         };
         let platform = run(TargetOs::PROBE_COMMAND)?.uname()?;
         if platform != TargetPlatform::Unknown {
-            target.check_current_before(deadline)?;
+            target.check_current_before_cancellable(deadline, Some(&cancel_flag))?;
             return Ok((
                 platform,
                 WindowsTargetProbe::Unknown {
                     reason: WindowsProbeReason::NoReply,
                 },
+                Some(target.fingerprint.clone()),
             ));
         }
         let result = windows::probe(run)?;
         let platform = if matches!(result, WindowsTargetProbe::Confirmed { .. }) {
-            target.check_current_before(deadline)?;
+            target.check_current_before_cancellable(deadline, Some(&cancel_flag))?;
             TargetPlatform::Windows
         } else {
             TargetPlatform::Unknown
         };
+        if is_cancelled(Some(cancel_flag.as_ref())) {
+            return Err("operationCancelled".into());
+        }
         if Instant::now() >= deadline {
             return Err("sshTimeout".into());
         }
-        Ok((platform, result))
+        Ok((platform, result, Some(target.fingerprint.clone())))
     };
-    let (platform, windows_probe) = detect().or_else(|code| match code.as_str() {
+    let (platform, windows_probe, fingerprint) = detect().or_else(|code| match code.as_str() {
         "sshTimeout" => Ok((
             TargetPlatform::Unknown,
             WindowsTargetProbe::Unknown {
                 reason: WindowsProbeReason::Timeout,
             },
+            None,
         )),
         "targetProbeOutputLimit" => Ok((
             TargetPlatform::Unknown,
             WindowsTargetProbe::Unknown {
                 reason: WindowsProbeReason::OutputLimit,
             },
+            None,
         )),
         _ => Err(code),
     })?;
+    if let Some(fingerprint) = fingerprint.as_deref() {
+        record_verified_platform(&id, fingerprint, platform);
+    }
     Ok(TargetPlatformProbe::new(id, platform, windows_probe))
 }
 
@@ -1335,8 +1491,11 @@ pub(super) fn probe_login_command(id: &str, fingerprint: &str) -> BridgeResult<(
     }
     let target = BoundTarget::from_effective(resolved, &effective)?;
     target.check_fingerprint(fingerprint)?;
+    // Use Interactive mode (-oStrictHostKeyChecking=ask) so first-use unknown
+    // host keys can be explicitly confirmed by the user under standard OpenSSH
+    // semantics while keeping every read-only restriction pinned.
     let (mut command, destination) =
-        resolved_target_command(&target.target, CommandMode::CachedPassword)?;
+        resolved_target_command(&target.target, CommandMode::Interactive)?;
     target.pin_endpoint(&mut command);
     command.args(super::target_os::windows::SSH_READ_ONLY_OPTIONS);
     Ok((command, destination))
@@ -1420,14 +1579,23 @@ pub fn output(
     input: Option<Zeroizing<String>>,
     seconds: u64,
 ) -> BridgeResult<String> {
-    output_before(cmd, input, Instant::now() + Duration::from_secs(seconds))
+    output_before_cancellable(
+        cmd,
+        input,
+        Instant::now() + Duration::from_secs(seconds),
+        None,
+    )
 }
 
-fn output_before(
+fn output_before_cancellable(
     mut cmd: Command,
     input: Option<Zeroizing<String>>,
     deadline: Instant,
+    cancelled: Option<&AtomicBool>,
 ) -> BridgeResult<String> {
+    if is_cancelled(cancelled) {
+        return Err("operationCancelled".into());
+    }
     if Instant::now() >= deadline {
         return Err("sshTimeout".into());
     }
@@ -1458,21 +1626,27 @@ fn output_before(
             let _ = stdin.write_all(input.as_bytes());
         }
     });
-    let status = loop {
-        if let Some(status) = process.child.try_wait().map_err(|_| "processFailed")? {
-            break status;
+    let wait_result: BridgeResult<std::process::ExitStatus> = loop {
+        if is_cancelled(cancelled) {
+            break Err("operationCancelled".into());
+        }
+        match process.child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(_) => break Err("processFailed".into()),
         }
         if Instant::now() >= deadline {
-            return Err("sshTimeout".into());
+            break Err("sshTimeout".into());
         }
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(25));
     };
-    // Also close the job before joining pipes: a ProxyJump descendant must not
-    // keep output readers alive after the parent SSH client exits.
+    // Close the owned process/Job before joining pipes so descendants cannot
+    // keep output readers alive after exit, timeout, or cancellation.
     drop(process);
     let _ = writer.join();
     let output = out.join().map_err(|_| "processFailed")?;
     let error = err.join().map_err(|_| "processFailed")?;
+    let status = wait_result?;
     if output.len() >= 65536 {
         return Err("sshConfigUnsafe".into());
     }
@@ -1485,7 +1659,9 @@ fn output_before(
 pub(super) fn classify_ssh_error(transcript: &str) -> String {
     let text = transcript.to_ascii_lowercase();
     if text.contains("remote host identification has changed")
-        || text.contains("offending") && text.contains("known_hosts")
+        || (text.contains("offending") && text.contains("known_hosts"))
+        || (text.contains("revoked")
+            && (text.contains("host key") || text.contains("certificate") || text.contains("key")))
     {
         "hostKeyChanged"
     } else if text.contains("host key") {
@@ -1542,7 +1718,15 @@ fn run_linux_script(alias: &str, source: Zeroizing<String>, seconds: u64) -> Bri
 }
 
 fn require_linux(target: &BoundTarget) -> BridgeResult<()> {
-    let (mut command, destination) = target.remote_command()?;
+    require_linux_cancellable(target, None)
+}
+
+fn require_linux_cancellable(
+    target: &BoundTarget,
+    cancelled: Option<&AtomicBool>,
+) -> BridgeResult<()> {
+    target.check_current_cancellable(cancelled)?;
+    let (mut command, destination) = target.build_remote_command()?;
     command
         .args([
             "-oClearAllForwardings=yes",
@@ -1552,11 +1736,22 @@ fn require_linux(target: &BoundTarget) -> BridgeResult<()> {
         .arg(destination)
         .arg(TargetOs::PROBE_COMMAND);
     #[cfg(windows)]
-    let platform =
-        super::target_os::windows::capture(command, Instant::now() + Duration::from_secs(25))?
-            .uname()?;
+    let platform = super::target_os::windows::capture_cancellable(
+        command,
+        Instant::now() + Duration::from_secs(25),
+        cancelled,
+    )?
+    .uname()?;
     #[cfg(not(windows))]
-    let platform = super::TargetPlatform::from_uname(&output(command, None, 25)?);
+    let platform = super::TargetPlatform::from_uname(&output_before_cancellable(
+        command,
+        None,
+        Instant::now() + Duration::from_secs(25),
+        cancelled,
+    )?);
+    if platform != super::TargetPlatform::Unknown {
+        record_verified_platform(&target.target.public.id, &target.fingerprint, platform);
+    }
     platform.require_linux()
 }
 
@@ -1565,14 +1760,81 @@ pub(super) fn require_linux_target(id: &str, fingerprint: &str) -> BridgeResult<
     require_bridge_platform(&target)
 }
 
+/// A BoundTarget that has passed positive Linux platform verification (`uname -s == Linux`)
+/// within the current operation. Reusing it inside a single check/allocation/connect
+/// sequence avoids redundant `uname -s` SSH logins while re-verifying target config
+/// fingerprint before every SSH command and keeping all 26 frozen Linux payloads intact.
+pub(super) struct VerifiedLinuxTarget {
+    target: BoundTarget,
+}
+
+impl VerifiedLinuxTarget {
+    pub(super) fn verify(
+        id: &str,
+        fingerprint: &str,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> BridgeResult<Self> {
+        let target = BoundTarget::capture_connected(id, fingerprint)?;
+        require_bridge_platform_cancellable(&target, cancelled)?;
+        Ok(Self { target })
+    }
+
+    pub(super) fn check_ports(
+        &self,
+        ports: &[u16],
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<()> {
+        let (source, operation) =
+            linux::remote_payload(&serde_json::json!({"operation":"check","ports":ports}))?;
+        self.target.check_current_cancellable(cancelled)?;
+        linux::parse_remote_output(
+            operation,
+            &execute_linux_script_cancellable(
+                self.target.build_remote_command()?,
+                source,
+                25,
+                cancelled,
+            )?,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn verify_ports(
+        &self,
+        ports: &[u16],
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<()> {
+        let (source, operation) =
+            linux::remote_payload(&serde_json::json!({"operation":"verify","ports":ports}))?;
+        self.target.check_current_cancellable(cancelled)?;
+        linux::parse_remote_output(
+            operation,
+            &execute_linux_script_cancellable(
+                self.target.build_remote_command()?,
+                source,
+                25,
+                cancelled,
+            )?,
+        )?;
+        Ok(())
+    }
+}
+
 fn require_bridge_platform(target: &BoundTarget) -> BridgeResult<()> {
-    let result = require_linux(target);
+    require_bridge_platform_cancellable(target, None)
+}
+
+fn require_bridge_platform_cancellable(
+    target: &BoundTarget,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> BridgeResult<()> {
+    let result = require_linux_cancellable(target, cancelled.as_deref());
     #[cfg(windows)]
     if matches!(&result, Err(code) if code == "remoteUnsupported") {
         // A second observation may explain a denial. It cannot upgrade the
         // original result to permission to execute a Linux payload.
         let id = target.target.public.id.clone();
-        if probe_with_login(id, Some((&target.fingerprint, None)))?.platform
+        if probe_with_login_cancellable(id, Some((&target.fingerprint, None)), cancelled)?.platform
             == super::TargetPlatform::Windows
         {
             return Err("windowsBridgeUnavailable".into());
@@ -1581,27 +1843,29 @@ fn require_bridge_platform(target: &BoundTarget) -> BridgeResult<()> {
     result
 }
 
-pub(super) fn check_bridge_ports(id: &str, fingerprint: &str, ports: &[u16]) -> BridgeResult<()> {
-    let target = BoundTarget::capture_connected(id, fingerprint)?;
-    require_bridge_platform(&target)?;
-    let (source, operation) =
-        linux::remote_payload(&serde_json::json!({"operation":"check","ports":ports}))?;
-    linux::parse_remote_output(
-        operation,
-        &execute_linux_script(target.remote_command()?, source, 25)?,
-    )?;
-    Ok(())
+fn execute_linux_script(
+    command: (Command, String),
+    source: Zeroizing<String>,
+    seconds: u64,
+) -> BridgeResult<String> {
+    execute_linux_script_cancellable(command, source, seconds, None)
 }
 
-fn execute_linux_script(
+fn execute_linux_script_cancellable(
     (mut cmd, destination): (Command, String),
     source: Zeroizing<String>,
     seconds: u64,
+    cancelled: Option<&AtomicBool>,
 ) -> BridgeResult<String> {
     cmd.arg("-oClearAllForwardings=yes")
         .arg(destination)
         .arg(linux::SCRIPT_COMMAND);
-    output(cmd, Some(source), seconds)
+    output_before_cancellable(
+        cmd,
+        Some(source),
+        Instant::now() + Duration::from_secs(seconds),
+        cancelled,
+    )
 }
 
 pub(super) fn skill_remote(
@@ -2505,5 +2769,100 @@ mod tests {
             assert_eq!(WaitForSingleObject(handle, 2000), WAIT_OBJECT_0);
             let _ = CloseHandle(handle);
         }
+    }
+
+    #[test]
+    fn revoked_host_key_and_changed_host_key_are_blocked_while_unknown_stays_confirmable() {
+        assert_eq!(
+            classify_ssh_error("Host key for [host]:22 has been revoked."),
+            "hostKeyChanged"
+        );
+        assert_eq!(
+            classify_ssh_error("Certificate key has been revoked; Host key verification failed."),
+            "hostKeyChanged"
+        );
+        assert_eq!(
+            classify_ssh_error("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"),
+            "hostKeyChanged"
+        );
+        assert_eq!(
+            classify_ssh_error("No ED25519 host key is known; Host key verification failed."),
+            "hostKey"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_enables_strict_ask_while_batch_stays_yes() {
+        let interactive_args: Vec<_> = command_with_mode(CommandMode::Interactive)
+            .unwrap()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(interactive_args.contains(&"-oStrictHostKeyChecking=ask".to_owned()));
+        assert!(interactive_args.contains(&"-oBatchMode=no".to_owned()));
+        assert!(interactive_args.contains(&"-oControlMaster=no".to_owned()));
+
+        let batch_args: Vec<_> = command_with_mode(CommandMode::Batch)
+            .unwrap()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(batch_args.contains(&"-oStrictHostKeyChecking=yes".to_owned()));
+        assert!(batch_args.contains(&"-oBatchMode=yes".to_owned()));
+    }
+
+    #[test]
+    fn probe_registry_cancels_matching_target_without_affecting_other_targets() {
+        let target_a = ActiveProbeRegistration::register("target-a", None);
+        let target_b = ActiveProbeRegistration::register("target-b", None);
+        cancel_probes(Some("target-a"));
+        assert!(target_a.flag.load(Ordering::Acquire));
+        assert!(!target_b.flag.load(Ordering::Acquire));
+        cancel_probes(None);
+        assert!(target_b.flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn verified_platform_cache_is_fingerprint_bound_and_never_caches_unknown() {
+        clear_verified_platforms();
+        record_verified_platform("target-b06", "fp-1", super::super::TargetPlatform::Windows);
+        assert_eq!(
+            verified_platform("target-b06", "fp-1"),
+            Some(super::super::TargetPlatform::Windows)
+        );
+        assert_eq!(verified_platform("target-b06", "fp-2"), None);
+        record_verified_platform("target-b06", "fp-2", super::super::TargetPlatform::Unknown);
+        assert_eq!(verified_platform("target-b06", "fp-2"), None);
+        clear_verified_platforms();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_before_cancellable_terminates_owned_child_promptly_when_cancelled() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "features::remote_bridge::ssh::tests::owned_sleep_child",
+            "--ignored",
+        ]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result = output_before_cancellable(
+            command,
+            None,
+            started + Duration::from_secs(10),
+            Some(&cancel),
+        );
+        handle.join().unwrap();
+        assert_eq!(result.unwrap_err(), "operationCancelled");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancelled child did not terminate promptly"
+        );
     }
 }

@@ -5,8 +5,10 @@ mod frozen_resources;
 mod local_files;
 #[cfg(windows)]
 mod owned_process;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(in crate::features::remote_bridge) use owned_process::capture_ssh_probe;
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) use owned_process::capture_ssh_probe_cancellable;
 mod policy;
 #[cfg(windows)]
 mod policy_storage;

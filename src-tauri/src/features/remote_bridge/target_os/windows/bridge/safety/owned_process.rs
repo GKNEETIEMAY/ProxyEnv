@@ -59,10 +59,26 @@ fn ssh_command_line(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> io::Re
     Ok(line)
 }
 
+#[cfg(test)]
 pub(in crate::features::remote_bridge) fn capture_ssh_probe(
     command: std::process::Command,
     deadline: Instant,
 ) -> BridgeResult<target_windows::Reply> {
+    capture_ssh_probe_cancellable(command, deadline, None)
+}
+
+pub(in crate::features::remote_bridge) fn capture_ssh_probe_cancellable(
+    command: std::process::Command,
+    deadline: Instant,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> BridgeResult<target_windows::Reply> {
+    use std::sync::atomic::Ordering;
+
+    if crate::features::remote_bridge::is_stopping()
+        || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Err("operationCancelled".into());
+    }
     if Instant::now() >= deadline {
         return Err("sshTimeout".into());
     }
@@ -86,12 +102,18 @@ pub(in crate::features::remote_bridge) fn capture_ssh_probe(
         error,
     } = process.pipes.take().ok_or("processFailed")?;
     drop(input);
+    if crate::features::remote_bridge::is_stopping()
+        || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        let _ = process.close_until(Instant::now() + Duration::from_secs(2));
+        return Err("operationCancelled".into());
+    }
     if Instant::now() >= deadline {
         return Err("sshTimeout".into());
     }
     process.resume().map_err(|_| "processFailed")?;
     target_windows::capture_readers(output, error, move |exceeded| {
-        let status = target_windows::await_exit(deadline, exceeded, || {
+        let status = target_windows::await_exit_cancellable(deadline, exceeded, cancelled, || {
             if process.is_running()? {
                 return Ok(None);
             }
@@ -101,7 +123,12 @@ pub(in crate::features::remote_bridge) fn capture_ssh_probe(
             unsafe { GetExitCodeProcess(raw(&child.process), &mut code) }.map_err(win_error)?;
             Ok(Some(code as i32))
         });
-        let report = process.close_until(deadline);
+        let close_deadline = if matches!(&status, Err(code) if code == "operationCancelled") {
+            deadline.min(Instant::now() + Duration::from_secs(2))
+        } else {
+            deadline
+        };
+        let report = process.close_until(close_deadline);
         let code = status?;
         if !report.process_exited || !report.job_empty {
             return Err("processFailed".into());

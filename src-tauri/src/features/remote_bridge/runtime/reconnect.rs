@@ -1,6 +1,12 @@
 //! Restore transport only: keep session tokens, ports and client configuration.
 use super::*;
-use std::time::Instant;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +22,9 @@ pub(super) struct Retry {
     due: Instant,
     attempts: u32,
     paused: bool,
+    next_attempt: u64,
+    in_flight_attempt: Option<u64>,
+    in_flight_cancel: Option<Arc<AtomicBool>>,
 }
 impl Retry {
     pub(super) fn new() -> Self {
@@ -23,7 +32,30 @@ impl Retry {
             due: Instant::now(),
             attempts: 0,
             paused: false,
+            next_attempt: 0,
+            in_flight_attempt: None,
+            in_flight_cancel: None,
         }
+    }
+    fn begin_attempt(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.next_attempt = self.next_attempt.wrapping_add(1);
+        let attempt = self.next_attempt;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.in_flight_attempt = Some(attempt);
+        self.in_flight_cancel = Some(Arc::clone(&cancel));
+        (attempt, cancel)
+    }
+    fn clear_in_flight(&mut self, attempt: u64) {
+        if self.in_flight_attempt == Some(attempt) {
+            self.in_flight_attempt = None;
+            self.in_flight_cancel = None;
+        }
+    }
+    pub(super) fn cancel_in_flight(&mut self) {
+        if let Some(cancel) = self.in_flight_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.in_flight_attempt = None;
     }
     fn failed(&mut self, code: &str) {
         self.attempts = self.attempts.saturating_add(1);
@@ -60,14 +92,18 @@ fn transient(code: &str) -> bool {
 
 struct Job {
     generation: u64,
+    attempt: u64,
+    cancel: Arc<AtomicBool>,
     request: Request,
     fingerprint: String,
     endpoints: Vec<(u16, String, u16)>,
+    bound_proxy_endpoint: Option<ProxyEndpoint>,
+    bound_proxy_client_identity: Option<String>,
 }
 
 // Called by the existing background monitor even when the window is hidden.
 pub(super) fn tick() {
-    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+    if STOPPING.load(Ordering::SeqCst) {
         return;
     }
     let job = {
@@ -79,8 +115,11 @@ pub(super) fn tick() {
             || state
                 .reconnect
                 .as_ref()
-                .is_none_or(|r| r.paused || Instant::now() < r.due)
+                .is_none_or(|r| r.paused || r.in_flight_attempt.is_some() || Instant::now() < r.due)
         {
+            return;
+        }
+        if require_drained_relays(&mut state).is_err() {
             return;
         }
         let Some(request) = state.last_request.clone() else {
@@ -89,13 +128,21 @@ pub(super) fn tick() {
         let Some(fingerprint) = state.target_fingerprint.clone() else {
             return;
         };
+        let transport = capabilities::transport_summary(&state);
         let Ok(endpoints) = forwarding_endpoints(
-            &capabilities::transport_summary(&state),
+            &transport,
             state.proxy_relay.as_ref(),
             state.ai_relay.as_ref(),
         ) else {
             return;
         };
+        let bound_proxy_endpoint = transport.proxy.map(|endpoint| endpoint.local);
+        let bound_proxy_client_identity = state.bound_proxy_client_identity.clone();
+        let (attempt, cancel) = state
+            .reconnect
+            .as_mut()
+            .expect("checked reconnect is_some above")
+            .begin_attempt();
         state.summary.reconnect_state = State::Retrying;
         state.events.push(
             EventComponent::Ssh,
@@ -106,9 +153,13 @@ pub(super) fn tick() {
         );
         Job {
             generation: state.connection_generation,
+            attempt,
+            cancel,
             request,
             fingerprint,
             endpoints,
+            bound_proxy_endpoint,
+            bound_proxy_client_identity,
         }
     };
     // No Store lock during network I/O: Disconnect can cancel this attempt.
@@ -117,10 +168,20 @@ pub(super) fn tick() {
     let Ok(mut state) = lock() else {
         return;
     };
-    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) || !current(&state, job.generation) {
+    if STOPPING.load(Ordering::SeqCst)
+        || job.cancel.load(Ordering::Acquire)
+        || !current_attempt(&state, job.generation, job.attempt)
+    {
         return;
     }
-    match result {
+    if let Some(retry) = state.reconnect.as_mut() {
+        retry.clear_in_flight(job.attempt);
+    }
+    let commit_result = result.and_then(|child| {
+        validate_commit(&mut state, &job)?;
+        Ok(child)
+    });
+    match commit_result {
         Ok(child) => {
             state.events.push(
                 EventComponent::Ssh,
@@ -166,34 +227,83 @@ pub(super) fn tick() {
                 Status::Connecting
             };
             state.summary.error = Some(code.clone());
-            if paused && code == "sshAuth" {
+            if paused
+                && matches!(
+                    code.as_str(),
+                    "sshAuth" | "sshAuthRejected" | "sshAuthNotReusable"
+                )
+            {
                 credential_cache::clear_if_matches(&job.fingerprint);
             }
         }
     }
 }
 
+#[cfg(test)]
 fn current(state: &Store, generation: u64) -> bool {
     state.connection_generation == generation && state.reconnect.is_some() && state.child.is_none()
 }
 
+fn current_attempt(state: &Store, generation: u64, attempt: u64) -> bool {
+    state.connection_generation == generation
+        && state.child.is_none()
+        && state
+            .reconnect
+            .as_ref()
+            .is_some_and(|retry| retry.in_flight_attempt == Some(attempt))
+}
+
+fn validate_commit(state: &mut Store, job: &Job) -> BridgeResult<()> {
+    if crate::desktop::updates::bridge_changes_busy() {
+        return Err("updateInProgress".into());
+    }
+    require_drained_relays(state)?;
+    if state.target_fingerprint.as_deref() != Some(job.fingerprint.as_str()) {
+        return Err("sshConfigChanged".into());
+    }
+    if state.last_request.as_ref() != Some(&job.request) {
+        return Err("bridgeUnavailable".into());
+    }
+    if state.bound_proxy_client_identity != job.bound_proxy_client_identity {
+        return Err("activeChanged".into());
+    }
+    if job.request.proxy_port.is_some() || job.bound_proxy_endpoint.is_some() {
+        verify_bound_proxy_context(
+            job.request.expected_revision,
+            job.bound_proxy_endpoint.as_ref(),
+            job.bound_proxy_client_identity.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
 fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
+    if is_stopping() || job.cancel.load(Ordering::Acquire) {
+        return Err("operationCancelled".into());
+    }
     if ssh::fingerprint(&job.request.target_id)? != job.fingerprint {
         return Err("sshConfigChanged".into());
     }
-    // Never choose another active proxy, target or port during recovery.
-    if job.request.proxy_port.is_some() {
-        let active = active::snapshot().map_err(|_| "activeChanged")?;
-        if active.revision != job.request.expected_revision {
-            return Err("activeChanged".into());
-        }
+    // Never choose another active proxy, client identity, target, or port during recovery.
+    if job.request.proxy_port.is_some() || job.bound_proxy_endpoint.is_some() {
+        verify_bound_proxy_context(
+            job.request.expected_revision,
+            job.bound_proxy_endpoint.as_ref(),
+            job.bound_proxy_client_identity.as_deref(),
+        )?;
     }
     // Start the replacement tunnel directly. A separate SSH probe doubled the
     // outage penalty and made short network interruptions take minutes to heal.
     let mut child = ssh::tunnel(&job.request, &job.endpoints)?;
     let ports: Vec<_> = job.endpoints.iter().map(|entry| entry.0).collect();
     for _ in 0..2 {
+        if is_stopping() || job.cancel.load(Ordering::Acquire) {
+            return Err("operationCancelled".into());
+        }
         std::thread::sleep(Duration::from_millis(300));
+        if is_stopping() || job.cancel.load(Ordering::Acquire) {
+            return Err("operationCancelled".into());
+        }
         if child
             .child
             .try_wait()
@@ -207,6 +317,9 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
             json!({"operation":"verify", "ports":ports}),
         ) {
             Ok(_) => {
+                if is_stopping() || job.cancel.load(Ordering::Acquire) {
+                    return Err("operationCancelled".into());
+                }
                 if ssh::fingerprint(&job.request.target_id)? != job.fingerprint {
                     return Err("sshConfigChanged".into());
                 }
@@ -221,6 +334,9 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
 
 pub(super) fn cancel(state: &mut Store) {
     state.connection_generation = state.connection_generation.wrapping_add(1);
+    if let Some(retry) = state.reconnect.as_mut() {
+        retry.cancel_in_flight();
+    }
     state.interactive_connect = None;
     state.profile_syncing = None;
     state.last_request = None;
@@ -248,9 +364,16 @@ pub(super) fn resume(state: &mut Store) -> BridgeResult<()> {
     {
         return Err("bridgeUnavailable".into());
     }
+    require_drained_relays(state)?;
     let retry = state.reconnect.as_mut().ok_or("bridgeUnavailable")?;
     retry.resume();
-    state.summary.reconnect_state = State::Waiting;
+    // Preserve single-flight: if an attempt is already in flight, keep Retrying
+    // instead of allowing a second overlapping transport build for the same generation.
+    state.summary.reconnect_state = if retry.in_flight_attempt.is_some() {
+        State::Retrying
+    } else {
+        State::Waiting
+    };
     state.summary.status = Status::Connecting;
     state.summary.error = None;
     Ok(())
@@ -486,5 +609,91 @@ mod tests {
         assert_eq!(state.summary.status, Status::Connecting);
         assert!(state.summary.error.is_none());
         assert!(!state.reconnect.as_ref().unwrap().paused);
+    }
+
+    #[test]
+    fn single_flight_attempt_token_blocks_overlap_and_cancel_signals_in_flight() {
+        let mut retry = Retry::new();
+        let (attempt, cancel_flag) = retry.begin_attempt();
+        let request = Request {
+            target_id: "test".into(),
+            proxy_port: None,
+            cc_port: Some(15721),
+            cc_local_port: 9,
+            expected_revision: 0,
+        };
+        let mut state = Store {
+            reconnect: Some(retry),
+            last_request: Some(request.clone()),
+            target_fingerprint: Some("fp-1".into()),
+            ai_relay: Some(
+                authenticated_relay::AuthenticatedRelay::start(
+                    ProxyEndpoint {
+                        host: "127.0.0.1".into(),
+                        port: 9,
+                        protocol: ProxyProtocol::Http,
+                    },
+                    authenticated_relay::RelayMode::AiHttp,
+                )
+                .unwrap(),
+            ),
+            ..Store::default()
+        };
+        assert!(current_attempt(&state, 0, attempt));
+        assert!(!current_attempt(&state, 0, attempt + 1));
+
+        // Manual resume while an attempt is already in flight preserves single-flight.
+        resume(&mut state).unwrap();
+        assert_eq!(state.summary.reconnect_state, State::Retrying);
+        assert_eq!(
+            state.reconnect.as_ref().unwrap().in_flight_attempt,
+            Some(attempt)
+        );
+
+        // validate_commit rejects target fingerprint or request drift.
+        let job = Job {
+            generation: 0,
+            attempt,
+            cancel: Arc::clone(&cancel_flag),
+            request: request.clone(),
+            fingerprint: "fp-1".into(),
+            endpoints: vec![],
+            bound_proxy_endpoint: None,
+            bound_proxy_client_identity: None,
+        };
+        assert!(validate_commit(&mut state, &job).is_ok());
+        state.target_fingerprint = Some("fp-changed".into());
+        assert_eq!(
+            validate_commit(&mut state, &job).unwrap_err(),
+            "sshConfigChanged"
+        );
+        state.target_fingerprint = Some("fp-1".into());
+        state.bound_proxy_client_identity = Some("client:other:1234".into());
+        assert_eq!(
+            validate_commit(&mut state, &job).unwrap_err(),
+            "activeChanged"
+        );
+
+        // Cancelling signals the in-flight cancellation flag and invalidates the attempt.
+        cancel(&mut state);
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(!current_attempt(&state, 0, attempt));
+    }
+
+    #[test]
+    fn permanent_errors_including_host_key_changed_and_non_reusable_auth_pause_reconnect() {
+        for code in [
+            "hostKeyChanged",
+            "sshAuthNotReusable",
+            "windowsBridgeUnavailable",
+            "remoteUnsupported",
+            "relayCleanupFailed",
+            "updateInProgress",
+            "operationCancelled",
+        ] {
+            let mut retry = Retry::new();
+            retry.failed(code);
+            assert!(retry.paused, "{code} must pause automatic reconnect");
+        }
     }
 }

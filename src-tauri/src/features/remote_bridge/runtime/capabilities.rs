@@ -318,13 +318,14 @@ fn enable(
         .into());
     }
     if change.capability == Capability::Proxy {
-        let context = active::snapshot().map_err(|_| "activeChanged")?;
-        if !context.available
-            || context.revision != change.expected_revision
-            || Some(context.revision) != state.summary.active_proxy_revision
-        {
+        if Some(change.expected_revision) != state.summary.active_proxy_revision {
             return Err("activeChanged".into());
         }
+        verify_bound_proxy_context(
+            change.expected_revision,
+            Some(&endpoint.local),
+            state.bound_proxy_client_identity.as_deref(),
+        )?;
         let mut next = state.summary.clone();
         next.proxy = Some(endpoint.clone());
         let session_id = state

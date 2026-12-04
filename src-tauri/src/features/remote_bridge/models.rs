@@ -65,7 +65,7 @@ pub struct RemoteTarget {
     pub can_open_mobaxterm: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
     pub target_id: String,

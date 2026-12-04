@@ -458,6 +458,9 @@ impl StateStore {
             tray: &self.tray,
             report: &self.report,
         };
+        if let Some(retry) = state.reconnect.as_mut() {
+            retry.cancel_in_flight();
+        }
         let terminal = Store {
             connection_generation: state.connection_generation.wrapping_add(1),
             ..Store::default()
@@ -599,15 +602,37 @@ pub fn has_active_proxy_bridge() -> bool {
     }
 }
 
-fn bound_proxy_identity_for(expected_revision: u64) -> Option<String> {
-    let context = active::snapshot().ok()?;
+pub(super) fn verify_bound_proxy_context(
+    expected_revision: u64,
+    bound_endpoint: Option<&ProxyEndpoint>,
+    bound_identity: Option<&str>,
+) -> BridgeResult<()> {
+    let context = active::snapshot().map_err(|_| "activeChanged")?;
     if !context.available || context.revision != expected_revision {
-        return None;
+        return Err("activeChanged".into());
     }
-    context
-        .candidate
-        .and_then(|candidate| candidate.client_identity)
-        .filter(|identity| !identity.is_empty())
+    let candidate = context.available_candidate().ok_or("proxyUnavailable")?;
+    if let Some(expected_endpoint) = bound_endpoint {
+        let current_endpoint = plan::validate_and_normalize_endpoint(&active::endpoint(candidate))
+            .map_err(|_| "proxyUnavailable")?;
+        if &current_endpoint != expected_endpoint {
+            return Err("activeChanged".into());
+        }
+    }
+    let current_identity = candidate
+        .client_identity
+        .as_deref()
+        .filter(|id| !id.is_empty());
+    if let Some(expected_identity) = bound_identity.filter(|id| !id.is_empty()) {
+        if current_identity != Some(expected_identity) {
+            return Err("activeChanged".into());
+        }
+    } else if current_identity.is_some() {
+        // An initially unattributed proxy cannot silently morph into an attributed
+        // client identity without explicit user selection.
+        return Err("activeChanged".into());
+    }
+    Ok(())
 }
 
 fn reconcile_proxy_relay_state(
@@ -1697,7 +1722,7 @@ pub fn launch_mobaxterm(target_id: String) -> BridgeResult<()> {
 }
 pub fn check(target_id: String) -> BridgeResult<PortAllocation> {
     ssh::validate_target(&target_id)?;
-    ssh::check_bridge_ports(&target_id, &ssh::fingerprint(&target_id)?, &[])?;
+    let ports = check_and_allocate_ports_cancellable(target_id.clone(), true, None)?;
     let mut state = lock()?;
     state.reachable = true;
     state.ssh_auth = SshAuthState {
@@ -1707,8 +1732,7 @@ pub fn check(target_id: String) -> BridgeResult<PortAllocation> {
         password_stored: false,
     };
     state.summary.ssh_auth = state.ssh_auth;
-    drop(state);
-    allocate_ports(target_id, true)
+    Ok(ports)
 }
 
 pub fn probe_target_os(target_id: String) -> BridgeResult<TargetPlatformProbe> {
@@ -1721,6 +1745,10 @@ pub fn probe_target_os(target_id: String) -> BridgeResult<TargetPlatformProbe> {
         let _ = target_id;
         Err("targetUnsupported".into())
     }
+}
+
+pub fn cancel_probe(target_id: Option<String>) {
+    ssh::cancel_probes(target_id.as_deref());
 }
 pub fn check_remote_network(target_id: String) -> BridgeResult<RemoteNetworkObservation> {
     check_remote_network_for_generation(target_id, None)
@@ -1827,21 +1855,63 @@ fn runtime_proxy_match(expected: Option<u16>, actual: Option<u16>) -> RuntimePro
 }
 
 pub fn allocate_ports(target_id: String, prefer_defaults: bool) -> BridgeResult<PortAllocation> {
+    allocate_ports_cancellable(target_id, prefer_defaults, None)
+}
+
+pub(super) fn check_and_allocate_ports_cancellable(
+    target_id: String,
+    prefer_defaults: bool,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> BridgeResult<PortAllocation> {
+    allocate_ports_cancellable(target_id, prefer_defaults, cancelled)
+}
+
+pub(super) fn allocate_ports_cancellable(
+    target_id: String,
+    prefer_defaults: bool,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> BridgeResult<PortAllocation> {
     let target = ssh::target(&target_id)?;
     let fingerprint = ssh::fingerprint(&target_id)?;
+    let verified = ssh::VerifiedLinuxTarget::verify(&target_id, &fingerprint, cancelled.clone())?;
     let local = active::snapshot()
         .ok()
         .and_then(|context| context.available_candidate().cloned());
     let runtime_expected_proxy_port =
         runtime_expected_port(&target, local.as_ref().map(|candidate| candidate.protocol));
     let local_port = local.as_ref().map(|candidate| candidate.port);
+    let preferred_proxy = runtime_expected_proxy_port
+        .or_else(|| local_port.filter(|_| prefer_defaults))
+        .unwrap_or_else(|| derived_port(&fingerprint, 0, 0));
+    let preferred_cc = if prefer_defaults && DEFAULT_CC_REMOTE_PORT != preferred_proxy {
+        Some(DEFAULT_CC_REMOTE_PORT)
+    } else {
+        (0..24)
+            .map(|round| derived_port(&fingerprint, round, 1))
+            .find(|&candidate| candidate != preferred_proxy)
+    };
+    if let Some(preferred_cc) = preferred_cc {
+        // Probe both preferred ports and Linux host prerequisites in a single frozen
+        // `check` payload to avoid redundant SSH logins in the common conflict-free path.
+        match verified.check_ports(&[preferred_proxy, preferred_cc], cancelled.as_deref()) {
+            Ok(()) => {
+                return Ok(PortAllocation {
+                    proxy_port: preferred_proxy,
+                    cc_port: preferred_cc,
+                    runtime_expected_proxy_port,
+                    runtime_port_conflict: false,
+                });
+            }
+            Err(code) if code == "portInUse" => {}
+            Err(code) => return Err(code),
+        }
+    }
     resolve_port_pair(
         &fingerprint,
         local_port,
         runtime_expected_proxy_port,
         prefer_defaults,
-        |candidate| match ssh::remote(&target_id, json!({"operation":"check","ports":[candidate]}))
-        {
+        |candidate| match verified.check_ports(&[candidate], cancelled.as_deref()) {
             Ok(_) => Ok(true),
             Err(code) if code == "portInUse" => Ok(false),
             Err(code) => Err(code),
@@ -1850,6 +1920,10 @@ pub fn allocate_ports(target_id: String, prefer_defaults: bool) -> BridgeResult<
 }
 
 pub fn preview(request: &Request) -> BridgeResult<Summary> {
+    preview_with_binding(request).map(|(summary, _)| summary)
+}
+
+fn preview_with_binding(request: &Request) -> BridgeResult<(Summary, Option<String>)> {
     let target = ssh::target(&request.target_id)?;
     if !target.available || target.compatibility != RemoteTargetCompatibility::Compatible {
         return Err(target
@@ -1862,7 +1936,7 @@ pub fn preview(request: &Request) -> BridgeResult<Summary> {
     if request.proxy_port.is_some() && request.proxy_port == request.cc_port {
         return Err("portInUse".into());
     }
-    let proxy = if let Some(remote_port) = request.proxy_port {
+    let (proxy, bound_proxy_client_identity) = if let Some(remote_port) = request.proxy_port {
         let context = active::snapshot().map_err(|_| "stateUnavailable")?;
         port(remote_port)?;
         if context.revision != request.expected_revision {
@@ -1874,9 +1948,13 @@ pub fn preview(request: &Request) -> BridgeResult<Summary> {
         if !listening(&local) {
             return Err("proxyUnavailable".into());
         }
-        Some(Endpoint { local, remote_port })
+        let bound_identity = candidate
+            .client_identity
+            .clone()
+            .filter(|identity| !identity.is_empty());
+        (Some(Endpoint { local, remote_port }), bound_identity)
     } else {
-        None
+        (None, None)
     };
     let cc = if let Some(remote_port) = request.cc_port {
         port(remote_port)?;
@@ -1912,7 +1990,7 @@ pub fn preview(request: &Request) -> BridgeResult<Summary> {
         ..Summary::default()
     };
     sync_tool_states(&mut summary);
-    Ok(summary)
+    Ok((summary, bound_proxy_client_identity))
 }
 
 pub(super) fn complete_interactive_check(auth: SshAuthState) {
@@ -1926,6 +2004,7 @@ pub(super) fn complete_interactive_check(auth: SshAuthState) {
 pub(super) struct InteractiveConnectPlan {
     pub summary: Summary,
     pub fingerprint: String,
+    pub bound_proxy_client_identity: Option<String>,
     pub endpoints: Vec<(u16, String, u16)>,
     pub proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
     pub ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
@@ -2326,6 +2405,7 @@ pub(super) struct InteractiveConnectCompletion {
     pub request: Request,
     pub summary: Summary,
     pub fingerprint: String,
+    pub bound_proxy_client_identity: Option<String>,
     pub process: ssh_auth::PtyProcess,
     pub auth: SshAuthState,
     pub password: Option<credential_cache::ProtectedPassword>,
@@ -2348,7 +2428,7 @@ pub(super) fn prepare_interactive_connect(
     }
     let fingerprint = ssh::fingerprint(&request.target_id)?;
     ssh::require_linux_target(&request.target_id, &fingerprint)?;
-    let mut summary = preview(request)?;
+    let (mut summary, bound_proxy_client_identity) = preview_with_binding(request)?;
     let (proxy_relay, ai_relay) = relays_for(&summary)?;
     let endpoints = forwarding_endpoints(&summary, proxy_relay.as_ref(), ai_relay.as_ref())?;
     summary
@@ -2357,6 +2437,7 @@ pub(super) fn prepare_interactive_connect(
     Ok(InteractiveConnectPlan {
         summary,
         fingerprint,
+        bound_proxy_client_identity,
         endpoints,
         proxy_relay,
         ai_relay,
@@ -2428,6 +2509,7 @@ pub(super) fn complete_interactive_connect(
         request,
         mut summary,
         fingerprint,
+        bound_proxy_client_identity,
         process,
         mut auth,
         password,
@@ -2440,7 +2522,15 @@ pub(super) fn complete_interactive_connect(
         return Err("sshConfigChanged".into());
     }
     if request.proxy_port.is_some() {
-        preview(&request)?;
+        verify_bound_proxy_context(
+            request.expected_revision,
+            summary.proxy.as_ref().map(|endpoint| &endpoint.local),
+            bound_proxy_client_identity.as_deref(),
+        )?;
+        let (_, rechecked_identity) = preview_with_binding(&request)?;
+        if rechecked_identity != bound_proxy_client_identity {
+            return Err("activeChanged".into());
+        }
     }
     summary.status = Status::Connected;
     summary.proxy_status = summary.proxy.as_ref().map(|_| Status::Connected);
@@ -2473,10 +2563,7 @@ pub(super) fn complete_interactive_connect(
     if let Some(started) = state.connect_started_at.take() {
         summary.timings.push(timing("bridge.total", started, true));
     }
-    state.bound_proxy_client_identity = summary
-        .proxy
-        .as_ref()
-        .and_then(|_| bound_proxy_identity_for(request.expected_revision));
+    state.bound_proxy_client_identity = bound_proxy_client_identity;
     state.summary = summary;
     state.last_request = Some(request);
     state.proxy_status = Status::Connected;
@@ -2525,7 +2612,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
     let result = (|| {
         state.extension_pending = None;
         let fingerprint = ssh::fingerprint(&request.target_id)?;
-        let mut next = preview(&request)?;
+        let (mut next, bound_proxy_client_identity) = preview_with_binding(&request)?;
         state.summary.status = Status::Connecting;
         let ports: Vec<_> = next
             .proxy
@@ -2533,7 +2620,9 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
             .chain(&next.cc)
             .map(|endpoint| endpoint.remote_port)
             .collect();
-        ssh::check_bridge_ports(&request.target_id, &fingerprint, &ports)?;
+        let verified_target =
+            ssh::VerifiedLinuxTarget::verify(&request.target_id, &fingerprint, None)?;
+        verified_target.check_ports(&ports, None)?;
         let (proxy_relay, ai_relay) = relays_for(&next)?;
         let endpoints = forwarding_endpoints(&next, proxy_relay.as_ref(), ai_relay.as_ref())?;
         let forward_started = Instant::now();
@@ -2549,10 +2638,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
             {
                 return Err("forwardDenied".into());
             }
-            match ssh::remote(
-                &request.target_id,
-                json!({"operation":"verify","ports":ports}),
-            ) {
+            match verified_target.verify_ports(&ports, None) {
                 Ok(_) => {
                     verified = true;
                     break;
@@ -2567,9 +2653,17 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         if ssh::fingerprint(&request.target_id)? != fingerprint {
             return Err("sshConfigChanged".into());
         }
-        // Recheck captured revision after the asynchronous SSH handshake.
+        // Recheck captured revision, endpoint, and bound client identity after the SSH handshake.
         if request.proxy_port.is_some() {
-            preview(&request)?;
+            verify_bound_proxy_context(
+                request.expected_revision,
+                next.proxy.as_ref().map(|endpoint| &endpoint.local),
+                bound_proxy_client_identity.as_deref(),
+            )?;
+            let (_, rechecked_identity) = preview_with_binding(&request)?;
+            if rechecked_identity != bound_proxy_client_identity {
+                return Err("activeChanged".into());
+            }
         }
         next.status = Status::Connected;
         next.proxy_status = next.proxy.as_ref().map(|_| Status::Connected);
@@ -2579,10 +2673,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         next.timings
             .push(timing("coreBridge.total", connect_started, true));
         prepare_post_connect(&mut next);
-        state.bound_proxy_client_identity = next
-            .proxy
-            .as_ref()
-            .and_then(|_| bound_proxy_identity_for(request.expected_revision));
+        state.bound_proxy_client_identity = bound_proxy_client_identity;
         state.summary = next;
         state.last_request = Some(request.clone());
         state.proxy_status = Status::Connected;
@@ -2626,6 +2717,9 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     let mut state = lock()?;
     // Invalidate in-flight recovery before revoking credentials or cleanup.
     state.connection_generation = state.connection_generation.wrapping_add(1);
+    if let Some(retry) = state.reconnect.as_mut() {
+        retry.cancel_in_flight();
+    }
     state.interactive_connect = None;
     state.connect_started_at = None;
     state.last_request = None;
@@ -2694,6 +2788,8 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
         None,
     );
     credential_cache::clear();
+    ssh::cancel_probes(None);
+    ssh::clear_verified_platforms();
     Ok(exposed_state_summary(&state))
 }
 
@@ -2784,6 +2880,9 @@ fn begin_shutdown(deadline: Option<Instant>) -> Option<std::sync::mpsc::Receiver
     if STOPPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return None;
     }
+    // Cancel active read-only probes immediately so bounded shutdown does not
+    // wait on a 25-second SSH probe before retiring sessions and relays.
+    ssh::cancel_probes(None);
 
     let (finished, completion) = std::sync::mpsc::channel();
     let relay_deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(200));

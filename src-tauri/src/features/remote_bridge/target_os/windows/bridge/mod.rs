@@ -9,8 +9,10 @@ use std::{
 };
 
 mod safety;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(in crate::features::remote_bridge) use safety::capture_ssh_probe;
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) use safety::capture_ssh_probe_cancellable;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GatewayPorts {

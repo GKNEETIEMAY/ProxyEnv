@@ -244,6 +244,11 @@ pub async fn remote_bridge_probe_target_os(
 }
 
 #[tauri::command]
+pub fn remote_bridge_cancel_probe(target_id: Option<String>) {
+    bridge::cancel_probe(target_id);
+}
+
+#[tauri::command]
 pub async fn remote_bridge_check_network(
     target_id: String,
 ) -> CommandResult<RemoteNetworkObservation> {

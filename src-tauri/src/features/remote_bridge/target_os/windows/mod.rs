@@ -163,10 +163,24 @@ mod implementation {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::features::remote_bridge) fn capture(
-        mut command: Command,
+        command: Command,
         deadline: Instant,
     ) -> BridgeResult<Reply> {
+        capture_cancellable(command, deadline, None)
+    }
+
+    pub(in crate::features::remote_bridge) fn capture_cancellable(
+        mut command: Command,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<Reply> {
+        if crate::features::remote_bridge::is_stopping()
+            || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err("operationCancelled".into());
+        }
         if Instant::now() >= deadline {
             return Err("sshTimeout".into());
         }
@@ -178,7 +192,7 @@ mod implementation {
         let stdout = process.child.stdout.take().ok_or("processFailed")?;
         let stderr = process.child.stderr.take().ok_or("processFailed")?;
         capture_readers(stdout, stderr, move |exceeded| {
-            let status = await_exit(deadline, exceeded, || {
+            let status = await_exit_cancellable(deadline, exceeded, cancelled, || {
                 process
                     .child
                     .try_wait()
@@ -189,12 +203,18 @@ mod implementation {
         })
     }
 
-    pub(in crate::features::remote_bridge) fn await_exit(
+    pub(in crate::features::remote_bridge) fn await_exit_cancellable(
         deadline: Instant,
         exceeded: &AtomicBool,
+        cancelled: Option<&AtomicBool>,
         mut poll: impl FnMut() -> std::io::Result<Option<i32>>,
     ) -> BridgeResult<i32> {
         loop {
+            if crate::features::remote_bridge::is_stopping()
+                || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err("operationCancelled".into());
+            }
             if exceeded.load(Ordering::Relaxed) {
                 return Err("targetProbeOutputLimit".into());
             }
@@ -469,6 +489,32 @@ mod implementation {
             ] {
                 assert!(!allows_direct_probe(configured), "{configured}");
             }
+        }
+
+        #[test]
+        fn windows_probe_cancellation_terminates_owned_child_promptly() {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "features::remote_bridge::ssh::tests::owned_sleep_child",
+                "--ignored",
+            ]);
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let trigger = std::sync::Arc::clone(&cancel);
+            let handle = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(80));
+                trigger.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            let err = capture_cancellable(child, started + Duration::from_secs(10), Some(&cancel))
+                .err()
+                .unwrap();
+            handle.join().unwrap();
+            assert_eq!(err, "operationCancelled");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "cancelled windows probe did not exit promptly"
+            );
         }
 
         #[test]

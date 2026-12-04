@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -141,12 +144,14 @@ impl ssh::ManagedSsh for PtyProcess {
 
 enum Completion {
     Check,
+    CheckUnknownPlatform,
     #[cfg(windows)]
     ProbePlatform,
     Connect {
         request: Request,
         summary: Box<Summary>,
         fingerprint: String,
+        bound_proxy_client_identity: Option<String>,
         proxy_relay: Box<Option<super::authenticated_relay::AuthenticatedRelay>>,
         ai_relay: Box<Option<super::authenticated_relay::AuthenticatedRelay>>,
     },
@@ -176,15 +181,54 @@ struct Session {
     password_candidate: Option<credential_cache::ProtectedPassword>,
     password_cache_eligible: bool,
     cached_password_attempted: bool,
+    non_reusable_auth: bool,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
+static FINISHING: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
 
 fn sessions() -> &'static Mutex<HashMap<String, Session>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+fn finishing() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    FINISHING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct FinishingGuard {
+    id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl FinishingGuard {
+    fn register(id: &str) -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = finishing().lock() {
+            map.insert(id.to_owned(), Arc::clone(&flag));
+        }
+        Self {
+            id: id.to_owned(),
+            flag,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        super::is_stopping() || self.flag.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for FinishingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = finishing().lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
 pub(crate) fn update_busy() -> BridgeResult<bool> {
-    Ok(!sessions().try_lock().map_err(|_| "updateBusy")?.is_empty())
+    let sessions_busy = !sessions().try_lock().map_err(|_| "updateBusy")?.is_empty();
+    let finishing_busy = !finishing().try_lock().map_err(|_| "updateBusy")?.is_empty();
+    Ok(sessions_busy || finishing_busy)
 }
 
 fn lock_sessions() -> BridgeResult<std::sync::MutexGuard<'static, HashMap<String, Session>>> {
@@ -538,7 +582,14 @@ fn parse_ssh_prompt(text: &str, attempt: u16) -> Option<AuthPrompt> {
         fingerprint: None,
     };
 
-    if lower.contains("are you sure you want to continue connecting")
+    let host_key_compromised = lower.contains("remote host identification has changed")
+        || (lower.contains("offending") && lower.contains("known_hosts"))
+        || (lower.contains("revoked")
+            && (lower.contains("host key")
+                || lower.contains("certificate")
+                || lower.contains("key")));
+    if !host_key_compromised
+        && lower.contains("are you sure you want to continue connecting")
         && (lower.contains("yes/no") || lower.contains("fingerprint"))
     {
         let mut prompt = make(PromptType::HostKeyConfirmation, tail_lines(text, 4), false);
@@ -691,10 +742,24 @@ fn begin_session(
         Operation::ProbePlatform => return Err("targetUnsupported".into()),
         Operation::Check => {
             command.arg("-oClearAllForwardings=yes");
-            (
-                linux::interactive_check_remote_command(&[], &marker),
-                Completion::Check,
-            )
+            match ssh::verified_platform(&target_id, &target_fingerprint) {
+                Some(super::TargetPlatform::Windows) => {
+                    return Err("windowsBridgeUnavailable".into());
+                }
+                Some(super::TargetPlatform::Unsupported) => {
+                    return Err("remoteUnsupported".into());
+                }
+                Some(super::TargetPlatform::Linux) => (
+                    linux::interactive_check_remote_command(&[], &marker),
+                    Completion::Check,
+                ),
+                Some(super::TargetPlatform::Unknown) | None => {
+                    // Never send a Linux shell payload before obtaining positive OS evidence.
+                    // Authenticate/confirm host key via platform-neutral `echo`, then verify
+                    // target OS before deciding whether Linux check/port allocation may run.
+                    (format!("echo {marker}"), Completion::CheckUnknownPlatform)
+                }
+            }
         }
         Operation::Connect => {
             let request = request.ok_or("invalidRequest")?;
@@ -724,6 +789,7 @@ fn begin_session(
                     request,
                     summary: Box::new(plan.summary),
                     fingerprint: plan.fingerprint,
+                    bound_proxy_client_identity: plan.bound_proxy_client_identity,
                     proxy_relay: Box::new(plan.proxy_relay),
                     ai_relay: Box::new(plan.ai_relay),
                 },
@@ -764,6 +830,7 @@ fn begin_session(
         password_candidate: None,
         password_cache_eligible: true,
         cached_password_attempted: false,
+        non_reusable_auth: false,
     };
     lock_sessions()?.insert(id.into(), session);
     let result = (|| {
@@ -817,6 +884,11 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
         match (&session.completion, exit, output_closed) {
             #[cfg(windows)]
             (Completion::ProbePlatform, Some(status), true)
+                if authenticated && status.success() =>
+            {
+                session.status = SessionStatus::Succeeded;
+            }
+            (Completion::CheckUnknownPlatform, Some(status), true)
                 if authenticated && status.success() =>
             {
                 session.status = SessionStatus::Succeeded;
@@ -989,6 +1061,14 @@ fn write_response(
         .map_err(|_| "processFailed".into())
 }
 
+fn map_followup_auth_error(code: String, non_reusable_auth: bool, has_password: bool) -> String {
+    if code == "sshAuth" && non_reusable_auth && !has_password {
+        "sshAuthNotReusable".into()
+    } else {
+        code
+    }
+}
+
 pub fn submit(session_id: &str, prompt_id: &str, response: String) -> BridgeResult<Snapshot> {
     if !valid_response(&response) {
         return Err("sshAuthInputInvalid".into());
@@ -1007,9 +1087,18 @@ pub fn submit(session_id: &str, prompt_id: &str, response: String) -> BridgeResu
             return Err("sshAuthInputInvalid".into());
         }
         let method = match prompt.prompt_type {
-            PromptType::Password | PromptType::KeyPassphrase => SshAuthMethod::Password,
+            PromptType::Password => SshAuthMethod::Password,
+            PromptType::KeyPassphrase => SshAuthMethod::IdentityFile,
             _ => SshAuthMethod::KeyboardInteractive,
         };
+        if matches!(
+            prompt.prompt_type,
+            PromptType::KeyPassphrase
+                | PromptType::VerificationCode
+                | PromptType::KeyboardInteractive
+        ) {
+            session.non_reusable_auth = true;
+        }
         if prompt.prompt_type == PromptType::Password && session.password_cache_eligible {
             session.password_candidate =
                 credential_cache::protect(response.as_bytes(), &session.target_fingerprint).ok();
@@ -1046,21 +1135,33 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
     if snapshot.status != SessionStatus::Succeeded {
         return Err(snapshot.error.unwrap_or_else(|| "sshAuthPending".into()));
     }
-    let mut session = lock_sessions()?
-        .remove(session_id)
-        .ok_or("sshAuthSessionMissing")?;
+    // Register the finishing cancellation token BEFORE removing the session
+    // from SESSIONS so cancel()/shutdown() never misses post-finish SSH work.
+    let (mut session, finish_guard) = {
+        let mut sessions = lock_sessions()?;
+        let session = sessions.remove(session_id).ok_or("sshAuthSessionMissing")?;
+        let guard = FinishingGuard::register(session_id);
+        (session, guard)
+    };
     let password = session
         .password_cache_eligible
         .then(|| session.password_candidate.take())
         .flatten();
+    let has_password = password.is_some();
+    let non_reusable = session.non_reusable_auth;
     match session.completion {
         #[cfg(windows)]
         Completion::ProbePlatform => {
             drop(session.process.take());
-            let platform = ssh::probe_with_login(
+            if finish_guard.cancelled() {
+                return Err("operationCancelled".into());
+            }
+            let platform = ssh::probe_with_login_cancellable(
                 session.target_id,
                 Some((&session.target_fingerprint, password.as_ref())),
-            )?;
+                Some(Arc::clone(&finish_guard.flag)),
+            )
+            .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
             Ok(Outcome {
                 operation: Operation::ProbePlatform,
                 platform: Some(platform),
@@ -1068,13 +1169,63 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
                 summary: None,
             })
         }
-        Completion::Check => {
+        Completion::CheckUnknownPlatform => {
+            drop(session.process.take());
+            if finish_guard.cancelled() {
+                return Err("operationCancelled".into());
+            }
+            #[cfg(windows)]
+            {
+                let probed = ssh::probe_with_login_cancellable(
+                    session.target_id.clone(),
+                    Some((&session.target_fingerprint, password.as_ref())),
+                    Some(Arc::clone(&finish_guard.flag)),
+                )
+                .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
+                // Never store password or run Linux check unless positive Linux evidence exists.
+                probed.platform.require_linux()?;
+            }
+            #[cfg(not(windows))]
+            {
+                ssh::require_linux_target(&session.target_id, &session.target_fingerprint)
+                    .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
+            }
+            if finish_guard.cancelled() {
+                return Err("operationCancelled".into());
+            }
             if let Some(password) = password {
                 credential_cache::store(session.target_fingerprint.clone(), password)?;
             }
             session.auth.password_stored = credential_cache::contains(&session.target_fingerprint);
             super::complete_interactive_check(session.auth);
-            let ports = super::allocate_ports(session.target_id, true)?;
+            let ports = super::check_and_allocate_ports_cancellable(
+                session.target_id,
+                true,
+                Some(Arc::clone(&finish_guard.flag)),
+            )
+            .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
+            Ok(Outcome {
+                operation: Operation::Check,
+                platform: None,
+                ports: Some(ports),
+                summary: None,
+            })
+        }
+        Completion::Check => {
+            if finish_guard.cancelled() {
+                return Err("operationCancelled".into());
+            }
+            if let Some(password) = password {
+                credential_cache::store(session.target_fingerprint.clone(), password)?;
+            }
+            session.auth.password_stored = credential_cache::contains(&session.target_fingerprint);
+            super::complete_interactive_check(session.auth);
+            let ports = super::allocate_ports_cancellable(
+                session.target_id,
+                true,
+                Some(Arc::clone(&finish_guard.flag)),
+            )
+            .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
             Ok(Outcome {
                 operation: Operation::Check,
                 platform: None,
@@ -1086,9 +1237,14 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
             request,
             summary,
             fingerprint,
+            bound_proxy_client_identity,
             proxy_relay,
             ai_relay,
         } => {
+            if finish_guard.cancelled() {
+                super::cancel_interactive_connect(session_id, None);
+                return Err("operationCancelled".into());
+            }
             let authenticated_at = session.authenticated_at.unwrap_or_else(Instant::now);
             let auth_duration_ms = authenticated_at
                 .duration_since(session.created_at)
@@ -1111,6 +1267,7 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
                             request,
                             summary: *summary,
                             fingerprint,
+                            bound_proxy_client_identity,
                             process,
                             auth: session.auth,
                             password,
@@ -1136,7 +1293,18 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
 }
 
 pub fn cancel(session_id: &str) -> BridgeResult<()> {
-    let session = lock_sessions()?.remove(session_id);
+    let mut cancelled_finishing = false;
+    let session = {
+        let mut sessions = lock_sessions()?;
+        let removed = sessions.remove(session_id);
+        if let Ok(map) = finishing().lock() {
+            if let Some(flag) = map.get(session_id) {
+                flag.store(true, Ordering::Release);
+                cancelled_finishing = true;
+            }
+        }
+        removed
+    };
     match session {
         #[cfg(windows)]
         Some(session) if session.operation == Operation::ProbePlatform => {}
@@ -1146,7 +1314,7 @@ pub fn cancel(session_id: &str) -> BridgeResult<()> {
         Some(session) => {
             super::cancel_interactive_connect(session_id, Some(&session.target_fingerprint));
         }
-        None if super::cancel_interactive_connect(session_id, None) => {}
+        None if super::cancel_interactive_connect(session_id, None) || cancelled_finishing => {}
         None => return Err("sshAuthSessionMissing".into()),
     }
     Ok(())
@@ -1174,6 +1342,13 @@ pub fn cleanup() {
 }
 
 pub fn shutdown() {
+    if let Ok(map) = finishing().lock() {
+        for flag in map.values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+    ssh::cancel_probes(None);
+    ssh::clear_verified_platforms();
     let retired = {
         let mut sessions = sessions().lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *sessions)
@@ -1416,5 +1591,52 @@ mod tests {
         assert!(!valid_response("first\nsecond"));
         assert!(!valid_response("first\rsecond"));
         assert!(!valid_response(&"x".repeat(4097)));
+    }
+
+    #[test]
+    fn changed_or_revoked_host_key_never_parses_as_confirmable_host_prompt() {
+        let changed = "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nAre you sure you want to continue connecting (yes/no/[fingerprint])?";
+        assert_ne!(
+            parse_ssh_prompt(changed, 1).map(|prompt| prompt.prompt_type),
+            Some(PromptType::HostKeyConfirmation)
+        );
+        let revoked = "Host key for lab has been revoked.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?";
+        assert_ne!(
+            parse_ssh_prompt(revoked, 1).map(|prompt| prompt.prompt_type),
+            Some(PromptType::HostKeyConfirmation)
+        );
+    }
+
+    #[test]
+    fn non_reusable_auth_maps_batch_followup_ssh_auth_without_hiding_other_errors() {
+        assert_eq!(
+            map_followup_auth_error("sshAuth".into(), true, false),
+            "sshAuthNotReusable"
+        );
+        assert_eq!(
+            map_followup_auth_error("sshAuth".into(), true, true),
+            "sshAuth"
+        );
+        assert_eq!(
+            map_followup_auth_error("sshAuth".into(), false, false),
+            "sshAuth"
+        );
+        assert_eq!(
+            map_followup_auth_error("windowsBridgeUnavailable".into(), true, false),
+            "windowsBridgeUnavailable"
+        );
+    }
+
+    #[test]
+    fn finishing_guard_allows_cancellation_after_session_leaves_sessions_map() {
+        let guard = FinishingGuard::register("finishing-session-test");
+        assert!(!guard.cancelled());
+        cancel("finishing-session-test").unwrap();
+        assert!(guard.cancelled());
+        drop(guard);
+        assert_eq!(
+            cancel("finishing-session-test").unwrap_err(),
+            "sshAuthSessionMissing"
+        );
     }
 }

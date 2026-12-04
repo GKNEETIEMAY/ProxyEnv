@@ -37,12 +37,22 @@ impl ErrorCategory {
         match code {
             "networkFailed" => Self::Network,
             "sshTimeout" | "sshFailed" | "forwardDenied" | "sshConfigChanged" => Self::Ssh,
-            "sshAuth" | "authenticationRequired" => Self::Authentication,
+            "sshAuth"
+            | "sshAuthRejected"
+            | "sshAuthNotReusable"
+            | "sshAuthCompletionTimeout"
+            | "sshAuthPromptUnavailable"
+            | "hostKey"
+            | "hostKeyChanged"
+            | "authenticationRequired" => Self::Authentication,
             "configConflict"
             | "remoteProfileConflict"
             | "remoteProfileOutOfSync"
             | "rollbackConflict" => Self::Conflict,
             "remoteUnsupported"
+            | "windowsBridgeUnavailable"
+            | "targetUnsupported"
+            | "mobaSessionUnsupported"
             | "toolVerificationUnsupported"
             | "cliUnsupported"
             | "customHome" => Self::Unsupported,
@@ -187,6 +197,25 @@ mod tests {
             (vec!["cliUnsupported", "customHome"], "unsupported"),
             (vec!["ccUnavailable", "stateUnavailable"], "unavailable"),
             (vec!["localRouteInactive"], "localRouteInactive"),
+            (
+                vec![
+                    "hostKey",
+                    "hostKeyChanged",
+                    "sshAuthRejected",
+                    "sshAuthNotReusable",
+                    "sshAuthCompletionTimeout",
+                    "sshAuthPromptUnavailable",
+                ],
+                "authentication",
+            ),
+            (
+                vec![
+                    "windowsBridgeUnavailable",
+                    "targetUnsupported",
+                    "mobaSessionUnsupported",
+                ],
+                "unsupported",
+            ),
         ] {
             for code in codes {
                 assert_eq!(
