@@ -22,15 +22,30 @@ use zeroize::Zeroizing;
 
 const PLATFORM_CACHE_TTL: Duration = Duration::from_secs(60);
 
-type ActiveProbeMap = HashMap<u64, (String, Arc<AtomicBool>)>;
-type VerifiedPlatformMap = HashMap<String, (String, super::TargetPlatform, Instant)>;
+struct PlatformObservationEntry {
+    seq: u64,
+    fingerprint: String,
+    platform: Option<super::TargetPlatform>,
+    recorded_at: Instant,
+}
 
-static ACTIVE_PROBES: OnceLock<Mutex<ActiveProbeMap>> = OnceLock::new();
+const MAX_PRE_CANCELLED_PROBES: usize = 64;
+
+#[derive(Default)]
+struct ProbeRegistry {
+    active: HashMap<u64, (String, Option<String>, Arc<AtomicBool>)>,
+    pre_cancelled_tokens: std::collections::VecDeque<String>,
+}
+
+type VerifiedPlatformMap = HashMap<String, PlatformObservationEntry>;
+
+static ACTIVE_PROBES: OnceLock<Mutex<ProbeRegistry>> = OnceLock::new();
 static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
 static VERIFIED_PLATFORMS: OnceLock<Mutex<VerifiedPlatformMap>> = OnceLock::new();
+static NEXT_PLATFORM_OBSERVATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn active_probes() -> &'static Mutex<ActiveProbeMap> {
-    ACTIVE_PROBES.get_or_init(|| Mutex::new(HashMap::new()))
+fn active_probes() -> &'static Mutex<ProbeRegistry> {
+    ACTIVE_PROBES.get_or_init(|| Mutex::new(ProbeRegistry::default()))
 }
 
 fn verified_platforms() -> &'static Mutex<VerifiedPlatformMap> {
@@ -43,11 +58,31 @@ struct ActiveProbeRegistration {
 }
 
 impl ActiveProbeRegistration {
-    fn register(target_id: &str, external: Option<Arc<AtomicBool>>) -> Self {
+    fn register(
+        target_id: &str,
+        probe_id: Option<&str>,
+        external: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
         let flag = external.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        if let Ok(mut map) = active_probes().lock() {
-            map.insert(id, (target_id.to_owned(), Arc::clone(&flag)));
+        let token = probe_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Ok(mut registry) = active_probes().lock() {
+            if let Some(ref probe_token) = token {
+                if let Some(position) = registry
+                    .pre_cancelled_tokens
+                    .iter()
+                    .position(|existing| existing == probe_token)
+                {
+                    registry.pre_cancelled_tokens.remove(position);
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            registry
+                .active
+                .insert(id, (target_id.to_owned(), token, Arc::clone(&flag)));
         }
         Self { id, flag }
     }
@@ -55,37 +90,101 @@ impl ActiveProbeRegistration {
 
 impl Drop for ActiveProbeRegistration {
     fn drop(&mut self) {
-        if let Ok(mut map) = active_probes().lock() {
-            map.remove(&self.id);
+        if let Ok(mut registry) = active_probes().lock() {
+            registry.active.remove(&self.id);
         }
     }
 }
 
-pub(super) fn cancel_probes(target_id: Option<&str>) {
-    if let Ok(map) = active_probes().lock() {
-        for (registered_target, flag) in map.values() {
+pub(super) fn cancel_probes(target_id: Option<&str>, probe_id: Option<&str>) {
+    let token = probe_id.map(str::trim).filter(|value| !value.is_empty());
+    if let Ok(mut registry) = active_probes().lock() {
+        if let Some(probe_token) = token {
+            let mut matched = false;
+            for (registered_target, registered_token, flag) in registry.active.values() {
+                let target_matches = target_id.is_none_or(|target| target == registered_target);
+                if target_matches && registered_token.as_deref() == Some(probe_token) {
+                    flag.store(true, Ordering::Release);
+                    matched = true;
+                }
+            }
+            if !matched
+                && !registry
+                    .pre_cancelled_tokens
+                    .iter()
+                    .any(|existing| existing == probe_token)
+            {
+                if registry.pre_cancelled_tokens.len() >= MAX_PRE_CANCELLED_PROBES {
+                    registry.pre_cancelled_tokens.pop_front();
+                }
+                registry
+                    .pre_cancelled_tokens
+                    .push_back(probe_token.to_owned());
+            }
+            return;
+        }
+        for (registered_target, _, flag) in registry.active.values() {
             if target_id.is_none_or(|target| target == registered_target) {
                 flag.store(true, Ordering::Release);
             }
         }
+        if target_id.is_none() {
+            registry.pre_cancelled_tokens.clear();
+        }
     }
 }
 
+fn begin_platform_observation() -> u64 {
+    NEXT_PLATFORM_OBSERVATION_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+/// Records an advisory UI platform observation or failure tombstone only if no
+/// newer observation (`entry.seq > seq`) has already committed for `target_id`.
+/// Advisory observations must never substitute for fresh same-operation
+/// `VerifiedLinuxTarget` proof when authorizing Linux-specific payloads.
+fn record_platform_observation(
+    target_id: &str,
+    seq: u64,
+    fingerprint: Option<&str>,
+    platform: Option<super::TargetPlatform>,
+) {
+    if let Ok(mut map) = verified_platforms().lock() {
+        if map
+            .get(target_id)
+            .is_some_and(|existing| existing.seq > seq)
+        {
+            return;
+        }
+        let valid_platform = platform.filter(|value| *value != super::TargetPlatform::Unknown);
+        let (stored_fingerprint, stored_platform) = match (fingerprint, valid_platform) {
+            (Some(fp), Some(platform)) => (fp.to_owned(), Some(platform)),
+            (fp, _) => (fp.unwrap_or_default().to_owned(), None),
+        };
+        map.insert(
+            target_id.to_owned(),
+            PlatformObservationEntry {
+                seq,
+                fingerprint: stored_fingerprint,
+                platform: stored_platform,
+                recorded_at: Instant::now(),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
 pub(super) fn record_verified_platform(
     target_id: &str,
     fingerprint: &str,
     platform: super::TargetPlatform,
 ) {
-    if let Ok(mut map) = verified_platforms().lock() {
-        if platform == super::TargetPlatform::Unknown {
-            map.remove(target_id);
-        } else {
-            map.insert(
-                target_id.to_owned(),
-                (fingerprint.to_owned(), platform, Instant::now()),
-            );
-        }
-    }
+    let seq = begin_platform_observation();
+    record_platform_observation(
+        target_id,
+        seq,
+        Some(fingerprint),
+        (platform != super::TargetPlatform::Unknown).then_some(platform),
+    );
 }
 
 pub(super) fn verified_platform(
@@ -93,12 +192,15 @@ pub(super) fn verified_platform(
     fingerprint: &str,
 ) -> Option<super::TargetPlatform> {
     let mut map = verified_platforms().lock().ok()?;
-    let entry = map.get(target_id)?;
-    if entry.0 != fingerprint || entry.2.elapsed() >= PLATFORM_CACHE_TTL {
-        map.remove(target_id);
+    let entry = map.get_mut(target_id)?;
+    let platform = entry.platform?;
+    if entry.fingerprint != fingerprint || entry.recorded_at.elapsed() >= PLATFORM_CACHE_TTL {
+        // Keep the sequence watermark so older in-flight probes cannot resurrect
+        // stale observations, while clearing the expired/mismatched platform value.
+        entry.platform = None;
         return None;
     }
-    Some(entry.1)
+    Some(platform)
 }
 
 pub(super) fn clear_verified_platforms() {
@@ -113,10 +215,49 @@ pub(super) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 
 #[derive(Clone, Copy)]
 enum CommandMode {
+    InspectConfig,
     Batch,
     Interactive,
     CachedPassword,
     ManagedTerminal,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum RawHostKeyPolicy {
+    StrictYes,
+    Ask,
+    AcceptNew,
+    No,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostKeyPolicy {
+    StrictYes,
+    Ask,
+}
+
+impl RawHostKeyPolicy {
+    fn from_ssh_g(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "yes" | "true" => Self::StrictYes,
+            "ask" => Self::Ask,
+            "accept-new" => Self::AcceptNew,
+            "no" | "false" | "off" => Self::No,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Derive RouteSpan's interactive execution policy from the raw effective
+    /// OpenSSH policy without ever weakening strict user/org settings or
+    /// adopting `no` / `accept-new`.
+    pub(super) fn interactive_execution_policy(self) -> HostKeyPolicy {
+        match self {
+            Self::Ask | Self::AcceptNew | Self::No => HostKeyPolicy::Ask,
+            Self::StrictYes | Self::Unknown => HostKeyPolicy::StrictYes,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -132,7 +273,15 @@ pub(super) fn system_ssh_path() -> BridgeResult<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..count])).join("OpenSSH/ssh.exe"))
 }
 
+#[cfg(test)]
 fn command_with_mode(mode: CommandMode) -> BridgeResult<Command> {
+    command_with_mode_and_policy(mode, HostKeyPolicy::Ask)
+}
+
+fn command_with_mode_and_policy(
+    mode: CommandMode,
+    host_key_policy: HostKeyPolicy,
+) -> BridgeResult<Command> {
     #[cfg(windows)]
     let mut command = Command::new(system_ssh_path()?);
     #[cfg(not(windows))]
@@ -161,26 +310,38 @@ fn command_with_mode(mode: CommandMode) -> BridgeResult<Command> {
         "-oExitOnForwardFailure=yes",
         "-oForkAfterAuthentication=no",
     ]);
-    if matches!(mode, CommandMode::Batch) {
-        command.args(["-oStrictHostKeyChecking=yes", "-oBatchMode=yes"]);
-    } else if matches!(mode, CommandMode::CachedPassword) {
-        command.args([
-            "-oStrictHostKeyChecking=yes",
-            "-oBatchMode=no",
-            "-oPasswordAuthentication=yes",
-            "-oKbdInteractiveAuthentication=yes",
-            "-oNumberOfPasswordPrompts=1",
-            "-oPreferredAuthentications=publickey,keyboard-interactive,password",
-        ]);
-    } else {
-        command.args([
-            "-oStrictHostKeyChecking=ask",
-            "-oBatchMode=no",
-            "-oPasswordAuthentication=yes",
-            "-oKbdInteractiveAuthentication=yes",
-            "-oNumberOfPasswordPrompts=3",
-            "-oPreferredAuthentications=publickey,keyboard-interactive,password",
-        ]);
+    match mode {
+        CommandMode::InspectConfig => {
+            // Leave StrictHostKeyChecking and BatchMode unset so `ssh -G` exposes
+            // the user's and organization's true effective trust policy.
+        }
+        CommandMode::Batch => {
+            command.args(["-oStrictHostKeyChecking=yes", "-oBatchMode=yes"]);
+        }
+        CommandMode::CachedPassword => {
+            command.args([
+                "-oStrictHostKeyChecking=yes",
+                "-oBatchMode=no",
+                "-oPasswordAuthentication=yes",
+                "-oKbdInteractiveAuthentication=yes",
+                "-oNumberOfPasswordPrompts=1",
+                "-oPreferredAuthentications=publickey,keyboard-interactive,password",
+            ]);
+        }
+        CommandMode::Interactive | CommandMode::ManagedTerminal => {
+            let strict_option = match host_key_policy {
+                HostKeyPolicy::StrictYes => "-oStrictHostKeyChecking=yes",
+                HostKeyPolicy::Ask => "-oStrictHostKeyChecking=ask",
+            };
+            command.args([
+                strict_option,
+                "-oBatchMode=no",
+                "-oPasswordAuthentication=yes",
+                "-oKbdInteractiveAuthentication=yes",
+                "-oNumberOfPasswordPrompts=3",
+                "-oPreferredAuthentications=publickey,keyboard-interactive,password",
+            ]);
+        }
     }
     Ok(command)
 }
@@ -309,6 +470,7 @@ struct EffectiveTargetMetadata {
     port: Option<u16>,
     identity_file: Option<String>,
     authentication_method: SshAuthMethod,
+    raw_host_key_policy: RawHostKeyPolicy,
 }
 
 fn existing_identity_file(value: &str) -> Option<String> {
@@ -402,6 +564,9 @@ fn effective_target_metadata(text: &str) -> BridgeResult<EffectiveTargetMetadata
             }
             "localforward" | "remoteforward" | "dynamicforward" => {
                 return Err("sshConfigUnsafe".into());
+            }
+            "stricthostkeychecking" => {
+                metadata.raw_host_key_policy = RawHostKeyPolicy::from_ssh_g(value);
             }
             _ => (),
         }
@@ -802,13 +967,17 @@ fn resolve(id: &str) -> BridgeResult<ResolvedTarget> {
         .ok_or_else(|| "invalidTarget".into())
 }
 
-fn target_command_with_mode(id: &str, mode: CommandMode) -> BridgeResult<(Command, String)> {
-    resolved_target_command(&resolve(id)?, mode)
-}
-
 fn resolved_target_command(
     target: &ResolvedTarget,
     mode: CommandMode,
+) -> BridgeResult<(Command, String)> {
+    resolved_target_command_with_policy(target, mode, HostKeyPolicy::Ask)
+}
+
+fn resolved_target_command_with_policy(
+    target: &ResolvedTarget,
+    mode: CommandMode,
+    host_key_policy: HostKeyPolicy,
 ) -> BridgeResult<(Command, String)> {
     if !target.public.available
         || target.public.compatibility != RemoteTargetCompatibility::Compatible
@@ -819,7 +988,7 @@ fn resolved_target_command(
             .clone()
             .unwrap_or_else(|| "targetUnsupported".into()));
     }
-    let mut cmd = command_with_mode(mode)?;
+    let mut cmd = command_with_mode_and_policy(mode, host_key_policy)?;
     let destination = match &target.connection {
         Connection::Config { alias, config } => {
             if let Some(path) = config {
@@ -881,17 +1050,6 @@ pub fn launch_mobaxterm_target(id: &str) -> BridgeResult<()> {
     }
 }
 
-fn target_command_with_batch_mode(id: &str, batch_mode: bool) -> BridgeResult<(Command, String)> {
-    target_command_with_mode(
-        id,
-        if batch_mode {
-            CommandMode::Batch
-        } else {
-            CommandMode::Interactive
-        },
-    )
-}
-
 #[cfg(windows)]
 fn remote_resolved_target_command(
     target: &ResolvedTarget,
@@ -929,8 +1087,23 @@ fn remote_resolved_target_command(
     resolved_target_command(target, CommandMode::Batch)
 }
 
-pub(super) fn interactive_target_command(id: &str) -> BridgeResult<(Command, String)> {
-    target_command_with_batch_mode(id, false)
+pub(super) fn interactive_target_command(
+    id: &str,
+    expected_fingerprint: Option<&str>,
+) -> BridgeResult<(Command, String, HostKeyPolicy)> {
+    let resolved = resolve(id)?;
+    let effective = effective_resolved_target(&resolved)?;
+    let bound = BoundTarget::from_effective(resolved, &effective)?;
+    if let Some(fingerprint) = expected_fingerprint {
+        bound.check_fingerprint(fingerprint)?;
+    }
+    let (mut command, destination) = resolved_target_command_with_policy(
+        &bound.target,
+        CommandMode::Interactive,
+        bound.host_key_policy,
+    )?;
+    bound.pin_endpoint(&mut command);
+    Ok((command, destination, bound.host_key_policy))
 }
 
 #[cfg(windows)]
@@ -1125,8 +1298,13 @@ fn launch_terminal(
 ) -> BridgeResult<()> {
     #[cfg(windows)]
     {
-        let (mut command, destination) =
-            target_command_with_mode(target_id, CommandMode::ManagedTerminal)?;
+        let bound = BoundTarget::capture_connected(target_id, fingerprint)?;
+        let (mut command, destination) = resolved_target_command_with_policy(
+            &bound.target,
+            CommandMode::ManagedTerminal,
+            bound.host_key_policy,
+        )?;
+        bound.pin_endpoint(&mut command);
         command.arg("-oClearAllForwardings=yes").arg(destination);
         if let Some(remote_command) = remote_command {
             command.arg(remote_command);
@@ -1148,7 +1326,22 @@ pub fn validate_target(target_id: &str) -> BridgeResult<()> {
     effective_target(target_id).map(|_| ())
 }
 pub fn fingerprint(target_id: &str) -> BridgeResult<String> {
-    Ok(config_fingerprint(target_id, &effective_target(target_id)?))
+    fingerprint_cancellable(target_id, None)
+}
+
+pub(super) fn fingerprint_cancellable(
+    target_id: &str,
+    cancelled: Option<&AtomicBool>,
+) -> BridgeResult<String> {
+    if is_cancelled(cancelled) {
+        return Err("operationCancelled".into());
+    }
+    let effective = effective_resolved_target_before_cancellable(
+        &resolve(target_id)?,
+        Instant::now() + Duration::from_secs(12),
+        cancelled,
+    )?;
+    Ok(config_fingerprint(target_id, &effective))
 }
 
 fn config_fingerprint(target_id: &str, effective: &str) -> String {
@@ -1184,7 +1377,7 @@ fn effective_resolved_target_before_cancellable(
     deadline: Instant,
     cancelled: Option<&AtomicBool>,
 ) -> BridgeResult<String> {
-    let (mut cmd, destination) = resolved_target_command(target, CommandMode::Batch)?;
+    let (mut cmd, destination) = resolved_target_command(target, CommandMode::InspectConfig)?;
     cmd.args(["-G", &destination]);
     let text = output_before_cancellable(cmd, None, deadline, cancelled)?;
     effective_target_metadata(&text)?;
@@ -1197,6 +1390,7 @@ pub(super) struct BoundTarget {
     host: String,
     user: String,
     port: u16,
+    host_key_policy: HostKeyPolicy,
 }
 
 // The production constructor belongs to the SSH host-verification boundary.
@@ -1227,7 +1421,24 @@ impl<'a> VerifiedHostIdentity<'a> {
 
 impl BoundTarget {
     pub(super) fn capture_connected(id: &str, fingerprint: &str) -> BridgeResult<Self> {
-        let target = Self::from_resolved(resolve(id)?)?;
+        Self::capture_connected_cancellable(id, fingerprint, None)
+    }
+
+    pub(super) fn capture_connected_cancellable(
+        id: &str,
+        fingerprint: &str,
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<Self> {
+        if is_cancelled(cancelled) {
+            return Err("operationCancelled".into());
+        }
+        let resolved = resolve(id)?;
+        let effective = effective_resolved_target_before_cancellable(
+            &resolved,
+            Instant::now() + Duration::from_secs(12),
+            cancelled,
+        )?;
+        let target = Self::from_effective(resolved, &effective)?;
         target.check_fingerprint(fingerprint)?;
         Ok(target)
     }
@@ -1278,7 +1489,16 @@ impl BoundTarget {
             host: metadata.host.ok_or("sshConfigUnsafe")?,
             user: metadata.user.ok_or("sshConfigUnsafe")?,
             port: metadata.port.ok_or("sshConfigUnsafe")?,
+            host_key_policy: metadata.raw_host_key_policy.interactive_execution_policy(),
         })
+    }
+
+    fn map_host_key_error(&self, code: String) -> String {
+        if code == "hostKey" && self.host_key_policy == HostKeyPolicy::StrictYes {
+            "hostKeyStrict".into()
+        } else {
+            code
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1361,8 +1581,11 @@ impl BoundTarget {
 }
 
 #[cfg(windows)]
-pub(super) fn probe_target_platform(id: String) -> BridgeResult<super::TargetPlatformProbe> {
-    probe_with_login_cancellable(id, None, None)
+pub(super) fn probe_target_platform(
+    id: String,
+    probe_id: Option<String>,
+) -> BridgeResult<super::TargetPlatformProbe> {
+    probe_with_login_cancellable_and_id(id, probe_id.as_deref(), None, None)
 }
 
 #[cfg(windows)]
@@ -1371,11 +1594,22 @@ pub(super) fn probe_with_login_cancellable(
     login: Option<(&str, Option<&super::credential_cache::ProtectedPassword>)>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> BridgeResult<super::TargetPlatformProbe> {
+    probe_with_login_cancellable_and_id(id, None, login, cancel)
+}
+
+#[cfg(windows)]
+fn probe_with_login_cancellable_and_id(
+    id: String,
+    probe_id: Option<&str>,
+    login: Option<(&str, Option<&super::credential_cache::ProtectedPassword>)>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> BridgeResult<super::TargetPlatformProbe> {
     use super::target_os::windows::{self, WindowsProbeReason, WindowsTargetProbe};
     use super::{TargetPlatform, TargetPlatformProbe};
 
-    let registration = ActiveProbeRegistration::register(&id, cancel);
+    let registration = ActiveProbeRegistration::register(&id, probe_id, cancel);
     let cancel_flag = Arc::clone(&registration.flag);
+    let obs_seq = begin_platform_observation();
     let deadline = Instant::now() + windows::PROBE_BUDGET;
     let detect = || -> BridgeResult<(TargetPlatform, WindowsTargetProbe, Option<String>)> {
         if is_cancelled(Some(cancel_flag.as_ref())) {
@@ -1433,7 +1667,9 @@ pub(super) fn probe_with_login_cancellable(
                 Some(&cancel_flag),
             )
         };
-        let platform = run(TargetOs::PROBE_COMMAND)?.uname()?;
+        let platform = run(TargetOs::PROBE_COMMAND)
+            .and_then(|reply| reply.uname())
+            .map_err(|code| target.map_host_key_error(code))?;
         if platform != TargetPlatform::Unknown {
             target.check_current_before_cancellable(deadline, Some(&cancel_flag))?;
             return Ok((
@@ -1444,7 +1680,7 @@ pub(super) fn probe_with_login_cancellable(
                 Some(target.fingerprint.clone()),
             ));
         }
-        let result = windows::probe(run)?;
+        let result = windows::probe(run).map_err(|code| target.map_host_key_error(code))?;
         let platform = if matches!(result, WindowsTargetProbe::Confirmed { .. }) {
             target.check_current_before_cancellable(deadline, Some(&cancel_flag))?;
             TargetPlatform::Windows
@@ -1459,7 +1695,7 @@ pub(super) fn probe_with_login_cancellable(
         }
         Ok((platform, result, Some(target.fingerprint.clone())))
     };
-    let (platform, windows_probe, fingerprint) = detect().or_else(|code| match code.as_str() {
+    let outcome = detect().or_else(|code| match code.as_str() {
         "sshTimeout" => Ok((
             TargetPlatform::Unknown,
             WindowsTargetProbe::Unknown {
@@ -1475,15 +1711,29 @@ pub(super) fn probe_with_login_cancellable(
             None,
         )),
         _ => Err(code),
-    })?;
-    if let Some(fingerprint) = fingerprint.as_deref() {
-        record_verified_platform(&id, fingerprint, platform);
+    });
+    match outcome {
+        Ok((platform, windows_probe, fingerprint)) => {
+            record_platform_observation(
+                &id,
+                obs_seq,
+                fingerprint.as_deref(),
+                (platform != TargetPlatform::Unknown).then_some(platform),
+            );
+            Ok(TargetPlatformProbe::new(id, platform, windows_probe))
+        }
+        Err(code) => {
+            record_platform_observation(&id, obs_seq, None, None);
+            Err(code)
+        }
     }
-    Ok(TargetPlatformProbe::new(id, platform, windows_probe))
 }
 
 #[cfg(windows)]
-pub(super) fn probe_login_command(id: &str, fingerprint: &str) -> BridgeResult<(Command, String)> {
+pub(super) fn probe_login_command(
+    id: &str,
+    fingerprint: &str,
+) -> BridgeResult<(Command, String, HostKeyPolicy)> {
     let resolved = resolve(id)?;
     let effective = effective_resolved_target(&resolved)?;
     if !super::target_os::windows::allows_direct_probe(&effective) {
@@ -1491,14 +1741,16 @@ pub(super) fn probe_login_command(id: &str, fingerprint: &str) -> BridgeResult<(
     }
     let target = BoundTarget::from_effective(resolved, &effective)?;
     target.check_fingerprint(fingerprint)?;
-    // Use Interactive mode (-oStrictHostKeyChecking=ask) so first-use unknown
-    // host keys can be explicitly confirmed by the user under standard OpenSSH
-    // semantics while keeping every read-only restriction pinned.
-    let (mut command, destination) =
-        resolved_target_command(&target.target, CommandMode::Interactive)?;
+    // Respect stricter user/org StrictHostKeyChecking policies: only open
+    // `-oStrictHostKeyChecking=ask` when the raw effective config permits it.
+    let (mut command, destination) = resolved_target_command_with_policy(
+        &target.target,
+        CommandMode::Interactive,
+        target.host_key_policy,
+    )?;
     target.pin_endpoint(&mut command);
     command.args(super::target_os::windows::SSH_READ_ONLY_OPTIONS);
-    Ok((command, destination))
+    Ok((command, destination, target.host_key_policy))
 }
 
 pub struct OwnedChild {
@@ -1725,34 +1977,58 @@ fn require_linux_cancellable(
     target: &BoundTarget,
     cancelled: Option<&AtomicBool>,
 ) -> BridgeResult<()> {
-    target.check_current_cancellable(cancelled)?;
-    let (mut command, destination) = target.build_remote_command()?;
-    command
-        .args([
-            "-oClearAllForwardings=yes",
-            "-oUpdateHostKeys=no",
-            "-oAddKeysToAgent=no",
-        ])
-        .arg(destination)
-        .arg(TargetOs::PROBE_COMMAND);
-    #[cfg(windows)]
-    let platform = super::target_os::windows::capture_cancellable(
-        command,
-        Instant::now() + Duration::from_secs(25),
-        cancelled,
-    )?
-    .uname()?;
-    #[cfg(not(windows))]
-    let platform = super::TargetPlatform::from_uname(&output_before_cancellable(
-        command,
-        None,
-        Instant::now() + Duration::from_secs(25),
-        cancelled,
-    )?);
-    if platform != super::TargetPlatform::Unknown {
-        record_verified_platform(&target.target.public.id, &target.fingerprint, platform);
+    let obs_seq = begin_platform_observation();
+    let result: BridgeResult<super::TargetPlatform> = (|| {
+        target.check_current_cancellable(cancelled)?;
+        let (mut command, destination) = target.build_remote_command()?;
+        command
+            .args([
+                "-oClearAllForwardings=yes",
+                "-oUpdateHostKeys=no",
+                "-oAddKeysToAgent=no",
+            ])
+            .arg(destination)
+            .arg(TargetOs::PROBE_COMMAND);
+        #[cfg(windows)]
+        let platform = super::target_os::windows::capture_cancellable(
+            command,
+            Instant::now() + Duration::from_secs(25),
+            cancelled,
+        )
+        .and_then(|reply| reply.uname())
+        .map_err(|code| target.map_host_key_error(code))?;
+        #[cfg(not(windows))]
+        let platform = super::TargetPlatform::from_uname(
+            &output_before_cancellable(
+                command,
+                None,
+                Instant::now() + Duration::from_secs(25),
+                cancelled,
+            )
+            .map_err(|code| target.map_host_key_error(code))?,
+        );
+        Ok(platform)
+    })();
+    match result {
+        Ok(platform) => {
+            record_platform_observation(
+                &target.target.public.id,
+                obs_seq,
+                Some(&target.fingerprint),
+                (platform != super::TargetPlatform::Unknown).then_some(platform),
+            );
+            platform.require_linux()
+        }
+        Err(code) => {
+            record_platform_observation(
+                &target.target.public.id,
+                obs_seq,
+                Some(&target.fingerprint),
+                None,
+            );
+            Err(code)
+        }
     }
-    platform.require_linux()
 }
 
 pub(super) fn require_linux_target(id: &str, fingerprint: &str) -> BridgeResult<()> {
@@ -1769,14 +2045,41 @@ pub(super) struct VerifiedLinuxTarget {
 }
 
 impl VerifiedLinuxTarget {
+    #[cfg(windows)]
+    pub(super) fn verify_with_login_probe(
+        id: &str,
+        fingerprint: &str,
+        password: Option<&super::credential_cache::ProtectedPassword>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> BridgeResult<Self> {
+        let probed = probe_with_login_cancellable(
+            id.to_owned(),
+            Some((fingerprint, password)),
+            cancelled.clone(),
+        )?;
+        probed.platform.require_linux()?;
+        let target =
+            BoundTarget::capture_connected_cancellable(id, fingerprint, cancelled.as_deref())?;
+        Ok(Self { target })
+    }
+
     pub(super) fn verify(
         id: &str,
         fingerprint: &str,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> BridgeResult<Self> {
-        let target = BoundTarget::capture_connected(id, fingerprint)?;
+        let target =
+            BoundTarget::capture_connected_cancellable(id, fingerprint, cancelled.as_deref())?;
         require_bridge_platform_cancellable(&target, cancelled)?;
         Ok(Self { target })
+    }
+
+    pub(super) fn fingerprint(&self) -> &str {
+        &self.target.fingerprint
+    }
+
+    pub(super) fn public_target(&self) -> &RemoteTarget {
+        &self.target.target.public
     }
 
     pub(super) fn check_ports(
@@ -1787,15 +2090,14 @@ impl VerifiedLinuxTarget {
         let (source, operation) =
             linux::remote_payload(&serde_json::json!({"operation":"check","ports":ports}))?;
         self.target.check_current_cancellable(cancelled)?;
-        linux::parse_remote_output(
-            operation,
-            &execute_linux_script_cancellable(
-                self.target.build_remote_command()?,
-                source,
-                25,
-                cancelled,
-            )?,
-        )?;
+        let raw = execute_linux_script_cancellable(
+            self.target.build_remote_command()?,
+            source,
+            25,
+            cancelled,
+        )
+        .map_err(|code| self.target.map_host_key_error(code))?;
+        linux::parse_remote_output(operation, &raw)?;
         Ok(())
     }
 
@@ -1807,16 +2109,50 @@ impl VerifiedLinuxTarget {
         let (source, operation) =
             linux::remote_payload(&serde_json::json!({"operation":"verify","ports":ports}))?;
         self.target.check_current_cancellable(cancelled)?;
-        linux::parse_remote_output(
-            operation,
-            &execute_linux_script_cancellable(
-                self.target.build_remote_command()?,
-                source,
-                25,
-                cancelled,
-            )?,
-        )?;
+        let raw = execute_linux_script_cancellable(
+            self.target.build_remote_command()?,
+            source,
+            25,
+            cancelled,
+        )
+        .map_err(|code| self.target.map_host_key_error(code))?;
+        linux::parse_remote_output(operation, &raw)?;
         Ok(())
+    }
+
+    pub(super) fn spawn_tunnel(
+        &self,
+        endpoints: &[(u16, String, u16)],
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<OwnedChild> {
+        if is_cancelled(cancelled) {
+            return Err("operationCancelled".into());
+        }
+        self.target.check_current_cancellable(cancelled)?;
+        let (mut cmd, destination) = self.target.build_remote_command()?;
+        cmd.args(["-N", "-oClearAllForwardings=no"]);
+        for (remote, host, local) in endpoints {
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            cmd.arg("-R")
+                .arg(reverse_forward_spec(*remote, &host, *local));
+        }
+        cmd.arg(destination)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if is_cancelled(cancelled) {
+            return Err("operationCancelled".into());
+        }
+        let child = OwnedChild::spawn(&mut cmd)?;
+        if is_cancelled(cancelled) {
+            drop(child);
+            return Err("operationCancelled".into());
+        }
+        Ok(child)
     }
 }
 
@@ -2813,13 +3149,40 @@ mod tests {
 
     #[test]
     fn probe_registry_cancels_matching_target_without_affecting_other_targets() {
-        let target_a = ActiveProbeRegistration::register("target-a", None);
-        let target_b = ActiveProbeRegistration::register("target-b", None);
-        cancel_probes(Some("target-a"));
+        let target_a = ActiveProbeRegistration::register("target-a", None, None);
+        let target_b = ActiveProbeRegistration::register("target-b", None, None);
+        cancel_probes(Some("target-a"), None);
         assert!(target_a.flag.load(Ordering::Acquire));
         assert!(!target_b.flag.load(Ordering::Acquire));
-        cancel_probes(None);
+        cancel_probes(None, None);
         assert!(target_b.flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn probe_registry_scopes_cancellation_by_probe_id_and_handles_early_cancel_race() {
+        // Same device cancel followed immediately by re-probe: old cancel must NOT cancel new probe.
+        let old_probe = ActiveProbeRegistration::register("target-same", Some("probe-1"), None);
+        let new_probe = ActiveProbeRegistration::register("target-same", Some("probe-2"), None);
+        cancel_probes(Some("target-same"), Some("probe-1"));
+        assert!(old_probe.flag.load(Ordering::Acquire));
+        assert!(
+            !new_probe.flag.load(Ordering::Acquire),
+            "delayed cancel for probe-1 must not cancel probe-2 on the same target"
+        );
+
+        // Cancel arriving BEFORE probe registration must still cancel that exact probe_id.
+        cancel_probes(Some("target-race"), Some("probe-early"));
+        let early_cancelled =
+            ActiveProbeRegistration::register("target-race", Some("probe-early"), None);
+        let unaffected =
+            ActiveProbeRegistration::register("target-race", Some("probe-fresh"), None);
+        assert!(early_cancelled.flag.load(Ordering::Acquire));
+        assert!(!unaffected.flag.load(Ordering::Acquire));
+
+        // App shutdown (`None, None`) cancels all remaining active probes.
+        cancel_probes(None, None);
+        assert!(new_probe.flag.load(Ordering::Acquire));
+        assert!(unaffected.flag.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2833,6 +3196,63 @@ mod tests {
         assert_eq!(verified_platform("target-b06", "fp-2"), None);
         record_verified_platform("target-b06", "fp-2", super::super::TargetPlatform::Unknown);
         assert_eq!(verified_platform("target-b06", "fp-2"), None);
+        clear_verified_platforms();
+    }
+
+    #[test]
+    fn platform_observation_cache_rejects_stale_out_of_order_writes_and_invalidates_on_failure() {
+        clear_verified_platforms();
+        let target = "target-bf02-ordering";
+        // Probe 1 starts first (older), Probe 2 starts second (newer).
+        let seq_old = begin_platform_observation();
+        let seq_new = begin_platform_observation();
+
+        // Older probe succeeds first with Linux.
+        record_platform_observation(
+            target,
+            seq_old,
+            Some("fp-a"),
+            Some(super::super::TargetPlatform::Linux),
+        );
+        assert_eq!(
+            verified_platform(target, "fp-a"),
+            Some(super::super::TargetPlatform::Linux)
+        );
+
+        // Newer probe fails / returns Unknown / times out / is cancelled -> invalidates cache.
+        record_platform_observation(target, seq_new, None, None);
+        assert_eq!(verified_platform(target, "fp-a"), None);
+
+        // Another older in-flight probe (seq_old) finishing late MUST NOT resurrect Linux.
+        record_platform_observation(
+            target,
+            seq_old,
+            Some("fp-a"),
+            Some(super::super::TargetPlatform::Linux),
+        );
+        assert_eq!(verified_platform(target, "fp-a"), None);
+
+        // Only a strictly newer observation can establish a new advisory entry.
+        let seq_latest = begin_platform_observation();
+        record_platform_observation(
+            target,
+            seq_latest,
+            Some("fp-a"),
+            Some(super::super::TargetPlatform::Linux),
+        );
+        assert_eq!(
+            verified_platform(target, "fp-a"),
+            Some(super::super::TargetPlatform::Linux)
+        );
+        // Config fingerprint change clears cached platform without letting older seq resurrect it.
+        assert_eq!(verified_platform(target, "fp-b"), None);
+        record_platform_observation(
+            target,
+            seq_old,
+            Some("fp-a"),
+            Some(super::super::TargetPlatform::Linux),
+        );
+        assert_eq!(verified_platform(target, "fp-a"), None);
         clear_verified_platforms();
     }
 
@@ -2864,5 +3284,149 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "cancelled child did not terminate promptly"
         );
+    }
+
+    #[test]
+    fn raw_strict_host_key_checking_policy_is_never_weakened_by_interactive_mode() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let suffix = hex::encode(nonce);
+        let config_path = std::env::temp_dir().join(format!("routespan-bf01-{suffix}.conf"));
+        fs::write(
+            &config_path,
+            "Host strict-host\n  HostName strict.example\n  User alice\n  Port 2222\n  StrictHostKeyChecking yes\n\nHost ask-host\n  HostName ask.example\n  User alice\n  Port 2222\n  StrictHostKeyChecking ask\n\nHost lax-no\n  HostName laxno.example\n  User alice\n  Port 2222\n  StrictHostKeyChecking no\n\nHost lax-accept-new\n  HostName laxnew.example\n  User alice\n  Port 2222\n  StrictHostKeyChecking accept-new\n",
+        )
+        .unwrap();
+
+        let resolved_for = |alias: &str| {
+            let mut target = config_targets(
+                &config_path,
+                RemoteTargetSource::Vscode,
+                "bf01-test",
+                false,
+                false,
+            )
+            .unwrap()
+            .into_iter()
+            .find(|item| item.public.display_name == alias)
+            .unwrap();
+            target.connection = Connection::Config {
+                alias: alias.to_owned(),
+                config: Some(config_path.clone()),
+            };
+            target
+        };
+
+        // 1. StrictHostKeyChecking yes -> raw StrictYes, interactive execution stays StrictYes
+        let strict_target = resolved_for("strict-host");
+        let strict_effective = effective_resolved_target(&strict_target).unwrap();
+        let strict_meta = effective_target_metadata(&strict_effective).unwrap();
+        assert_eq!(strict_meta.raw_host_key_policy, RawHostKeyPolicy::StrictYes);
+        let strict_bound = BoundTarget::from_effective(strict_target, &strict_effective).unwrap();
+        assert_eq!(strict_bound.host_key_policy, HostKeyPolicy::StrictYes);
+        assert_eq!(
+            strict_bound.map_host_key_error("hostKey".into()),
+            "hostKeyStrict"
+        );
+        assert_eq!(
+            strict_bound.map_host_key_error("hostKeyChanged".into()),
+            "hostKeyChanged"
+        );
+
+        let (mut strict_interactive, strict_dest) = resolved_target_command_with_policy(
+            &strict_bound.target,
+            CommandMode::Interactive,
+            strict_bound.host_key_policy,
+        )
+        .unwrap();
+        let strict_args: Vec<_> = strict_interactive
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(strict_args.contains(&"-oStrictHostKeyChecking=yes".to_owned()));
+        assert!(!strict_args.contains(&"-oStrictHostKeyChecking=ask".to_owned()));
+        // Verify with real system `ssh -G` that the built interactive command resolves to strict yes/true.
+        strict_interactive.args(["-G", &strict_dest]);
+        let strict_exec_effective = output(strict_interactive, None, 8).unwrap();
+        assert_eq!(
+            effective_target_metadata(&strict_exec_effective)
+                .unwrap()
+                .raw_host_key_policy,
+            RawHostKeyPolicy::StrictYes
+        );
+
+        // 2. StrictHostKeyChecking ask -> permits interactive confirmation (`ask`), batch stays `yes`
+        let ask_target = resolved_for("ask-host");
+        let ask_effective = effective_resolved_target(&ask_target).unwrap();
+        let ask_meta = effective_target_metadata(&ask_effective).unwrap();
+        assert_eq!(ask_meta.raw_host_key_policy, RawHostKeyPolicy::Ask);
+        let ask_bound = BoundTarget::from_effective(ask_target, &ask_effective).unwrap();
+        assert_eq!(ask_bound.host_key_policy, HostKeyPolicy::Ask);
+        assert_eq!(ask_bound.map_host_key_error("hostKey".into()), "hostKey");
+
+        let (mut ask_interactive, ask_dest) = resolved_target_command_with_policy(
+            &ask_bound.target,
+            CommandMode::Interactive,
+            ask_bound.host_key_policy,
+        )
+        .unwrap();
+        ask_interactive.args(["-G", &ask_dest]);
+        let ask_exec_effective = output(ask_interactive, None, 8).unwrap();
+        assert_eq!(
+            effective_target_metadata(&ask_exec_effective)
+                .unwrap()
+                .raw_host_key_policy,
+            RawHostKeyPolicy::Ask
+        );
+
+        // 3. Lax policies (`no` / `accept-new`) are NEVER adopted; interactive hardens to `ask`, batch to `yes`.
+        for (alias, expected_raw) in [
+            ("lax-no", RawHostKeyPolicy::No),
+            ("lax-accept-new", RawHostKeyPolicy::AcceptNew),
+        ] {
+            let lax_target = resolved_for(alias);
+            let lax_effective = effective_resolved_target(&lax_target).unwrap();
+            let lax_meta = effective_target_metadata(&lax_effective).unwrap();
+            assert_eq!(lax_meta.raw_host_key_policy, expected_raw);
+            let lax_bound = BoundTarget::from_effective(lax_target, &lax_effective).unwrap();
+            assert_eq!(lax_bound.host_key_policy, HostKeyPolicy::Ask);
+
+            let (mut lax_interactive, lax_dest) = resolved_target_command_with_policy(
+                &lax_bound.target,
+                CommandMode::Interactive,
+                lax_bound.host_key_policy,
+            )
+            .unwrap();
+            let lax_args: Vec<_> = lax_interactive
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(lax_args.contains(&"-oStrictHostKeyChecking=ask".to_owned()));
+            assert!(!lax_args
+                .iter()
+                .any(|a| a.contains("=no") && a.contains("StrictHostKey")));
+            assert!(!lax_args.iter().any(|a| a.contains("accept-new")));
+            lax_interactive.args(["-G", &lax_dest]);
+            let lax_exec_effective = output(lax_interactive, None, 8).unwrap();
+            assert_eq!(
+                effective_target_metadata(&lax_exec_effective)
+                    .unwrap()
+                    .raw_host_key_policy,
+                RawHostKeyPolicy::Ask
+            );
+
+            let (mut lax_batch, lax_batch_dest) =
+                resolved_target_command(&lax_bound.target, CommandMode::Batch).unwrap();
+            lax_batch.args(["-G", &lax_batch_dest]);
+            let lax_batch_effective = output(lax_batch, None, 8).unwrap();
+            assert_eq!(
+                effective_target_metadata(&lax_batch_effective)
+                    .unwrap()
+                    .raw_host_key_policy,
+                RawHostKeyPolicy::StrictYes
+            );
+        }
+
+        fs::remove_file(config_path).unwrap();
     }
 }

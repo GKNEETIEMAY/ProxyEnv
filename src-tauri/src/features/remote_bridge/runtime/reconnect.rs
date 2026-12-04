@@ -277,31 +277,14 @@ fn validate_commit(state: &mut Store, job: &Job) -> BridgeResult<()> {
     Ok(())
 }
 
-fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
-    if is_stopping() || job.cancel.load(Ordering::Acquire) {
-        return Err("operationCancelled".into());
-    }
-    if ssh::fingerprint(&job.request.target_id)? != job.fingerprint {
-        return Err("sshConfigChanged".into());
-    }
-    // Never choose another active proxy, client identity, target, or port during recovery.
-    if job.request.proxy_port.is_some() || job.bound_proxy_endpoint.is_some() {
-        verify_bound_proxy_context(
-            job.request.expected_revision,
-            job.bound_proxy_endpoint.as_ref(),
-            job.bound_proxy_client_identity.as_deref(),
-        )?;
-    }
-    // Start the replacement tunnel directly. A separate SSH probe doubled the
-    // outage penalty and made short network interruptions take minutes to heal.
-    let mut child = ssh::tunnel(&job.request, &job.endpoints)?;
-    let ports: Vec<_> = job.endpoints.iter().map(|entry| entry.0).collect();
-    for _ in 0..2 {
-        if is_stopping() || job.cancel.load(Ordering::Acquire) {
-            return Err("operationCancelled".into());
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        if is_stopping() || job.cancel.load(Ordering::Acquire) {
+fn wait_for_tunnel_cancellable(
+    duration: Duration,
+    child: &mut ssh::OwnedChild,
+    cancel: &AtomicBool,
+) -> BridgeResult<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        if is_stopping() || cancel.load(Ordering::Acquire) {
             return Err("operationCancelled".into());
         }
         if child
@@ -312,16 +295,68 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
         {
             return Err("forwardDenied".into());
         }
-        match ssh::remote(
-            &job.request.target_id,
-            json!({"operation":"verify", "ports":ports}),
-        ) {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(25)));
+    }
+}
+
+fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
+    if is_stopping() || job.cancel.load(Ordering::Acquire) {
+        return Err("operationCancelled".into());
+    }
+    if ssh::fingerprint_cancellable(&job.request.target_id, Some(&job.cancel))? != job.fingerprint {
+        return Err("sshConfigChanged".into());
+    }
+    // Never choose another active proxy, client identity, target, or port during recovery.
+    // Run a live proxy scan outside the Store lock so stale/failed observations never
+    // authorize recovery or hide a client takeover on the same port.
+    if job.request.proxy_port.is_some() || job.bound_proxy_endpoint.is_some() {
+        active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
+        verify_bound_proxy_context(
+            job.request.expected_revision,
+            job.bound_proxy_endpoint.as_ref(),
+            job.bound_proxy_client_identity.as_deref(),
+        )?;
+    }
+    // Thread cancellation through config re-check, positive Linux platform
+    // verification, reverse-forward child spawn, wait ticks, and remote verify.
+    let verified = ssh::VerifiedLinuxTarget::verify(
+        &job.request.target_id,
+        &job.fingerprint,
+        Some(Arc::clone(&job.cancel)),
+    )?;
+    if job.request.proxy_port.is_some() || job.bound_proxy_endpoint.is_some() {
+        active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
+        verify_bound_proxy_context(
+            job.request.expected_revision,
+            job.bound_proxy_endpoint.as_ref(),
+            job.bound_proxy_client_identity.as_deref(),
+        )?;
+    }
+    let mut child = verified.spawn_tunnel(&job.endpoints, Some(&job.cancel))?;
+    let ports: Vec<_> = job.endpoints.iter().map(|entry| entry.0).collect();
+    for _ in 0..2 {
+        wait_for_tunnel_cancellable(Duration::from_millis(300), &mut child, &job.cancel)?;
+        match verified.verify_ports(&ports, Some(&job.cancel)) {
             Ok(_) => {
                 if is_stopping() || job.cancel.load(Ordering::Acquire) {
                     return Err("operationCancelled".into());
                 }
-                if ssh::fingerprint(&job.request.target_id)? != job.fingerprint {
+                if ssh::fingerprint_cancellable(&job.request.target_id, Some(&job.cancel))?
+                    != job.fingerprint
+                {
                     return Err("sshConfigChanged".into());
+                }
+                if job.request.proxy_port.is_some() || job.bound_proxy_endpoint.is_some() {
+                    active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
+                    verify_bound_proxy_context(
+                        job.request.expected_revision,
+                        job.bound_proxy_endpoint.as_ref(),
+                        job.bound_proxy_client_identity.as_deref(),
+                    )?;
                 }
                 return Ok(child);
             }
@@ -683,6 +718,7 @@ mod tests {
     #[test]
     fn permanent_errors_including_host_key_changed_and_non_reusable_auth_pause_reconnect() {
         for code in [
+            "hostKeyStrict",
             "hostKeyChanged",
             "sshAuthNotReusable",
             "windowsBridgeUnavailable",
@@ -695,5 +731,75 @@ mod tests {
             retry.failed(code);
             assert!(retry.paused, "{code} must pause automatic reconnect");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_reconnect_aborts_wait_and_terminates_owned_child_promptly() {
+        use std::process::{Command, Stdio};
+        use windows::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "features::remote_bridge::ssh::tests::owned_sleep_child",
+                "--ignored",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut owned = ssh::OwnedChild::spawn(&mut command).unwrap();
+        let pid = owned.child.id();
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap() };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel_flag);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result = wait_for_tunnel_cancellable(Duration::from_secs(10), &mut owned, &cancel_flag);
+        thread.join().unwrap();
+        assert_eq!(result.unwrap_err(), "operationCancelled");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reconnect wait did not react promptly to cancellation"
+        );
+        // Dropping the un-committed OwnedChild terminates the child process/Job immediately.
+        drop(owned);
+        unsafe {
+            assert_eq!(WaitForSingleObject(handle, 2000), WAIT_OBJECT_0);
+            let _ = CloseHandle(handle);
+        }
+    }
+
+    #[test]
+    fn cancelled_reconnect_job_aborts_before_spawning_ssh() {
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let job = Job {
+            generation: 1,
+            attempt: 1,
+            cancel: cancel_flag,
+            request: Request {
+                target_id: "nonexistent-target".into(),
+                proxy_port: None,
+                cc_port: Some(15721),
+                cc_local_port: 9,
+                expected_revision: 0,
+            },
+            fingerprint: "fp-1".into(),
+            endpoints: vec![],
+            bound_proxy_endpoint: None,
+            bound_proxy_client_identity: None,
+        };
+        assert_eq!(
+            restore_transport(&job).err().as_deref(),
+            Some("operationCancelled")
+        );
     }
 }

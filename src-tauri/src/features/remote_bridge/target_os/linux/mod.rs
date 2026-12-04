@@ -34,6 +34,7 @@ pub(in super::super) fn tunnel_remote_command(ports: &[u16], marker: &str) -> St
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in super::super) fn interactive_check_remote_command(ports: &[u16], marker: &str) -> String {
     let ports = ports
         .iter()

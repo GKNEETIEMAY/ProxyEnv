@@ -143,7 +143,6 @@ impl ssh::ManagedSsh for PtyProcess {
 }
 
 enum Completion {
-    Check,
     CheckUnknownPlatform,
     #[cfg(windows)]
     ProbePlatform,
@@ -178,6 +177,7 @@ struct Session {
     waiting_since: Instant,
     authenticated_at: Option<Instant>,
     target_fingerprint: String,
+    host_key_policy: ssh::HostKeyPolicy,
     password_candidate: Option<credential_cache::ProtectedPassword>,
     password_cache_eligible: bool,
     cached_password_attempted: bool,
@@ -730,10 +730,10 @@ fn begin_session(
 ) -> BridgeResult<Snapshot> {
     let target_fingerprint = ssh::fingerprint(&target_id)?;
     let marker = format!("{AUTH_MARKER_PREFIX}{id}__");
-    let (mut command, destination) = match operation {
+    let (mut command, destination, host_key_policy) = match operation {
         #[cfg(windows)]
         Operation::ProbePlatform => ssh::probe_login_command(&target_id, &target_fingerprint)?,
-        _ => ssh::interactive_target_command(&target_id)?,
+        _ => ssh::interactive_target_command(&target_id, Some(&target_fingerprint))?,
     };
     let (remote_command, completion) = match operation {
         #[cfg(windows)]
@@ -742,6 +742,9 @@ fn begin_session(
         Operation::ProbePlatform => return Err("targetUnsupported".into()),
         Operation::Check => {
             command.arg("-oClearAllForwardings=yes");
+            // Advisory UI platform cache may only fail-fast on known non-Linux
+            // targets; it must NEVER substitute for fresh same-operation Linux
+            // verification before executing a Linux shell payload.
             match ssh::verified_platform(&target_id, &target_fingerprint) {
                 Some(super::TargetPlatform::Windows) => {
                     return Err("windowsBridgeUnavailable".into());
@@ -749,14 +752,12 @@ fn begin_session(
                 Some(super::TargetPlatform::Unsupported) => {
                     return Err("remoteUnsupported".into());
                 }
-                Some(super::TargetPlatform::Linux) => (
-                    linux::interactive_check_remote_command(&[], &marker),
-                    Completion::Check,
-                ),
-                Some(super::TargetPlatform::Unknown) | None => {
-                    // Never send a Linux shell payload before obtaining positive OS evidence.
-                    // Authenticate/confirm host key via platform-neutral `echo`, then verify
-                    // target OS before deciding whether Linux check/port allocation may run.
+                Some(super::TargetPlatform::Linux)
+                | Some(super::TargetPlatform::Unknown)
+                | None => {
+                    // Authenticate/confirm host key via platform-neutral `echo`, then
+                    // obtain fresh positive OS evidence in this operation before
+                    // storing credentials or running any Linux script.
                     (format!("echo {marker}"), Completion::CheckUnknownPlatform)
                 }
             }
@@ -827,6 +828,7 @@ fn begin_session(
         waiting_since: Instant::now(),
         authenticated_at: None,
         target_fingerprint,
+        host_key_policy,
         password_candidate: None,
         password_cache_eligible: true,
         cached_password_attempted: false,
@@ -893,15 +895,6 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
             {
                 session.status = SessionStatus::Succeeded;
             }
-            (Completion::Check, _, _) if authenticated && remote_result_ready => {
-                match parse_json_result(&session.output, "check") {
-                    Ok(()) => session.status = SessionStatus::Succeeded,
-                    Err(code) => {
-                        session.status = SessionStatus::Failed;
-                        session.error = Some(code);
-                    }
-                }
-            }
             (Completion::Connect { .. }, None, _) if authenticated && remote_result_ready => {
                 match parse_json_result(&session.output, "verify") {
                     Ok(()) => session.status = SessionStatus::Succeeded,
@@ -913,7 +906,15 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
             }
             (_, Some(_), true) => {
                 session.status = SessionStatus::Failed;
-                session.error = Some(classify_error(&terminal_text));
+                let code = classify_error(&terminal_text);
+                session.error = Some(
+                    if code == "hostKey" && session.host_key_policy == ssh::HostKeyPolicy::StrictYes
+                    {
+                        "hostKeyStrict".into()
+                    } else {
+                        code
+                    },
+                );
             }
             (_, _, _) if completion_timed_out => {
                 session.status = SessionStatus::Failed;
@@ -930,65 +931,83 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
                 if session.current_prompt.is_none() && output_len > session.prompt_consumed_at {
                     let delta = terminal_delta(&session.output, session.prompt_consumed_at)?;
                     if let Some(mut prompt) = parse_ssh_prompt(&delta, session.attempt) {
-                        let rejected = delta
-                            .to_ascii_lowercase()
-                            .contains("permission denied, please try again");
-                        if rejected && session.cached_password_attempted {
-                            credential_cache::clear_if_matches(&session.target_fingerprint);
-                            session.auth.password_stored = false;
-                            session.cached_password_attempted = false;
-                        }
-                        if !matches!(
-                            prompt.prompt_type,
-                            PromptType::Password | PromptType::HostKeyConfirmation
-                        ) {
-                            if session.operation != Operation::ProbePlatform {
-                                credential_cache::clear_if_matches(&session.target_fingerprint);
-                            }
-                            session.auth.password_stored = false;
-                            session.password_cache_eligible = false;
-                            session.password_candidate = None;
-                        }
-                        session.prompt_generation = session.prompt_generation.saturating_add(1);
-                        prompt.id = format!("{}:{}", session.id, session.prompt_generation);
-                        session.last_prompt = Some((prompt.prompt_type, prompt.message.clone()));
-                        let mut submitted_cached_password = false;
-                        if prompt.prompt_type == PromptType::Password
-                            && session.operation != Operation::ProbePlatform
-                            && !rejected
-                            && !session.cached_password_attempted
+                        if prompt.prompt_type == PromptType::HostKeyConfirmation
+                            && session.host_key_policy != ssh::HostKeyPolicy::Ask
                         {
-                            match credential_cache::reveal(&session.target_fingerprint) {
-                                Ok(Some(mut password)) => {
-                                    session.cached_password_attempted = true;
-                                    session.auth.password_stored = true;
-                                    write_response(
-                                        session,
-                                        password.as_slice(),
-                                        SshAuthMethod::Password,
-                                        true,
-                                    )?;
-                                    password.clear();
-                                    submitted_cached_password = true;
-                                }
-                                Err(_) => {
-                                    credential_cache::clear_if_matches(&session.target_fingerprint);
-                                    session.auth.password_stored = false;
-                                }
-                                Ok(None) => {}
+                            session.status = SessionStatus::Failed;
+                            session.error = Some("hostKeyStrict".into());
+                            let _ = session
+                                .process
+                                .as_mut()
+                                .ok_or("sshAuthSessionMissing")?
+                                .child
+                                .kill();
+                        } else {
+                            let rejected = delta
+                                .to_ascii_lowercase()
+                                .contains("permission denied, please try again");
+                            if rejected && session.cached_password_attempted {
+                                credential_cache::clear_if_matches(&session.target_fingerprint);
+                                session.auth.password_stored = false;
+                                session.cached_password_attempted = false;
                             }
-                        }
-                        if !submitted_cached_password {
-                            session.current_prompt = Some(prompt);
-                            session.status = SessionStatus::WaitingUser;
-                            if rejected {
+                            if !matches!(
+                                prompt.prompt_type,
+                                PromptType::Password | PromptType::HostKeyConfirmation
+                            ) {
+                                if session.operation != Operation::ProbePlatform {
+                                    credential_cache::clear_if_matches(&session.target_fingerprint);
+                                }
+                                session.auth.password_stored = false;
+                                session.password_cache_eligible = false;
                                 session.password_candidate = None;
-                                session.error = Some("sshAuthRejected".into());
+                            }
+                            session.prompt_generation = session.prompt_generation.saturating_add(1);
+                            prompt.id = format!("{}:{}", session.id, session.prompt_generation);
+                            session.last_prompt =
+                                Some((prompt.prompt_type, prompt.message.clone()));
+                            let mut submitted_cached_password = false;
+                            if prompt.prompt_type == PromptType::Password
+                                && session.operation != Operation::ProbePlatform
+                                && !rejected
+                                && !session.cached_password_attempted
+                            {
+                                match credential_cache::reveal(&session.target_fingerprint) {
+                                    Ok(Some(mut password)) => {
+                                        session.cached_password_attempted = true;
+                                        session.auth.password_stored = true;
+                                        write_response(
+                                            session,
+                                            password.as_slice(),
+                                            SshAuthMethod::Password,
+                                            true,
+                                        )?;
+                                        password.clear();
+                                        submitted_cached_password = true;
+                                    }
+                                    Err(_) => {
+                                        credential_cache::clear_if_matches(
+                                            &session.target_fingerprint,
+                                        );
+                                        session.auth.password_stored = false;
+                                    }
+                                    Ok(None) => {}
+                                }
+                            }
+                            if !submitted_cached_password {
+                                session.current_prompt = Some(prompt);
+                                session.status = SessionStatus::WaitingUser;
+                                if rejected {
+                                    session.password_candidate = None;
+                                    session.error = Some("sshAuthRejected".into());
+                                }
                             }
                         }
                     }
                 }
-                if session.current_prompt.is_some() {
+                if session.status == SessionStatus::Failed {
+                    // Preserve strict host-key rejection set above.
+                } else if session.current_prompt.is_some() {
                     session.status = SessionStatus::WaitingUser;
                 } else if session.waiting_since.elapsed() >= PROMPT_WAIT_TIMEOUT {
                     session.status = SessionStatus::PromptUnavailable;
@@ -1125,6 +1144,9 @@ pub fn confirm_host(session_id: &str, prompt_id: &str) -> BridgeResult<Snapshot>
         if prompt.prompt_type != PromptType::HostKeyConfirmation {
             return Err("sshAuthInputInvalid".into());
         }
+        if session.host_key_policy != ssh::HostKeyPolicy::Ask {
+            return Err("hostKeyStrict".into());
+        }
         write_response(session, b"yes", SshAuthMethod::Unknown, false)?;
     }
     state(session_id)
@@ -1174,44 +1196,24 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
             if finish_guard.cancelled() {
                 return Err("operationCancelled".into());
             }
+            // Obtain fresh positive Linux evidence bound to this operation before
+            // caching credentials or sending any Linux-specific shell payload,
+            // reusing the verified token for port allocation without a second uname probe.
             #[cfg(windows)]
-            {
-                let probed = ssh::probe_with_login_cancellable(
-                    session.target_id.clone(),
-                    Some((&session.target_fingerprint, password.as_ref())),
-                    Some(Arc::clone(&finish_guard.flag)),
-                )
-                .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
-                // Never store password or run Linux check unless positive Linux evidence exists.
-                probed.platform.require_linux()?;
-            }
-            #[cfg(not(windows))]
-            {
-                ssh::require_linux_target(&session.target_id, &session.target_fingerprint)
-                    .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
-            }
-            if finish_guard.cancelled() {
-                return Err("operationCancelled".into());
-            }
-            if let Some(password) = password {
-                credential_cache::store(session.target_fingerprint.clone(), password)?;
-            }
-            session.auth.password_stored = credential_cache::contains(&session.target_fingerprint);
-            super::complete_interactive_check(session.auth);
-            let ports = super::check_and_allocate_ports_cancellable(
-                session.target_id,
-                true,
+            let verified = ssh::VerifiedLinuxTarget::verify_with_login_probe(
+                &session.target_id,
+                &session.target_fingerprint,
+                password.as_ref(),
                 Some(Arc::clone(&finish_guard.flag)),
             )
             .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
-            Ok(Outcome {
-                operation: Operation::Check,
-                platform: None,
-                ports: Some(ports),
-                summary: None,
-            })
-        }
-        Completion::Check => {
+            #[cfg(not(windows))]
+            let verified = ssh::VerifiedLinuxTarget::verify(
+                &session.target_id,
+                &session.target_fingerprint,
+                Some(Arc::clone(&finish_guard.flag)),
+            )
+            .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
             if finish_guard.cancelled() {
                 return Err("operationCancelled".into());
             }
@@ -1220,10 +1222,10 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
             }
             session.auth.password_stored = credential_cache::contains(&session.target_fingerprint);
             super::complete_interactive_check(session.auth);
-            let ports = super::allocate_ports_cancellable(
-                session.target_id,
+            let ports = super::allocate_ports_for_verified_linux(
+                &verified,
                 true,
-                Some(Arc::clone(&finish_guard.flag)),
+                Some(finish_guard.flag.as_ref()),
             )
             .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
             Ok(Outcome {
@@ -1347,7 +1349,7 @@ pub fn shutdown() {
             flag.store(true, Ordering::Release);
         }
     }
-    ssh::cancel_probes(None);
+    ssh::cancel_probes(None, None);
     ssh::clear_verified_platforms();
     let retired = {
         let mut sessions = sessions().lock().unwrap_or_else(|e| e.into_inner());

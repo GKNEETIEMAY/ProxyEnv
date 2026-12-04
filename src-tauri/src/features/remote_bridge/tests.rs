@@ -1262,15 +1262,64 @@ fn proxy_relay_disables_on_upstream_exit_recovers_same_endpoint_and_keeps_ai_iso
             ..Default::default()
         };
 
+    let make_obs =
+        |port: u16,
+         rev: u64,
+         available: bool,
+         identity: Option<&str>,
+         freshness: active::ObservationFreshness| active::ProxyObservation {
+            context: make_ctx(port, rev, available, identity),
+            freshness,
+        };
+
     // T34: upstream exit -> proxy_status Unavailable and proxy_relay disabled, AI relay untouched.
-    let down = make_ctx(upstream_port, 5, false, Some("client:clash-verge-rev:1111"));
+    let down = make_obs(
+        upstream_port,
+        5,
+        false,
+        Some("client:clash-verge-rev:1111"),
+        active::ObservationFreshness::Current,
+    );
     reconcile_proxy_relay_state(&mut state, Some(&down), false);
     assert_eq!(state.proxy_status, Status::Unavailable);
     assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
     assert!(state.ai_relay.as_ref().unwrap().is_enabled());
 
+    // B-F05: ScanFailed or Historical snapshot of the same client MUST NOT auto-recover!
+    let stale_after_scan_failure = make_obs(
+        upstream_port,
+        6,
+        true,
+        Some("client:clash-verge-rev:1111"),
+        active::ObservationFreshness::ScanFailed,
+    );
+    reconcile_proxy_relay_state(&mut state, Some(&stale_after_scan_failure), true);
+    assert_eq!(state.proxy_status, Status::Unavailable);
+    assert_eq!(state.summary.active_proxy_revision, Some(4));
+    assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+    assert!(state.ai_relay.as_ref().unwrap().is_enabled());
+
+    let historical_snapshot = make_obs(
+        upstream_port,
+        6,
+        true,
+        Some("client:clash-verge-rev:1111"),
+        active::ObservationFreshness::Historical,
+    );
+    reconcile_proxy_relay_state(&mut state, Some(&historical_snapshot), true);
+    assert_eq!(state.proxy_status, Status::Unavailable);
+    assert_eq!(state.summary.active_proxy_revision, Some(4));
+    assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+    assert!(state.ai_relay.as_ref().unwrap().is_enabled());
+
     // A-F01: DIFFERENT client occupying the EXACT SAME endpoint MUST NOT auto-recover!
-    let other_client_same_port = make_ctx(upstream_port, 6, true, Some("client:v2rayn:2222"));
+    let other_client_same_port = make_obs(
+        upstream_port,
+        6,
+        true,
+        Some("client:v2rayn:2222"),
+        active::ObservationFreshness::Current,
+    );
     reconcile_proxy_relay_state(&mut state, Some(&other_client_same_port), true);
     assert_eq!(state.proxy_status, Status::Stale);
     assert_eq!(state.summary.active_proxy_revision, Some(4));
@@ -1278,25 +1327,38 @@ fn proxy_relay_disables_on_upstream_exit_recovers_same_endpoint_and_keeps_ai_iso
     assert!(state.ai_relay.as_ref().unwrap().is_enabled());
 
     // A-F01: Unproven client attribution (None) on the same endpoint MUST NOT auto-recover!
-    let unproven_same_port = make_ctx(upstream_port, 6, true, None);
+    let unproven_same_port = make_obs(
+        upstream_port,
+        6,
+        true,
+        None,
+        active::ObservationFreshness::Current,
+    );
     reconcile_proxy_relay_state(&mut state, Some(&unproven_same_port), true);
     assert_eq!(state.proxy_status, Status::Stale);
     assert_eq!(state.summary.active_proxy_revision, Some(4));
     assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
 
-    // T35: same trusted client restarts on same endpoint -> revision syncs and proxy_relay re-enables.
-    let recovered = make_ctx(upstream_port, 6, true, Some("client:clash-verge-rev:1111"));
+    // T35: same trusted client restarts on same endpoint with Current observation -> revision syncs and proxy_relay re-enables.
+    let recovered = make_obs(
+        upstream_port,
+        6,
+        true,
+        Some("client:clash-verge-rev:1111"),
+        active::ObservationFreshness::Current,
+    );
     reconcile_proxy_relay_state(&mut state, Some(&recovered), true);
     assert_eq!(state.proxy_status, Status::Connected);
     assert_eq!(state.summary.active_proxy_revision, Some(6));
     assert!(state.proxy_relay.as_ref().unwrap().is_enabled());
 
     // T36: port changes -> Stale, revision NOT synced, proxy_relay disabled, AI relay still enabled.
-    let port_changed = make_ctx(
+    let port_changed = make_obs(
         upstream_port.wrapping_add(1),
         7,
         true,
         Some("client:clash-verge-rev:1111"),
+        active::ObservationFreshness::Current,
     );
     reconcile_proxy_relay_state(&mut state, Some(&port_changed), true);
     assert_eq!(state.proxy_status, Status::Stale);
@@ -1308,6 +1370,50 @@ fn proxy_relay_disables_on_upstream_exit_recovers_same_endpoint_and_keeps_ai_iso
     reconcile_proxy_relay_state(&mut state, Some(&recovered), false);
     assert_eq!(state.proxy_status, Status::Unavailable);
     assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+
+    // B-F05: verify_bound_proxy_observation rejects ScanFailed / Historical / other client, accepts Current match.
+    let bound_ep = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: upstream_port,
+        protocol: ProxyProtocol::Mixed,
+    };
+    assert_eq!(
+        super::verify_bound_proxy_observation(
+            &stale_after_scan_failure,
+            6,
+            Some(&bound_ep),
+            Some("client:clash-verge-rev:1111"),
+        )
+        .unwrap_err(),
+        "proxyUnavailable"
+    );
+    assert_eq!(
+        super::verify_bound_proxy_observation(
+            &historical_snapshot,
+            6,
+            Some(&bound_ep),
+            Some("client:clash-verge-rev:1111"),
+        )
+        .unwrap_err(),
+        "proxyUnavailable"
+    );
+    assert_eq!(
+        super::verify_bound_proxy_observation(
+            &other_client_same_port,
+            6,
+            Some(&bound_ep),
+            Some("client:clash-verge-rev:1111"),
+        )
+        .unwrap_err(),
+        "activeChanged"
+    );
+    assert!(super::verify_bound_proxy_observation(
+        &recovered,
+        6,
+        Some(&bound_ep),
+        Some("client:clash-verge-rev:1111"),
+    )
+    .is_ok());
 
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     if let Some(mut relay) = state.proxy_relay.take() {

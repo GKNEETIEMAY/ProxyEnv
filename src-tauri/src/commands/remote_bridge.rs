@@ -236,16 +236,17 @@ pub async fn remote_bridge_check(target_id: String) -> CommandResult<PortAllocat
 #[tauri::command]
 pub async fn remote_bridge_probe_target_os(
     target_id: String,
+    probe_id: Option<String>,
 ) -> CommandResult<bridge::TargetPlatformProbe> {
     run("targetOsProbe", Some("ssh"), move || {
-        bridge::probe_target_os(target_id)
+        bridge::probe_target_os(target_id, probe_id)
     })
     .await
 }
 
 #[tauri::command]
-pub fn remote_bridge_cancel_probe(target_id: Option<String>) {
-    bridge::cancel_probe(target_id);
+pub fn remote_bridge_cancel_probe(target_id: Option<String>, probe_id: Option<String>) {
+    bridge::cancel_probe(target_id, probe_id);
 }
 
 #[tauri::command]

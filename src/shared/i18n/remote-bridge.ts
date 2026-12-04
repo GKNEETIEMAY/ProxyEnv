@@ -930,6 +930,7 @@ const en = {
   rbRelayCleanupPending: "The previous relay was revoked. Waiting for its connections to close.",
   rbProbeLogin: "Sign in to check the platform",
   rbAuthHostKeyUnknown: "This SSH host fingerprint is not in known_hosts yet. Confirm the fingerprint in the interactive SSH prompt or verify it in your terminal first.",
+  rbAuthHostKeyStrict: "Your SSH configuration enforces StrictHostKeyChecking=yes, so RouteSpan rejected this unknown host without weakening your trust policy. Verify and add the host fingerprint to known_hosts in your terminal first.",
   rbAuthNotReusable: "SSH key passphrases and one-time verification codes cannot be reused across separate SSH processes. Add the key to ssh-agent or reconnect with a single-session method.",
   rbOperationCancelled: "The operation was cancelled.",
   rbRelayCleanupFailed: "Relay cleanup failed. New connections are blocked. Exit RouteSpan and verify that its listener has closed before reconnecting.",
@@ -985,6 +986,7 @@ const zh: Labels = {
   rbRelayCleanupPending: "旧 Relay 已撤销，正在等待已有连接退出。",
   rbProbeLogin: "登录 SSH 并检查平台",
   rbAuthHostKeyUnknown: "该 SSH 主机指纹尚未记录在 known_hosts 中。请在交互式 SSH 弹窗中核对指纹后确认，或先在终端验证。",
+  rbAuthHostKeyStrict: "当前 SSH 配置启用了严格主机密钥策略（StrictHostKeyChecking=yes），RouteSpan 已按原策略拒绝未知主机且未降低安全级别。请先在终端核验并将主机指纹加入 known_hosts。",
   rbAuthNotReusable: "SSH 私钥口令与一次性验证码无法在多个独立 SSH 进程间复用。请将私钥加入 ssh-agent，或改用单会话可复用的认证方式。",
   rbOperationCancelled: "操作已取消。",
   rbRelayCleanupFailed: "Relay 清理失败，已阻止新连接。请退出 RouteSpan，核实原监听已关闭后再连接。",
@@ -1026,6 +1028,7 @@ const ja: Labels = {
   rbRelayCleanupPending: "以前の Relay は失効しました。既存接続の終了を待っています。",
   rbProbeLogin: "SSH でログインして OS を確認",
   rbAuthHostKeyUnknown: "この SSH ホスト鍵の指紋はまだ known_hosts に登録されていません。対話式 SSH ダイアログで指紋を確認して承認するか、先にターミナルで検証してください。",
+  rbAuthHostKeyStrict: "SSH 設定で StrictHostKeyChecking=yes が有効なため、RouteSpan は信頼ポリシーを弱めずに未知のホストを拒否しました。先にターミナルでホスト鍵を検証して known_hosts に追加してください。",
   rbAuthNotReusable: "SSH 鍵のパスフレーズやワンタイムコードは別の SSH プロセス間で再利用できません。ssh-agent に鍵を追加するか、再利用可能な認証方式を使用してください。",
   rbOperationCancelled: "操作はキャンセルされました。",
   rbRelayCleanupFailed: "Relay の終了処理が失敗し、新しい接続を停止しました。RouteSpan を終了し、リスナーの終了を確認してから再接続してください。",
@@ -1058,6 +1061,7 @@ const ko: Labels = {
   rbRelayCleanupPending: "이전 Relay가 취소되었습니다. 기존 연결이 종료되기를 기다립니다.",
   rbProbeLogin: "SSH로 로그인해 플랫폼 확인",
   rbAuthHostKeyUnknown: "이 SSH 호스트 지문은 아직 known_hosts에 없습니다. 대화형 SSH 프롬프트에서 지문을 확인해 승인하거나 터미널에서 먼저 검증하세요.",
+  rbAuthHostKeyStrict: "SSH 설정에 StrictHostKeyChecking=yes가 적용되어 있어 RouteSpan가 신뢰 정책을 약화하지 않고 알 수 없는 호스트를 거부했습니다. 먼저 터미널에서 호스트 지문을 확인해 known_hosts에 추가하세요.",
   rbAuthNotReusable: "SSH 키 암호 문구와 일회용 인증 코드는 별도의 SSH 프로세스 간에 재사용할 수 없습니다. ssh-agent에 키를 추가하거나 단일 세션에서 재사용 가능한 인증 방식을 사용하세요.",
   rbOperationCancelled: "작업이 취소되었습니다.",
   rbRelayCleanupFailed: "Relay 정리에 실패하여 새 연결이 차단되었습니다. RouteSpan을 종료하고 기존 수신 포트가 닫혔는지 확인한 뒤 다시 연결하세요.",
@@ -1158,6 +1162,7 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (value === "sshAuthNotReusable") return copy.rbAuthNotReusable;
   if (value === "sshAuthCompletionTimeout") return copy.rbAuthCompletionTimeout;
   if (value === "hostKey") return copy.rbAuthHostKeyUnknown;
+  if (value === "hostKeyStrict") return copy.rbAuthHostKeyStrict;
   if (value === "hostKeyChanged") return copy.rbAuthHostKeyChanged;
   if (value === "operationCancelled") return copy.rbOperationCancelled;
   if (["ptyUnavailable","sshAuthSessionMissing","sshAuthSessionClosed","sshAuthInputInvalid","sshAuthPromptChanged","sshAuthPending"].includes(value)) return copy.rbAuthError;

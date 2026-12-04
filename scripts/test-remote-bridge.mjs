@@ -1158,8 +1158,8 @@ test("remote bridge resolves consumer and AI ports independently and restores en
   assert.match(bridge,/if result\.is_ok\(\) \{\s*configure_discovered_tools\(&target_id, &fingerprint, generation, ticket\)/);
   assert.doesNotMatch(bridge,/PostConnectResult::Tools|refresh_tool_configuration/,'Tool setup must wait for discovery instead of racing an outdated summary');
   assert.equal(bridge.match(/start_post_connect\(generation\);/g)?.length,2,"Initial connection and resumed transport both restore tool state through post-connect work");
-  assert.match(auth,/super::allocate_ports_cancellable\(\s*session\.target_id,\s*true,/);
-  assert.match(auth,/super::check_and_allocate_ports_cancellable\(\s*session\.target_id,\s*true,/);
+  assert.match(auth,/super::allocate_ports_for_verified_linux\(\s*&verified,\s*true,/);
+  assert.doesNotMatch(auth,/Completion::Check,/);
   assert.match(state,/allocatePorts: \(targetId: string, preferDefaults = true\)/);
   assert.match(flow,/remoteBackend\.allocatePorts\(selected\.targetId, false\)/);
 });
@@ -2173,16 +2173,63 @@ test("work package B: host key confirmation, backend probe cancellation, platfor
   rejectProbe({ code: "operationCancelled" });
   await pendingSecond;
 
-  // B01/B03/B07: 4-locale messages for hostKey, sshAuthNotReusable, operationCancelled.
-  for (const key of ["rbAuthHostKeyUnknown", "rbAuthNotReusable", "rbOperationCancelled"]) {
+  // B01/B03/B07/B-F01: 4-locale messages for hostKey, hostKeyStrict, sshAuthNotReusable, operationCancelled.
+  for (const key of ["rbAuthHostKeyUnknown", "rbAuthHostKeyStrict", "rbAuthNotReusable", "rbOperationCancelled"]) {
     const values = Object.values(remoteBridgeMessages).map((copy) => copy[key]);
     assert.ok(values.every((value) => typeof value === "string" && value.trim().length > 0), `empty ${key}`);
     assert.equal(new Set(values).size, 4, `untranslated ${key}`);
   }
   for (const copy of Object.values(remoteBridgeMessages)) {
     assert.equal(bridgeError("hostKey", copy), copy.rbAuthHostKeyUnknown);
+    assert.equal(bridgeError("hostKeyStrict", copy), copy.rbAuthHostKeyStrict);
     assert.equal(bridgeError("sshAuthNotReusable", copy), copy.rbAuthNotReusable);
     assert.equal(bridgeError("operationCancelled", copy), copy.rbOperationCancelled);
     assert.notEqual(bridgeError("hostKey", copy), bridgeError("hostKeyChanged", copy));
+    assert.notEqual(bridgeError("hostKeyStrict", copy), bridgeError("hostKey", copy));
   }
+  const sshPresentationCompiled = ts.transpileModule(
+    readFileSync("src/features/remote-bridge/ssh-presentation.ts", "utf8"),
+    { compilerOptions: { module: ts.ModuleKind.ESNext } },
+  ).outputText;
+  const { needsInteractiveSshAuth: checkInteractiveSshAuth } = await import(
+    `data:text/javascript;base64,${Buffer.from(sshPresentationCompiled).toString("base64")}`
+  );
+  assert.equal(checkInteractiveSshAuth("hostKeyStrict"), false);
+
+  // B-F02: Operation::Check must never dispatch Linux interactive_check_remote_command directly from 60s cache.
+  const checkArm = authRs.slice(authRs.indexOf("Operation::Check =>"), authRs.indexOf("Operation::Connect =>"));
+  assert.doesNotMatch(checkArm, /interactive_check_remote_command/);
+  assert.match(checkArm, /Completion::CheckUnknownPlatform/);
+
+  // B-F04: useRemoteTargetPlatform scopes cancellation by unique probeId across cancel + immediate re-probe.
+  const startedProbes = [];
+  const cancelledCalls = [];
+  const resolvers = new Map();
+  const sameTarget = vue.ref({ id: "same-host", available: true });
+  const scopedState = useRemoteTargetPlatform(
+    sameTarget,
+    () => ({ target: null }),
+    (id, probeId) => new Promise((resolve, reject) => {
+      startedProbes.push({ id, probeId });
+      resolvers.set(probeId, { resolve, reject });
+    }),
+    (id, probeId) => { cancelledCalls.push({ id, probeId }); },
+  );
+  const firstRun = scopedState.checkPlatform();
+  assert.equal(startedProbes.length, 1);
+  const firstProbeId = startedProbes[0].probeId;
+  assert.ok(typeof firstProbeId === "string" && firstProbeId.length > 0);
+  scopedState.cancelProbe();
+  assert.deepEqual(cancelledCalls, [{ id: "same-host", probeId: firstProbeId }]);
+  const secondRun = scopedState.checkPlatform();
+  assert.equal(startedProbes.length, 2);
+  const secondProbeId = startedProbes[1].probeId;
+  assert.notEqual(secondProbeId, firstProbeId, "re-probing the same target must receive a fresh probeId");
+  resolvers.get(firstProbeId).reject({ code: "operationCancelled" });
+  await firstRun;
+  assert.equal(scopedState.pending.value, true, "old cancelled probe settling must not clear new probe pending state");
+  resolvers.get(secondProbeId).resolve({ targetId: "same-host", platform: "linux", status: "confirmed" });
+  await secondRun;
+  assert.equal(scopedState.pending.value, false);
+  assert.equal(scopedState.platform.value, "linux");
 });

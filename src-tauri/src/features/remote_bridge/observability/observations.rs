@@ -43,6 +43,7 @@ impl ErrorCategory {
             | "sshAuthCompletionTimeout"
             | "sshAuthPromptUnavailable"
             | "hostKey"
+            | "hostKeyStrict"
             | "hostKeyChanged"
             | "authenticationRequired" => Self::Authentication,
             "configConflict"
@@ -200,6 +201,7 @@ mod tests {
             (
                 vec![
                     "hostKey",
+                    "hostKeyStrict",
                     "hostKeyChanged",
                     "sshAuthRejected",
                     "sshAuthNotReusable",

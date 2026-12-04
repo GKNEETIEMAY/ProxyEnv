@@ -54,6 +54,11 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     } else {
         change.cc_local_port
     };
+    if change.enabled && change.capability == Capability::Proxy {
+        // Refresh local proxy observation outside the Store lock before enabling
+        // or resuming the general-proxy lane.
+        active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
+    }
     let mut state = lock()?;
     refresh(&mut state);
     if state.child.is_none()
@@ -478,7 +483,7 @@ fn add_lane(
     let mut bound_client_identity = None;
     let local = match change.capability {
         Capability::Proxy => {
-            let context = active::snapshot().map_err(|_| "activeChanged")?;
+            let context = active::verified_snapshot().map_err(|_| "proxyUnavailable")?;
             if context.revision != change.expected_revision {
                 return Err("activeChanged".into());
             }
