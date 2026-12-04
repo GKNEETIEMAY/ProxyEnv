@@ -474,8 +474,8 @@ where
     FDetect: FnOnce() -> Result<Vec<ProxyCandidate>>,
     FApply: FnOnce(&ProxyCandidate) -> Result<()>,
 {
-    let (started_selection_epoch, candidate) = {
-        let store = store_lock
+    let (started_selection_epoch, tx_scan_seq, candidate) = {
+        let mut store = store_lock
             .lock()
             .map_err(|_| ProxyEnvError::Detection("active proxy state is unavailable".into()))?;
         if expected_revision.is_some_and(|revision| revision != store.context.revision) {
@@ -487,7 +487,8 @@ where
             .find(|candidate| candidate.id == candidate_id && usable(candidate))
             .cloned()
             .ok_or(ProxyEnvError::ActiveProxyMissing)?;
-        (store.selection_epoch, target)
+        store.next_scan_seq += 1;
+        (store.selection_epoch, store.next_scan_seq, target)
     };
 
     // Re-verify live endpoint protocol AND process/client ownership outside the store lock
@@ -507,10 +508,21 @@ where
     {
         return Err(ProxyEnvError::ActiveProxyChanged);
     }
-    apply_env(&verified)?;
-    store.candidates = fresh_candidates;
-    store.select(verified.clone(), SelectionSource::User);
-    Ok(verified)
+    // Linearize against concurrent scans: if a newer scan committed while this
+    // transaction inspected outside the lock, re-verify against the newer observation
+    // and never overwrite store.candidates with an older scan snapshot.
+    let final_verified = if tx_scan_seq <= store.applied_scan_seq {
+        verify_target_candidate_in_scan(&candidate, &store.candidates)?
+    } else {
+        verified
+    };
+    apply_env(&final_verified)?;
+    if tx_scan_seq > store.applied_scan_seq {
+        store.applied_scan_seq = tx_scan_seq;
+        store.candidates = fresh_candidates;
+    }
+    store.select(final_verified.clone(), SelectionSource::User);
+    Ok(final_verified)
 }
 
 /// Atomically verifies the target candidate's live protocol and process/client identity,
@@ -1172,5 +1184,99 @@ mod tests {
         assert_eq!(store.context.revision, rev_before);
         assert_eq!(store.candidates.len(), 1);
         assert_eq!(store.context.candidate.as_ref().unwrap().id, clash.id);
+    }
+
+    #[test]
+    fn select_and_apply_never_overwrites_newer_scan_and_rejects_candidate_gone_in_newer_scan() {
+        let lock = Mutex::new(ActiveProxyStore::default());
+        let clash = known_client(10);
+        let v2ray = {
+            let mut c = candidate(10808, 20);
+            c.client_name = Some("v2rayN".into());
+            c.client_identity = Some("client:v2rayn:2222".into());
+            c.instance_id = Some("20:200".into());
+            c
+        };
+        lock.lock()
+            .unwrap()
+            .reconcile(vec![clash.clone(), v2ray.clone()], None);
+        let rev = lock.lock().unwrap().context.revision;
+
+        // Case 1: Newer scan adds a third candidate while select_and_apply_with is outside the lock.
+        // The transaction succeeds against the newer observation and does NOT overwrite store.candidates.
+        let newer_extra = {
+            let mut c = candidate(10809, 30);
+            c.client_name = Some("FlClash".into());
+            c.client_identity = Some("client:flclash:3333".into());
+            c.instance_id = Some("30:300".into());
+            c
+        };
+        let committed = select_and_apply_with(
+            &lock,
+            &v2ray.id,
+            Some(rev),
+            |_| {
+                Ok(super::super::ProxyEndpointInspection {
+                    listening: true,
+                    detected_protocol: ProxyProtocol::Mixed,
+                    protocol_matches: true,
+                })
+            },
+            || {
+                // Simulate a newer scan committing before this transaction re-acquires the lock.
+                refresh_store_with(
+                    &lock,
+                    || Ok(vec![clash.clone(), v2ray.clone(), newer_extra.clone()]),
+                    |_| unreachable!(),
+                    || false,
+                )
+                .unwrap();
+                Ok(vec![clash.clone(), v2ray.clone()])
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(committed.id, v2ray.id);
+        assert_eq!(
+            lock.lock().unwrap().candidates.len(),
+            3,
+            "older transaction must not overwrite newer scan candidates"
+        );
+
+        // Case 2: Newer scan removes target candidate before commit; apply_env must NOT be called.
+        let rev2 = lock.lock().unwrap().context.revision;
+        let mut applied = false;
+        let err = select_and_apply_with(
+            &lock,
+            &newer_extra.id,
+            Some(rev2),
+            |_| {
+                Ok(super::super::ProxyEndpointInspection {
+                    listening: true,
+                    detected_protocol: ProxyProtocol::Mixed,
+                    protocol_matches: true,
+                })
+            },
+            || {
+                refresh_store_with(
+                    &lock,
+                    || Ok(vec![clash.clone(), v2ray.clone()]),
+                    |_| unreachable!(),
+                    || false,
+                )
+                .unwrap();
+                Ok(vec![clash.clone(), v2ray.clone(), newer_extra.clone()])
+            },
+            |_| {
+                applied = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            !applied,
+            "apply_env must not run when newer scan removed candidate"
+        );
+        assert!(matches!(err, ProxyEnvError::ActiveProxyMissing));
     }
 }

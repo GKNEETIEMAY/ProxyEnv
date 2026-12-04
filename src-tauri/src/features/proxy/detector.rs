@@ -141,19 +141,18 @@ fn client_category_slug(rule: &ClientRule) -> String {
     rule.name.to_ascii_lowercase().replace([' ', '.'], "-")
 }
 
-fn client_identity_key(rule: &ClientRule, install_path: Option<&Path>) -> String {
+fn client_identity_key(rule: &ClientRule, install_path: Option<&Path>) -> Option<String> {
     let slug = client_category_slug(rule);
-    match normalized_dir_hash(install_path) {
-        Some(hash) => format!("client:{slug}:{hash}"),
-        None => format!("client:{slug}:exclusive"),
-    }
+    normalized_dir_hash(install_path).map(|hash| format!("client:{slug}:{hash}"))
 }
 
 struct ClientAttribution {
     rule: &'static ClientRule,
-    /// Present only when backed by strong attribution (exclusive binary, parent chain,
-    /// install directory affinity, or path hint). Weak sole-frontend fallbacks leave this None
-    /// so UI category grouping works without authorizing automatic recovery.
+    /// Present only when backed by strong verifiable attribution (exclusive binary with
+    /// resolved path, parent-process chain with verified start time, or unambiguous install
+    /// directory affinity). Weak path hints, path-less binaries, dual-stack fallbacks, and
+    /// sole-frontend fallbacks leave this None so UI category grouping works without
+    /// authorizing automatic recovery.
     trusted_identity: Option<String>,
 }
 
@@ -179,12 +178,17 @@ fn identify_by_parent_chain<'a>(
     let core_name = process.name.as_str();
     let mut visited = HashSet::from([process.pid]);
     let mut cursor = process.parent_pid;
+    let mut child_start_time = process.start_time;
     for _ in 0..4 {
         let pid = cursor?;
         if !visited.insert(pid) {
             break;
         }
         let parent = processes.get(&pid)?;
+        // Reject PID reuse: an ancestor cannot have started after its child process.
+        if parent.start_time != 0 && child_start_time != 0 && parent.start_time > child_start_time {
+            break;
+        }
         let parent_name = parent.name.as_str();
         if let Some(rule) = CLIENTS.iter().find(|rule| {
             rule.cores.contains(&core_name)
@@ -193,6 +197,7 @@ fn identify_by_parent_chain<'a>(
             let install_path = parent.exe_path.as_deref().or(process.exe_path.as_deref());
             return Some((rule, install_path));
         }
+        child_start_time = parent.start_time;
         cursor = parent.parent_pid;
     }
     None
@@ -285,25 +290,26 @@ fn identify_process_attribution(
     }) {
         return Some(ClientAttribution {
             rule,
-            trusted_identity: Some(client_identity_key(rule, process.exe_path.as_deref())),
+            trusted_identity: client_identity_key(rule, process.exe_path.as_deref()),
         });
     }
     if let Some((rule, install_path)) = identify_by_parent_chain(process, processes) {
         return Some(ClientAttribution {
             rule,
-            trusted_identity: Some(client_identity_key(rule, install_path)),
+            trusted_identity: client_identity_key(rule, install_path),
         });
     }
     if let Some((rule, install_path)) = identify_by_exe_directory(process, processes) {
         return Some(ClientAttribution {
             rule,
-            trusted_identity: Some(client_identity_key(rule, install_path)),
+            trusted_identity: client_identity_key(rule, install_path),
         });
     }
-    if let Some((rule, path)) = identify_by_path_hint(process, running_names) {
+    // Path substring hints stay UI-display-only and never grant strong auto-recovery identity.
+    if let Some((rule, _path)) = identify_by_path_hint(process, running_names) {
         return Some(ClientAttribution {
             rule,
-            trusted_identity: Some(client_identity_key(rule, Some(path))),
+            trusted_identity: None,
         });
     }
     // Weak sole-frontend fallback: display category in UI, but do NOT issue trusted_identity.
@@ -488,7 +494,9 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
                 (
                     peer.client_name,
                     peer.icon_key,
-                    peer.client_identity,
+                    // Synthetic dual-stack system-proxy fallback preserves UI client grouping
+                    // and deduplication without granting strong automatic-recovery identity.
+                    None,
                     peer.instance_id,
                     peer.process_name,
                     peer.pid,
@@ -834,8 +842,43 @@ mod tests {
         let by_path_hint =
             identify_process_attribution(Some(&appdata_v2rayn), &processes, &running).unwrap();
         assert_eq!(by_path_hint.rule.name, "v2rayN");
-        // Two different install directories of the same client category get distinct identities.
+        // Path hints display the client category in UI without granting strong recovery identity.
+        assert!(by_path_hint.trusted_identity.is_none());
         assert_ne!(by_dir.trusted_identity, by_path_hint.trusted_identity);
+
+        // Path-less exclusive binaries keep UI display without a weak path-less recovery identity.
+        let pathless_exclusive = processes::RunningProcess {
+            pid: 34,
+            name: "verge-mihomo.exe".into(),
+            start_time: 105,
+            parent_pid: None,
+            exe_path: None,
+        };
+        let pathless_attr =
+            identify_process_attribution(Some(&pathless_exclusive), &processes, &running).unwrap();
+        assert_eq!(pathless_attr.rule.name, "Clash Verge Rev");
+        assert!(pathless_attr.trusted_identity.is_none());
+
+        // Reused parent PID (parent started AFTER child) must not establish parent-chain attribution.
+        let mut reused_processes = processes.clone();
+        reused_processes.insert(
+            50,
+            processes::RunningProcess {
+                pid: 50,
+                name: "clash-verge.exe".into(),
+                start_time: 500,
+                parent_pid: None,
+                exe_path: Some(PathBuf::from(r"C:\Apps\ClashVerge\clash-verge.exe")),
+            },
+        );
+        let older_child = processes::RunningProcess {
+            pid: 51,
+            name: "mihomo.exe".into(),
+            start_time: 200,
+            parent_pid: Some(50),
+            exe_path: None,
+        };
+        assert!(identify_by_parent_chain(&older_child, &reused_processes).is_none());
 
         // Weak sole-frontend fallback displays the category in UI but does NOT grant trusted_identity.
         let mut solo_processes = HashMap::new();
