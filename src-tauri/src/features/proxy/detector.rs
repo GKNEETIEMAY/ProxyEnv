@@ -28,6 +28,7 @@ const CLIENTS: &[ClientRule] = &[
             "clash-verge-service.exe",
             "verge-mihomo.exe",
             "verge-mihomo-alpha.exe",
+            "verge-mihomo-smart.exe",
         ],
         cores: &["mihomo.exe"],
     },
@@ -36,27 +37,39 @@ const CLIENTS: &[ClientRule] = &[
         icon: "v2rayn",
         frontends: &["v2rayn.exe"],
         exclusive: &[],
-        cores: &["xray.exe", "sing-box.exe", "mihomo.exe", "v2ray.exe"],
+        cores: &[
+            "xray.exe",
+            "sing-box.exe",
+            "mihomo.exe",
+            "mihomo-alpha.exe",
+            "clash-meta.exe",
+            "v2ray.exe",
+            "hysteria.exe",
+        ],
     },
     ClientRule {
         name: "FlClash",
         icon: "flclash",
         frontends: &["flclash.exe"],
-        exclusive: &[],
+        exclusive: &["flclashcore.exe"],
         cores: &["mihomo.exe"],
     },
     ClientRule {
         name: "Hiddify",
         icon: "hiddify",
         frontends: &["hiddify.exe", "hiddifynext.exe"],
-        exclusive: &[],
+        exclusive: &["hiddifycli.exe"],
         cores: &["sing-box.exe"],
     },
     ClientRule {
         name: "Clash Nyanpasu",
         icon: "clash-nyanpasu",
         frontends: &["clash-nyanpasu.exe"],
-        exclusive: &["clash-rs.exe"],
+        exclusive: &[
+            "clash-rs.exe",
+            "nyanpasu-mihomo.exe",
+            "nyanpasu-mihomo-alpha.exe",
+        ],
         cores: &["mihomo.exe"],
     },
     ClientRule {
@@ -71,14 +84,14 @@ const CLIENTS: &[ClientRule] = &[
         icon: "mihomo-party",
         frontends: &["mihomo party.exe", "mihomo-party.exe"],
         exclusive: &[],
-        cores: &["mihomo.exe", "mihomo-alpha.exe"],
+        cores: &["mihomo.exe", "mihomo-alpha.exe", "mihomo-smart.exe"],
     },
     ClientRule {
         name: "NekoBox",
         icon: "nekobox",
         frontends: &["nekobox.exe", "nekoray.exe"],
-        exclusive: &[],
-        cores: &["sing-box.exe", "nekoray_core.exe", "xray.exe"],
+        exclusive: &["nekobox_core.exe", "nekoray_core.exe"],
+        cores: &["sing-box.exe", "xray.exe"],
     },
     ClientRule {
         name: "Clash for Windows",
@@ -315,33 +328,94 @@ pub fn detect() -> Result<Vec<ProxyCandidate>> {
             .iter()
             .any(|candidate| matches_system_endpoint(&candidate.host, candidate.port, &endpoint))
         {
-            let running_clients = CLIENTS
+            let listening = probe::listening(&endpoint.host, endpoint.port);
+            let protocol = if listening {
+                probe::protocol(&endpoint.host, endpoint.port)
+            } else {
+                ProxyProtocol::Unknown
+            };
+            // Dual-stack IPv6 sockets ([::]:port) accept 127.0.0.1:port on Windows while
+            // netstat2 reports them only under IPv6. Inherit ownership from a unique same-port
+            // listener so we do not create a phantom "Other proxy" group.
+            let same_port = candidates
                 .iter()
-                .filter(|rule| {
-                    rule.frontends
-                        .iter()
-                        .any(|name| running_names.contains(name))
-                })
+                .filter(|candidate| candidate.port == endpoint.port)
                 .collect::<Vec<_>>();
-            let client = if running_clients.len() == 1 {
-                Some(running_clients[0])
+            let dual_stack_peer = if same_port.len() == 1 {
+                Some(same_port[0].clone())
             } else {
                 None
             };
-            let listening = probe::listening(&endpoint.host, endpoint.port);
+
+            let (
+                client_name,
+                icon_key,
+                client_identity,
+                instance_id,
+                process_name,
+                pid,
+                identified,
+            ) = if let Some(peer) = dual_stack_peer {
+                let identified = peer.client_identity.is_some();
+                (
+                    peer.client_name,
+                    peer.icon_key,
+                    peer.client_identity,
+                    peer.instance_id,
+                    peer.process_name,
+                    peer.pid,
+                    identified,
+                )
+            } else {
+                let running_clients = CLIENTS
+                    .iter()
+                    .filter(|rule| {
+                        rule.frontends
+                            .iter()
+                            .any(|name| running_names.contains(name))
+                    })
+                    .collect::<Vec<_>>();
+                let client = if running_clients.len() == 1 {
+                    Some(running_clients[0])
+                } else {
+                    None
+                };
+                (
+                    Some(client.map_or("其他代理", |client| client.name).into()),
+                    Some(client.map_or("generic-proxy", |client| client.icon).into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    client.is_some(),
+                )
+            };
+
+            let mut source = vec![DetectionSource::WindowsSystemProxy];
+            if pid.is_some() {
+                source.push(DetectionSource::ProcessListener);
+            }
+            if !matches!(protocol, ProxyProtocol::Unknown) {
+                source.push(DetectionSource::ProtocolProbe);
+            }
+
             candidates.push(ProxyCandidate {
-                id: format!("{}:{}", endpoint.host, endpoint.port),
-                client_name: Some(client.map_or("其他代理", |client| client.name).into()),
-                icon_key: Some(client.map_or("generic-proxy", |client| client.icon).into()),
-                client_identity: None,
-                instance_id: None,
-                process_name: None,
-                pid: None,
+                id: if let Some(pid) = pid {
+                    format!("{}:{}:{}:{:?}", endpoint.host, endpoint.port, pid, protocol)
+                } else {
+                    format!("{}:{}", endpoint.host, endpoint.port)
+                },
+                client_name,
+                icon_key,
+                client_identity,
+                instance_id,
+                process_name,
+                pid,
                 host: endpoint.host,
                 port: endpoint.port,
-                protocol: ProxyProtocol::Unknown,
-                source: vec![DetectionSource::WindowsSystemProxy],
-                confidence: if client.is_some() {
+                protocol,
+                source,
+                confidence: if identified {
                     Confidence::VeryHigh
                 } else {
                     Confidence::High

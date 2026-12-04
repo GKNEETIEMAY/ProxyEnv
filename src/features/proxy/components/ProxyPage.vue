@@ -18,10 +18,11 @@ const content = ref<HTMLElement>();
 const active = computed(() => props.environment.activeProxy);
 const clientGroups = computed(() => groupProxyCandidates(props.candidates, active.value.selectedCandidateId));
 const usableClientGroups = computed(() => clientGroups.value.filter(group => candidateUsable(group.candidate)));
+const otherUsableClientGroups = computed(() => usableClientGroups.value.filter(group => !group.selected));
 const showOverviewQuickSwitch = computed(() =>
   localView.value === "overview" &&
   active.value.available &&
-  usableClientGroups.value.length > 1
+  otherUsableClientGroups.value.length > 0
 );
 const recommended = computed(() => props.candidates.find(candidateUsable));
 const source = computed(() => ({ auto: props.copy.activeProxyAuto, user: props.copy.activeProxyUser, systemProxy: props.copy.activeProxySystem, manual: props.copy.manualProxy })[active.value.selectionSource]);
