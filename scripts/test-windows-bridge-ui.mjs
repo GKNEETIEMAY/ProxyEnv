@@ -20,6 +20,7 @@ try {
   await page.addInitScript(() => {
     window.isTauri = true;
     window.pendingPlatformProbes = [];
+    window.probeLoginCalls = [];
     window.unexpectedBridgeCalls = [];
     window.copiedCommands = [];
     Object.defineProperty(navigator, "clipboard", {
@@ -37,6 +38,19 @@ try {
         if (command === "remote_bridge_summary") return structuredClone(window.fixtureSummary);
         if (command === "remote_bridge_detect_cc") return structuredClone(window.fixtureCc);
         if (command === "remote_bridge_clear_session_credential") return undefined;
+        if (command === "ssh_auth_begin" && args.operation === "probePlatform" && args.request === null) {
+          window.probeLoginCalls.push(args.targetId);
+          return { sessionId: "readonly-login", operation: "probePlatform", status: "starting", prompt: null,
+            auth: { authenticated: false }, diagnostic: {} };
+        }
+        if (command === "ssh_auth_state" && args.sessionId === "readonly-login") {
+          return { sessionId: args.sessionId, operation: "probePlatform", status: "waitingPrompt", prompt: null,
+            auth: { authenticated: false }, diagnostic: {} };
+        }
+        if (command === "ssh_auth_cancel" && args.sessionId === "readonly-login") {
+          window.probeLoginCalls.push("cancel");
+          return;
+        }
         if (command === "save_app_settings") return args?.settings;
         if (command === "remote_bridge_probe_target_os") {
           return new Promise((complete, reject) => window.pendingPlatformProbes.push({
@@ -57,7 +71,7 @@ try {
   await page.goto(`${process.env.PROXYENV_LAYOUT_URL || "http://127.0.0.1:1434"}/?impeccable-review=remote`, { waitUntil: "domcontentloaded" });
   const platform = page.locator(".remote-platform-status");
   const platformLabel = platform.locator("strong");
-  const probe = platform.getByRole("button", { name: "检查平台" });
+  const probe = platform.getByRole("button", { name: "检查平台", exact: true });
   const candidate = page.getByRole("radio").filter({ hasText: "gpu-server" });
   const connect = page.locator(".remote-connect-action");
   const pendingCount = (count) => page.waitForFunction(expected => window.pendingPlatformProbes.length === expected, count);
@@ -88,6 +102,13 @@ try {
   await pendingCount(3);
   await page.evaluate(() => window.pendingPlatformProbes[2].reject({ code: "sshAuth" }));
   assert.match(await platform.getByRole("alert").innerText(), /SSH 无法连接.*认证/);
+  assert.equal(await platformLabel.innerText(), "未知");
+
+  await platform.getByRole("button", { name: "登录 SSH 并检查平台" }).click();
+  const loginDialog = page.locator('dialog[aria-labelledby="remote-auth-title"]');
+  await loginDialog.getByRole("button", { name: "取消认证", exact: true }).click();
+  await page.waitForFunction(() => window.probeLoginCalls.at(-1) === "cancel");
+  assert.deepEqual(await page.evaluate(() => window.probeLoginCalls), ["vscode|preview|gpu-server", "cancel"]);
   assert.equal(await platformLabel.innerText(), "未知");
 
   await probe.click();
@@ -154,6 +175,8 @@ try {
   assert.equal(await page.locator(".remote-target-name .check-status").count(), 0);
   await setWindows("cleanupIncomplete", "closed", "cleanupIncomplete");
   await aiStatus.getByText("清理尚未完成", { exact: true }).waitFor();
+  await setWindows("cleanupIncomplete", "closed", "cleanupFailed");
+  await aiStatus.getByText(/Relay 清理失败/).waitFor();
   await page.screenshot({ path: resolve(screenshots, "windows-cleanup-dark.png") });
   assert.deepEqual(await page.evaluate(() => window.unexpectedBridgeCalls), []);
 

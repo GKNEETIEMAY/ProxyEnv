@@ -21,7 +21,7 @@ pub enum WindowsProbeReason {
     SshConfigUnsupported,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum WindowsTargetProbe {
     Confirmed { shell: WindowsShell },
@@ -177,34 +177,57 @@ mod implementation {
         let mut process = ssh::OwnedChild::spawn(&mut command)?;
         let stdout = process.child.stdout.take().ok_or("processFailed")?;
         let stderr = process.child.stderr.take().ok_or("processFailed")?;
+        capture_readers(stdout, stderr, move |exceeded| {
+            let status = await_exit(deadline, exceeded, || {
+                process
+                    .child
+                    .try_wait()
+                    .map(|status| status.and_then(|v| v.code()))
+            });
+            drop(process);
+            status
+        })
+    }
+
+    pub(in crate::features::remote_bridge) fn await_exit(
+        deadline: Instant,
+        exceeded: &AtomicBool,
+        mut poll: impl FnMut() -> std::io::Result<Option<i32>>,
+    ) -> BridgeResult<i32> {
+        loop {
+            if exceeded.load(Ordering::Relaxed) {
+                return Err("targetProbeOutputLimit".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("sshTimeout".into());
+            }
+            match poll() {
+                Ok(Some(code)) => return Ok(code),
+                Ok(None) => thread::sleep(remaining.min(Duration::from_millis(15))),
+                Err(_) => return Err("processFailed".into()),
+            }
+        }
+    }
+
+    pub(in crate::features::remote_bridge) fn capture_readers(
+        stdout: impl Read + Send,
+        stderr: impl Read + Send,
+        wait_and_close: impl FnOnce(&AtomicBool) -> BridgeResult<i32>,
+    ) -> BridgeResult<Reply> {
         let exceeded = &AtomicBool::new(false);
         thread::scope(|scope| {
             let stdout_reader = scope.spawn(move || read_pipe(stdout, exceeded));
             let stderr_reader = scope.spawn(move || read_pipe(stderr, exceeded));
-            let status = loop {
-                if exceeded.load(Ordering::Relaxed) {
-                    break Err("targetProbeOutputLimit");
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break Err("sshTimeout");
-                }
-                match process.child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => thread::sleep(remaining.min(Duration::from_millis(15))),
-                    Err(_) => break Err("processFailed"),
-                }
-            };
-            // Closing the Windows Job Object also terminates descendants that
-            // could otherwise keep either pipe open after the SSH client exits.
-            drop(process);
+            // Terminate the owned Job before joining readers inheritable by descendants.
+            let status = wait_and_close(exceeded);
             let stdout = stdout_reader.join().map_err(|_| "processFailed")??;
             let stderr = stderr_reader.join().map_err(|_| "processFailed")??;
             if exceeded.load(Ordering::Relaxed) {
                 return Err("targetProbeOutputLimit".into());
             }
             Ok(Reply {
-                exit_code: status?.code(),
+                exit_code: Some(status?),
                 stdout,
                 stderr,
             })
@@ -241,6 +264,24 @@ mod implementation {
             let mut process = Command::new("cmd.exe");
             process.args(["/d", "/c"]).raw_arg(script);
             process
+        }
+
+        #[test]
+        fn owned_system_openssh_probe_can_exit_without_contacting_a_target() {
+            let mut command = Command::new("ssh");
+            command.arg("-V");
+            let reply =
+                crate::features::remote_bridge::target_os::windows_bridge::capture_ssh_probe(
+                    command,
+                    Instant::now() + Duration::from_secs(8),
+                )
+                .unwrap();
+            assert_eq!(reply.exit_code, Some(0));
+            assert!(reply
+                .stderr
+                .windows(7)
+                .chain(reply.stdout.windows(7))
+                .any(|bytes| bytes == b"OpenSSH"));
         }
 
         #[test]

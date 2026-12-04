@@ -50,6 +50,7 @@ export function formatDiagnosticReport(data: DiagnosticReportData, copy: Copy): 
       if (state) bridgeDetails.push(field(name, runtime[state]));
     }
     if (bridge.postConnectErrorCategory) bridgeDetails.push(field(copy.rbAdvErrorCategory, errorCategory[bridge.postConnectErrorCategory]));
+    if (bridge.relayCleanup) bridgeDetails.push(field("Relay", bridge.relayCleanup === "failed" ? copy.rbRelayCleanupFailed : copy.rbRelayCleanupPending));
     for (const [name,observation] of [[copy.rbServerInternet,bridge.diagnostics?.serverDirect],[copy.rbAdvEgress,bridge.diagnostics?.generalProxyEgress],[copy.rbAdvModelRequest,bridge.diagnostics?.aiRouteVerification]] as const) {
       if (!observation) continue;
       bridgeDetails.push(field(name, proof[observation.state]));

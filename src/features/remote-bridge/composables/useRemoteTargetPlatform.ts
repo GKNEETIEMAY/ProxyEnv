@@ -50,5 +50,11 @@ export function useRemoteTargetPlatform(
     }
   }
 
-  return { platform, windowsBridge, checkPlatform, cancelProbe, pending, probeError };
+  function acceptLoginProbe(result: TargetPlatformProbe) {
+    if (result.targetId !== target.value?.id) return;
+    cancelProbe();
+    probeError.value = undefined;
+    observation.value = result;
+  }
+  return { platform, windowsBridge, checkPlatform, acceptLoginProbe, cancelProbe, pending, probeError };
 }

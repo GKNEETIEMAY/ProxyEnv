@@ -17,7 +17,7 @@ pub enum TargetPlatform {
     Unsupported,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetPlatformProbe {
     pub target_id: String,
@@ -94,6 +94,7 @@ pub enum WindowsAiState {
     Closed,
     Invalidated,
     CleanupIncomplete,
+    CleanupFailed,
 }
 
 impl TargetPlatform {

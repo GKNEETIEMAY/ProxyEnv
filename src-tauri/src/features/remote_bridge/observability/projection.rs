@@ -6,6 +6,17 @@ use super::{
 pub(super) fn project_report(state: &Store) -> Report {
     let s = &state.summary;
     Report {
+        relay_cleanup: (!state.retiring_relays.is_empty()).then(|| {
+            if state
+                .retiring_relays
+                .iter()
+                .any(|relay| relay.retirement_failed())
+            {
+                super::ShutdownOutcome::Failed
+            } else {
+                super::ShutdownOutcome::TimedOut
+            }
+        }),
         tool_installations: if state.tool_discovery_fingerprint == state.target_fingerprint {
             s.tool_installations.clone()
         } else {

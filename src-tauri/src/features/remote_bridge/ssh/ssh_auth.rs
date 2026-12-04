@@ -28,6 +28,7 @@ const COMPLETION_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 #[serde(rename_all = "camelCase")]
 pub enum Operation {
     Check,
+    ProbePlatform,
     Connect,
 }
 
@@ -99,6 +100,8 @@ pub struct Outcome {
     pub operation: Operation,
     pub ports: Option<PortAllocation>,
     pub summary: Option<Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<super::TargetPlatformProbe>,
 }
 
 struct TerminalOutput {
@@ -138,6 +141,8 @@ impl ssh::ManagedSsh for PtyProcess {
 
 enum Completion {
     Check,
+    #[cfg(windows)]
+    ProbePlatform,
     Connect {
         request: Request,
         summary: Box<Summary>,
@@ -674,8 +679,16 @@ fn begin_session(
 ) -> BridgeResult<Snapshot> {
     let target_fingerprint = ssh::fingerprint(&target_id)?;
     let marker = format!("{AUTH_MARKER_PREFIX}{id}__");
-    let (mut command, destination) = ssh::interactive_target_command(&target_id)?;
+    let (mut command, destination) = match operation {
+        #[cfg(windows)]
+        Operation::ProbePlatform => ssh::probe_login_command(&target_id, &target_fingerprint)?,
+        _ => ssh::interactive_target_command(&target_id)?,
+    };
     let (remote_command, completion) = match operation {
+        #[cfg(windows)]
+        Operation::ProbePlatform => (format!("echo {marker}"), Completion::ProbePlatform),
+        #[cfg(not(windows))]
+        Operation::ProbePlatform => return Err("targetUnsupported".into()),
         Operation::Check => {
             command.arg("-oClearAllForwardings=yes");
             (
@@ -729,7 +742,8 @@ fn begin_session(
             mode: SshAuthMode::Interactive,
             method: SshAuthMethod::Unknown,
             authenticated: false,
-            password_stored: credential_cache::contains(&target_fingerprint),
+            password_stored: operation != Operation::ProbePlatform
+                && credential_cache::contains(&target_fingerprint),
         },
         status: SessionStatus::Starting,
         error: None,
@@ -801,6 +815,12 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
             .authenticated_at
             .is_some_and(|started| started.elapsed() >= COMPLETION_WAIT_TIMEOUT);
         match (&session.completion, exit, output_closed) {
+            #[cfg(windows)]
+            (Completion::ProbePlatform, Some(status), true)
+                if authenticated && status.success() =>
+            {
+                session.status = SessionStatus::Succeeded;
+            }
             (Completion::Check, _, _) if authenticated && remote_result_ready => {
                 match parse_json_result(&session.output, "check") {
                     Ok(()) => session.status = SessionStatus::Succeeded,
@@ -850,7 +870,9 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
                             prompt.prompt_type,
                             PromptType::Password | PromptType::HostKeyConfirmation
                         ) {
-                            credential_cache::clear_if_matches(&session.target_fingerprint);
+                            if session.operation != Operation::ProbePlatform {
+                                credential_cache::clear_if_matches(&session.target_fingerprint);
+                            }
                             session.auth.password_stored = false;
                             session.password_cache_eligible = false;
                             session.password_candidate = None;
@@ -860,6 +882,7 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
                         session.last_prompt = Some((prompt.prompt_type, prompt.message.clone()));
                         let mut submitted_cached_password = false;
                         if prompt.prompt_type == PromptType::Password
+                            && session.operation != Operation::ProbePlatform
                             && !rejected
                             && !session.cached_password_attempted
                         {
@@ -1031,6 +1054,20 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
         .then(|| session.password_candidate.take())
         .flatten();
     match session.completion {
+        #[cfg(windows)]
+        Completion::ProbePlatform => {
+            drop(session.process.take());
+            let platform = ssh::probe_with_login(
+                session.target_id,
+                Some((&session.target_fingerprint, password.as_ref())),
+            )?;
+            Ok(Outcome {
+                operation: Operation::ProbePlatform,
+                platform: Some(platform),
+                ports: None,
+                summary: None,
+            })
+        }
         Completion::Check => {
             if let Some(password) = password {
                 credential_cache::store(session.target_fingerprint.clone(), password)?;
@@ -1040,6 +1077,7 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
             let ports = super::allocate_ports(session.target_id, true)?;
             Ok(Outcome {
                 operation: Operation::Check,
+                platform: None,
                 ports: Some(ports),
                 summary: None,
             })
@@ -1089,6 +1127,7 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
             let summary = result?;
             Ok(Outcome {
                 operation: Operation::Connect,
+                platform: None,
                 ports: None,
                 summary: Some(summary),
             })
@@ -1099,6 +1138,8 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
 pub fn cancel(session_id: &str) -> BridgeResult<()> {
     let session = lock_sessions()?.remove(session_id);
     match session {
+        #[cfg(windows)]
+        Some(session) if session.operation == Operation::ProbePlatform => {}
         Some(session) if session.operation == Operation::Check => {
             credential_cache::clear_if_matches(&session.target_fingerprint);
         }

@@ -1,5 +1,6 @@
 use super::local_files::win_error;
 use super::runtime::local::managed::ManagedLaunch;
+use crate::features::remote_bridge::{target_os::windows as target_windows, BridgeResult};
 use std::{
     ffi::OsStr,
     io::{self, PipeReader, PipeWriter},
@@ -27,8 +28,123 @@ pub(super) mod shell_fixture;
 
 pub(super) const PROCESS_WAIT_MS: u32 = 5000;
 
+// CRT argv quoting for ssh.exe. The remote command remains one argument.
+fn ssh_command_line(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> io::Result<Vec<u16>> {
+    let mut line = Vec::new();
+    for argument in args {
+        if !line.is_empty() {
+            line.push(32);
+        }
+        line.push(34);
+        let mut slashes = 0;
+        for unit in argument.as_ref().encode_wide() {
+            match unit {
+                0 => return Err(io::ErrorKind::InvalidInput.into()),
+                92 => slashes += 1,
+                _ => {
+                    let escaped = if unit == 34 { slashes * 2 + 1 } else { slashes };
+                    line.extend(std::iter::repeat_n(92, escaped));
+                    line.push(unit);
+                    slashes = 0;
+                }
+            }
+        }
+        line.extend(std::iter::repeat_n(92, slashes * 2));
+        line.push(34);
+    }
+    line.push(0);
+    if line.len() > 32767 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(line)
+}
+
+pub(in crate::features::remote_bridge) fn capture_ssh_probe(
+    command: std::process::Command,
+    deadline: Instant,
+) -> BridgeResult<target_windows::Reply> {
+    if Instant::now() >= deadline {
+        return Err("sshTimeout".into());
+    }
+    let exe = crate::features::remote_bridge::ssh::system_ssh_path()?;
+    let mut line = ssh_command_line(std::iter::once(exe.as_os_str()).chain(command.get_args()))
+        .map_err(|_| "sshConfigUnsafe")?;
+    let environment = target_windows::process_environment::ProcessEnvironment::for_ssh(&command)
+        .map_err(|_| "sshConfigUnsafe")?;
+    let mut process =
+        OwnedProcess::spawn_in_job(exe.as_os_str(), &mut line, None, Some(environment.block()))
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    "sshMissing"
+                } else {
+                    "processFailed"
+                }
+            })?;
+    let ParentPipes {
+        input,
+        output,
+        error,
+    } = process.pipes.take().ok_or("processFailed")?;
+    drop(input);
+    if Instant::now() >= deadline {
+        return Err("sshTimeout".into());
+    }
+    process.resume().map_err(|_| "processFailed")?;
+    target_windows::capture_readers(output, error, move |exceeded| {
+        let status = target_windows::await_exit(deadline, exceeded, || {
+            if process.is_running()? {
+                return Ok(None);
+            }
+            let mut code = 0;
+            let child = process.child.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            // SAFETY: the Job owner still owns this signaled process handle.
+            unsafe { GetExitCodeProcess(raw(&child.process), &mut code) }.map_err(win_error)?;
+            Ok(Some(code as i32))
+        });
+        let report = process.close_until(deadline);
+        let code = status?;
+        if !report.process_exited || !report.job_empty {
+            return Err("processFailed".into());
+        }
+        Ok(code)
+    })
+}
+
 pub(super) fn raw(handle: &OwnedHandle) -> HANDLE {
     HANDLE(handle.as_raw_handle())
+}
+
+#[cfg(test)]
+#[test]
+fn system_ssh_argv_round_trips_bound_paths_and_shell_text() {
+    use windows::Win32::{
+        Foundation::{LocalFree, HLOCAL},
+        UI::Shell::CommandLineToArgvW,
+    };
+    let args = [
+        r"C:\Windows\System32\OpenSSH\ssh.exe",
+        "-i",
+        r"C:\test folder\非 ASCII\key",
+        r#"if "1"=="1" echo receipt"#,
+        r#"backslash\"quote"#,
+        "trailing\\",
+        "",
+    ];
+    let encoded = ssh_command_line(args).unwrap();
+    let mut count = 0;
+    // SAFETY: the command line is terminated and the returned argv belongs to LocalFree.
+    let decoded = unsafe {
+        let argv = CommandLineToArgvW(PCWSTR(encoded.as_ptr()), &mut count);
+        assert!(!argv.is_null());
+        let values = std::slice::from_raw_parts(argv, count as usize)
+            .iter()
+            .map(|p| p.to_string().unwrap())
+            .collect::<Vec<_>>();
+        LocalFree(Some(HLOCAL(argv.cast())));
+        values
+    };
+    assert_eq!(decoded, args);
+    assert!(ssh_command_line(["unsafe\0suffix"]).is_err());
 }
 
 struct Unassigned(Option<OwnedHandle>);
@@ -133,19 +249,31 @@ impl OwnedProcess {
         command: &mut [u16],
         launch: Option<&ManagedLaunch<'_>>,
     ) -> io::Result<Self> {
+        Self::spawn_in_job(
+            exe,
+            command,
+            launch.map(|l| l.directory),
+            launch.map(|l| l.environment.block()),
+        )
+    }
+
+    fn spawn_in_job(
+        exe: &OsStr,
+        command: &mut [u16],
+        cwd: Option<&std::path::Path>,
+        block: Option<&[u16]>,
+    ) -> io::Result<Self> {
         let application: Vec<_> = exe.encode_wide().chain([0]).collect();
-        let directory = launch.map(|launch| {
-            launch
-                .directory
-                .as_os_str()
+        let directory = cwd.map(|path| {
+            path.as_os_str()
                 .encode_wide()
                 .chain([0])
                 .collect::<Vec<_>>()
         });
         let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
-        let environment = launch.map(|launch| {
+        let environment = block.map(|block| {
             flags |= CREATE_UNICODE_ENVIRONMENT;
-            launch.environment.block().as_ptr().cast()
+            block.as_ptr().cast()
         });
         let (child_input, input) = io::pipe()?;
         let (output, child_output) = io::pipe()?;

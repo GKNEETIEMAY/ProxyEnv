@@ -529,7 +529,7 @@ const connectionEn = {
   rbWinConnHelpTitle: "Find Windows connection details",
   rbWinConnHelpIntro: "Use an existing Windows account on the target computer directly—no new local account is required.",
   rbWinConnHelpWhereTitle: "Where to run & read-only scope",
-  rbWinConnHelpWhereBody: "Open a standard PowerShell window (Administrator privileges are not required) on the target Windows computer and run the read-only command below. It never creates accounts, changes settings, reads passwords, modifies firewall rules, or uploads device data.",
+  rbWinConnHelpWhereBody: "On the target Windows computer, open a standard PowerShell as the account you intend to use for SSH. CurrentAccount identifies this PowerShell process. A different account may own the desktop. The results are candidates. SSH must verify reachability and authentication.",
   rbWinConnHelpCommandTitle: "Read-only PowerShell query command",
   rbWinConnHelpCopyCommand: "Copy query command",
   rbWinConnHelpCopyError: "Could not copy automatically. Select and copy the command manually.",
@@ -543,9 +543,9 @@ const connectionEn = {
   rbWinConnHelpAuthPassword: "Windows sign-in password: Local or domain accounts with a password can sign in directly through RouteSpan’s interactive SSH password prompt when password authentication is enabled on sshd.",
   rbWinConnHelpAuthPin: "Windows Hello PIN (never valid as an SSH password): A PIN is bound only to the local device TPM and is rejected by OpenSSH Server. Never enter a PIN as your SSH password—use SSH key authentication or the account’s actual password instead.",
   rbWinConnHelpAuthKey: "SSH key authentication (recommended): Works without account passwords or PIN issues. Note that Windows OpenSSH reads ~/.ssh/authorized_keys for standard users and C:\\ProgramData\\ssh\\administrators_authorized_keys by default for Administrators.",
-  rbWinConnHelpAuthMsa: "Microsoft-account-linked user: Use the short LocalUsername printed by the query (not the email address). If “Only allow Windows Hello sign-in” is enabled or the password has never been cached locally, password SSH fails—use SSH key authentication, or turn off Windows-Hello-only sign-in and unlock Windows once with the account password.",
-  rbWinConnHelpAuthDomain: "Domain account (Active Directory): Supported via DOMAIN\\username@IP syntax using the domain password or configured SSH public key.",
-  rbWinConnHelpAuthPasswordless: "Passwordless account (empty-password SSH unsupported): OpenSSH rejects empty passwords by default to prevent unauthorized access. Configure SSH public-key authentication or set a Windows password for that account first.",
+  rbWinConnHelpAuthMsa: "For a Microsoft-linked local account, try the short LocalUsername and an SSH key approved for that account. Keep your Windows Hello settings.",
+  rbWinConnHelpAuthDomain: "Use DOMAIN\\username@IP for an Active Directory account allowed by sshd. Windows OpenSSH does not support Microsoft Entra account authentication.",
+  rbWinConnHelpAuthPasswordless: "For a supported account without a usable password, select an authorized SSH key. Leave passwordless sign-in policy in place.",
 };
 type ConnectionLabels = { [K in keyof typeof connectionEn]: string };
 const connectionZh: ConnectionLabels = {
@@ -568,7 +568,7 @@ const connectionZh: ConnectionLabels = {
   rbWinConnHelpTitle:"获取 Windows 连接信息",
   rbWinConnHelpIntro:"默认支持直接使用被连接电脑已有的 Windows 账号，无需专门新建本地账户。",
   rbWinConnHelpWhereTitle:"运行位置与安全边界",
-  rbWinConnHelpWhereBody:"请在被连接的远端 Windows 电脑上打开普通 PowerShell（无需管理员权限）运行下方只读查询命令。该命令不会创建账号、修改系统配置、读取密码、改动防火墙或上传任何设备信息。",
+  rbWinConnHelpWhereBody: "在目标 Windows 电脑上，使用打算通过 SSH 登录的账号打开普通 PowerShell（无需管理员权限）。CurrentAccount 显示运行命令的身份，用其他账号启动时可能与桌面登录账号不同。查询结果仅供填写，能否到达并登录由 SSH 验证。",
   rbWinConnHelpCommandTitle:"PowerShell 只读查询命令",
   rbWinConnHelpCopyCommand:"复制查询命令",
   rbWinConnHelpCopyError:"复制失败，请手动选中上方命令复制。",
@@ -582,9 +582,9 @@ const connectionZh: ConnectionLabels = {
   rbWinConnHelpAuthPassword:"Windows 登录密码：已有本地账号或域账号设有密码且服务端开启密码认证时，可直接使用 RouteSpan 交互式 SSH 密码弹窗登录。",
   rbWinConnHelpAuthPin:"Windows Hello PIN（不支持作为 SSH 密码）：PIN 仅绑定被连接电脑本机安全模块，OpenSSH 服务端无法验证 PIN，切勿将 PIN 当作 SSH 密码输入；请改用 SSH 密钥认证或账户真实密码。",
   rbWinConnHelpAuthKey:"SSH 密钥认证（推荐）：免密且不受 PIN／无密码登录限制。注意 Windows OpenSSH 对普通账户使用 ~/.ssh/authorized_keys，对管理员组成员默认使用 C:\\ProgramData\\ssh\\administrators_authorized_keys。",
-  rbWinConnHelpAuthMsa:"微软账户关联用户：SSH 用户名请填写查询输出的本地用户名（LocalUsername，而非邮箱）。若系统开启了「仅允许 Windows Hello 登录」或本机未缓存密码凭据，密码 SSH 会被拒绝；建议改用 SSH 密钥认证，或在远端关闭「仅限 Windows Hello」后用微软账户密码锁屏登录一次再连接。",
-  rbWinConnHelpAuthDomain:"域账户（Active Directory）：支持使用 DOMAIN\\username@IP 格式填写地址，使用域密码或为用户配置的 SSH 公钥完成认证。",
-  rbWinConnHelpAuthPasswordless:"无密码账户（不支持空密码 SSH）：OpenSSH 默认禁止空密码远程登录以防未授权访问；请为该账户配置 SSH 公钥认证，或先在 Windows 设置登录密码。",
+  rbWinConnHelpAuthMsa: "微软账户关联用户可用本地短用户名 LocalUsername，并选择该账号已获准的 SSH 密钥认证。保留现有 Windows Hello 设置。",
+  rbWinConnHelpAuthDomain: "Active Directory 域账号可填 DOMAIN\\username@IP，认证方式以设备上的 sshd 策略为准。Windows OpenSSH 暂不支持 Microsoft Entra 账号认证。",
+  rbWinConnHelpAuthPasswordless: "无密码账户（不支持空密码 SSH）可在支持的本地或域账户上使用已获准的 SSH 公钥。无需更改无密码登录策略。",
 };
 const connectionJa: ConnectionLabels = {
   rbConnectionNameInvalid:"名前は制御文字を含まない 1～32 文字にしてください。",
@@ -606,7 +606,7 @@ const connectionJa: ConnectionLabels = {
   rbWinConnHelpTitle:"Windows の接続情報を確認",
   rbWinConnHelpIntro:"接続先 PC の既存の Windows アカウントをそのまま使用でき、新しいローカルアカウントを作成する必要はありません。",
   rbWinConnHelpWhereTitle:"実行場所と読み取り専用の範囲",
-  rbWinConnHelpWhereBody:"接続先の Windows PC で通常の PowerShell（管理者権限は不要）を開き、下の読み取り専用コマンドを実行してください。アカウント作成、システム設定変更、パスワード取得、ファイアウォール変更、外部送信は一切行いません。",
+  rbWinConnHelpWhereBody: "接続先で SSH に使用するアカウントとして通常の PowerShell を開いてください。CurrentAccount はコマンドの実行者です。デスクトップの利用者と異なる場合があります。結果は接続候補です。到達性と認証は SSH で確認します。",
   rbWinConnHelpCommandTitle:"PowerShell 読み取り専用クエリ",
   rbWinConnHelpCopyCommand:"クエリをコピー",
   rbWinConnHelpCopyError:"コピーできませんでした。コマンドを選択して手動でコピーしてください。",
@@ -620,9 +620,9 @@ const connectionJa: ConnectionLabels = {
   rbWinConnHelpAuthPassword:"Windows サインインパスワード：パスワードが設定されたローカル／ドメインアカウントは、sshd 側で許可されていれば RouteSpan の対話型 SSH パスワード画面でログインできます。",
   rbWinConnHelpAuthPin:"Windows Hello PIN（SSH パスワードとしては使用不可）：PIN は端末固有の認証情報であり OpenSSH Server では検証できません。PIN を SSH パスワードに入力せず、SSH 鍵認証または実際のアカウントパスワードを使用してください。",
   rbWinConnHelpAuthKey:"SSH 鍵認証（推奨）：PIN やパスワードレス制限の影響を受けません。Windows OpenSSH では通常ユーザーは ~/.ssh/authorized_keys、Administrators グループは既定で C:\\ProgramData\\ssh\\administrators_authorized_keys を参照します。",
-  rbWinConnHelpAuthMsa:"Microsoft アカウント連携ユーザー：メールアドレスではなく、クエリに表示される LocalUsername を使用します。「Windows Hello サインインのみ許可」が有効、またはパスワードがローカルにキャッシュされていない場合、パスワード SSH は失敗します。SSH 鍵認証を使うか、Windows Hello 限定をオフにして一度パスワードでサインインしてください。",
-  rbWinConnHelpAuthDomain:"ドメインアカウント（Active Directory）：DOMAIN\\username@IP 形式に対応しており、ドメインパスワードまたは設定済みの SSH 公開鍵で認証できます。",
-  rbWinConnHelpAuthPasswordless:"パスワードなしアカウント（空パスワード SSH 非対応）：未承認アクセス防止のため OpenSSH は既定で空パスワードを拒否します。SSH 公開鍵認証を設定するか、先に Windows でパスワードを設定してください。",
+  rbWinConnHelpAuthMsa: "Microsoft アカウントと連携したローカルユーザーは、短い LocalUsername と、そのユーザーに許可された SSH 鍵を使用できます。Windows Hello の設定はそのままで構いません。",
+  rbWinConnHelpAuthDomain: "Active Directory のアカウントは DOMAIN\\username@IP と入力し、sshd が許可する方式で認証します。Windows OpenSSH は Microsoft Entra アカウント認証に対応していません。",
+  rbWinConnHelpAuthPasswordless: "パスワードのない対応アカウントでは、登録済みの SSH 公開鍵を使用してください。パスワードレスの設定は維持できます。",
 };
 const connectionKo: ConnectionLabels = {
   rbConnectionNameInvalid:"이름은 제어 문자를 제외한 1~32자로 입력하세요.",
@@ -644,7 +644,7 @@ const connectionKo: ConnectionLabels = {
   rbWinConnHelpTitle:"Windows 연결 정보 확인",
   rbWinConnHelpIntro:"연결할 PC의 기존 Windows 계정을 그대로 사용할 수 있으며 새 로컬 계정을 만들 필요가 없습니다.",
   rbWinConnHelpWhereTitle:"실행 위치 및 읽기 전용 범위",
-  rbWinConnHelpWhereBody:"연결 대상 Windows PC에서 일반 PowerShell(관리자 권한 불필요)을 열고 아래 읽기 전용 명령을 실행하세요. 계정 생성, 시스템 설정 변경, 비밀번호 읽기, 방화벽 변경 또는 기기 정보 업로드를 수행하지 않습니다.",
+  rbWinConnHelpWhereBody: "대상 PC에서 SSH 로그인에 사용할 계정으로 일반 PowerShell을 여세요. CurrentAccount는 명령 실행 계정이며 바탕 화면 로그인 계정과 다를 수 있습니다. 결과는 연결 후보입니다. 도달 가능 여부와 인증은 SSH에서 확인하세요.",
   rbWinConnHelpCommandTitle:"PowerShell 읽기 전용 조회 명령",
   rbWinConnHelpCopyCommand:"조회 명령 복사",
   rbWinConnHelpCopyError:"복사하지 못했습니다. 명령을 직접 선택하여 복사하세요.",
@@ -658,9 +658,9 @@ const connectionKo: ConnectionLabels = {
   rbWinConnHelpAuthPassword:"Windows 로그인 비밀번호: 비밀번호가 설정된 로컬/도메인 계정은 sshd에서 비밀번호 인증이 허용된 경우 RouteSpan의 대화형 SSH 비밀번호 창으로 로그인할 수 있습니다.",
   rbWinConnHelpAuthPin:"Windows Hello PIN(SSH 비밀번호로 사용 불가): PIN은 해당 기기 로컬 보안 모듈에만 바인딩되므로 OpenSSH Server에서 검증할 수 없습니다. PIN을 SSH 비밀번호로 입력하지 말고 SSH 키 인증이나 실제 계정 비밀번호를 사용하세요.",
   rbWinConnHelpAuthKey:"SSH 키 인증(권장): PIN이나 비밀번호 없는 계정 제한의 영향을 받지 않습니다. Windows OpenSSH는 일반 사용자에게 ~/.ssh/authorized_keys를, Administrators 그룹에는 기본적으로 C:\\ProgramData\\ssh\\administrators_authorized_keys를 사용합니다.",
-  rbWinConnHelpAuthMsa:"Microsoft 계정 연동 사용자: 이메일 주소가 아니라 조회 결과의 LocalUsername을 사용하세요. ‘Windows Hello 로그인만 허용’이 켜져 있거나 로컬에 비밀번호가 캐시되지 않은 경우 비밀번호 SSH가 거부되므로, SSH 키 인증을 사용하거나 해당 옵션을 끄고 비밀번호로 한 번 로그인한 뒤 연결하세요.",
-  rbWinConnHelpAuthDomain:"도메인 계정(Active Directory): DOMAIN\\username@IP 형식을 지원하며 도메인 비밀번호 또는 설정된 SSH 공개 키로 인증할 수 있습니다.",
-  rbWinConnHelpAuthPasswordless:"비밀번호 없는 계정(빈 비밀번호 SSH 미지원): 무단 접근 방지를 위해 OpenSSH는 기본적으로 빈 비밀번호 로그인을 거부합니다. SSH 공개 키 인증을 설정하거나 Windows에서 먼저 비밀번호를 설정하세요.",
+  rbWinConnHelpAuthMsa: "Microsoft 계정에 연결된 로컬 사용자는 짧은 LocalUsername과 해당 계정에 허용된 SSH 키를 사용하세요. Windows Hello 설정을 유지해도 됩니다.",
+  rbWinConnHelpAuthDomain: "Active Directory 계정은 DOMAIN\\username@IP로 입력하고 sshd가 허용한 방식으로 인증하세요. Windows OpenSSH는 Microsoft Entra 계정 인증을 지원하지 않습니다.",
+  rbWinConnHelpAuthPasswordless: "비밀번호가 없는 지원 계정은 등록된 SSH 공개 키를 사용하세요. 암호 없는 로그인 정책은 유지해도 됩니다.",
 };
 const overviewEn = {
   rbTrayEnableCapability: "Enable {capability}?", rbTrayPauseCapability: "Pause {capability}?",
@@ -924,9 +924,12 @@ const installationKo:InstallationLabels = {
 };
 const en = {
   rbTargetPlatform: "Target platform", rbPlatformUnknown: "Unknown", rbProbePlatform: "Check platform",
-  rbWindowsBridgeUnavailable: "Windows bridging is unavailable until device validation is complete.",
+  rbWindowsBridgeUnavailable: "Windows SSH platform checks are available. Forwarding requires trusted host identity, owner authorization and device verification.",
   rbManagedTerminal: "Managed terminal", rbPlatformAwaitAuthorization: "Awaiting authorization",
   rbPlatformClosing: "Closing", rbPlatformCleanupIncomplete: "Cleanup incomplete",
+  rbRelayCleanupPending: "The previous relay was revoked. Waiting for its connections to close.",
+  rbProbeLogin: "Sign in to check the platform",
+  rbRelayCleanupFailed: "Relay cleanup failed. New connections are blocked. Exit RouteSpan and verify that its listener has closed before reconnecting.",
   rbPlatformAwaitEnvironment: "Waiting for proxy environment", rbPlatformEnvironmentPrepared: "Proxy environment ready",
   rbAiCapability: "AI capability", rbAiPreparing: "Preparing AI environment", rbAiPrepared: "Session prepared",
   rbAiTargetUnavailable: "Unavailable for this target", rbAiConfigConflict: "Configuration conflict",
@@ -973,9 +976,12 @@ rbDependencyError: "The remote operation is missing a required capability.", rbR
 type Labels = { [K in keyof typeof en]: K extends "rbStates" ? Record<keyof typeof en.rbStates, string> : string };
 const zh: Labels = {
   rbTargetPlatform: "目标平台", rbPlatformUnknown: "未知", rbProbePlatform: "检查平台",
-  rbWindowsBridgeUnavailable: "Windows 桥接需通过实机验收后才能使用。",
+  rbWindowsBridgeUnavailable: "可通过 SSH 检查 Windows 平台。启用转发还需验证主机身份、取得设备所有者授权并通过实机验收。",
   rbManagedTerminal: "托管终端", rbPlatformAwaitAuthorization: "等待授权",
   rbPlatformClosing: "正在关闭", rbPlatformCleanupIncomplete: "清理尚未完成",
+  rbRelayCleanupPending: "旧 Relay 已撤销，正在等待已有连接退出。",
+  rbProbeLogin: "登录 SSH 并检查平台",
+  rbRelayCleanupFailed: "Relay 清理失败，已阻止新连接。请退出 RouteSpan，核实原监听已关闭后再连接。",
   rbPlatformAwaitEnvironment: "等待代理环境", rbPlatformEnvironmentPrepared: "代理环境已准备",
   rbAiCapability: "AI 能力", rbAiPreparing: "正在准备 AI 环境", rbAiPrepared: "会话已准备",
   rbAiTargetUnavailable: "此目标暂不可接入", rbAiConfigConflict: "配置冲突",
@@ -1008,9 +1014,12 @@ const zh: Labels = {
 };
 const ja: Labels = {
   rbTargetPlatform: "接続先のプラットフォーム", rbPlatformUnknown: "不明", rbProbePlatform: "プラットフォームを確認",
-  rbWindowsBridgeUnavailable: "Windows ブリッジは実機検証が完了すると利用できます。",
+  rbWindowsBridgeUnavailable: "SSH による Windows 判定が可能です。転送にはホストの信頼確認、所有者の承認、実機検証が必要です。",
   rbManagedTerminal: "管理ターミナル", rbPlatformAwaitAuthorization: "許可待ち",
   rbPlatformClosing: "終了中", rbPlatformCleanupIncomplete: "クリーンアップ未完了",
+  rbRelayCleanupPending: "以前の Relay は失効しました。既存接続の終了を待っています。",
+  rbProbeLogin: "SSH でログインして OS を確認",
+  rbRelayCleanupFailed: "Relay の終了処理が失敗し、新しい接続を停止しました。RouteSpan を終了し、リスナーの終了を確認してから再接続してください。",
   rbPlatformAwaitEnvironment: "プロキシ環境の準備待ち", rbPlatformEnvironmentPrepared: "プロキシ環境の準備完了",
   rbAiCapability: "AI 機能", rbAiPreparing: "AI 環境を準備中", rbAiPrepared: "セッションの準備完了",
   rbAiTargetUnavailable: "この接続先では利用不可", rbAiConfigConflict: "設定の競合",
@@ -1034,9 +1043,12 @@ const ja: Labels = {
 };
 const ko: Labels = {
   rbTargetPlatform: "대상 플랫폼", rbPlatformUnknown: "알 수 없음", rbProbePlatform: "플랫폼 확인",
-  rbWindowsBridgeUnavailable: "실제 장치 검증이 끝나면 Windows 브리지를 사용할 수 있습니다.",
+  rbWindowsBridgeUnavailable: "SSH로 Windows 플랫폼을 확인할 수 있습니다. 전달을 사용하려면 호스트 신원 확인, 소유자 승인 및 실제 장치 검증이 필요합니다.",
   rbManagedTerminal: "관리형 터미널", rbPlatformAwaitAuthorization: "권한 승인 대기",
   rbPlatformClosing: "종료 중", rbPlatformCleanupIncomplete: "정리 미완료",
+  rbRelayCleanupPending: "이전 Relay가 취소되었습니다. 기존 연결이 종료되기를 기다립니다.",
+  rbProbeLogin: "SSH로 로그인해 플랫폼 확인",
+  rbRelayCleanupFailed: "Relay 정리에 실패하여 새 연결이 차단되었습니다. RouteSpan을 종료하고 기존 수신 포트가 닫혔는지 확인한 뒤 다시 연결하세요.",
   rbPlatformAwaitEnvironment: "프록시 환경 준비 대기", rbPlatformEnvironmentPrepared: "프록시 환경 준비 완료",
   rbAiCapability: "AI 기능", rbAiPreparing: "AI 환경 준비 중", rbAiPrepared: "세션 준비 완료",
   rbAiTargetUnavailable: "이 대상에서는 사용 불가", rbAiConfigConflict: "설정 충돌",
@@ -1155,6 +1167,8 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (["localSkillUnsafe","localSkillChanged","localSkillMissing","skillConflict","skillBusy","skillVerifyFailed"].includes(value)) return copy.rbSkillError;
   if (["sshConfigChanged","sshMissing","sshConfigMissing","sshConfigUnsafe","sshTimeout","hostKey","sshAuth","sshFailed","invalidTarget"].includes(value)) return copy.rbSshError;
   if (["forwardDenied","relayUnavailable"].includes(value)) return copy.rbForwardError;
+  if (value === "relayCleanupPending") return copy.rbRelayCleanupPending;
+  if (value === "relayCleanupFailed") return copy.rbRelayCleanupFailed;
   if (value === "unsafeBinding") return copy.rbBindingError;
   if (["configConflict","unsafePath","noBackup","rollbackConflict","rollbackFailed","writeRolledBack","verifyFailed"].includes(value)) return copy.rbConfigError;
   if (value === "legacyModelSelectionRequired") return copy.rbLegacyModelSelectionError;

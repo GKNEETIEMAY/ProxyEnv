@@ -8,7 +8,6 @@ use crate::features::{
         authenticated_relay::{AuthenticatedRelay, RelayClose, RelayMode},
         cc_service::{CcDetection, CcDetectionState, CcServiceState},
         target_os::WindowsAiState,
-        tool_adapter::RemoteToolId,
         BridgeResult,
     },
 };
@@ -65,6 +64,9 @@ impl AiSession {
             Self::Inactive(state) => *state,
             Self::Preparing(_) => WindowsAiState::Preparing,
             Self::Prepared { .. } => WindowsAiState::Prepared,
+            Self::Retiring { last_report, .. } if last_report.failed => {
+                WindowsAiState::CleanupFailed
+            }
             Self::Retiring { .. } => WindowsAiState::CleanupIncomplete,
         }
     }
@@ -127,7 +129,7 @@ impl LocalRuntime<'_, '_> {
         if !self.runtime.owns(task) {
             return Err("windowsBridgeContextChanged".into());
         }
-        if !self.transport_verified || !self.poll(task, current, clock) {
+        if self.verified_endpoint.is_none() || !self.poll(task, current, clock) {
             return Err("bridgeUnavailable".into());
         }
         if matches!(
@@ -135,6 +137,7 @@ impl LocalRuntime<'_, '_> {
             WindowsAiState::Preparing
                 | WindowsAiState::Prepared
                 | WindowsAiState::CleanupIncomplete
+                | WindowsAiState::CleanupFailed
         ) {
             return Err("bridgeBusy".into());
         }
@@ -186,20 +189,24 @@ impl LocalRuntime<'_, '_> {
             self.ai
                 .close(WindowsAiState::Unavailable, cleanup_deadline());
         })?;
+        relay.set_enabled(false);
+        // Take ownership before either recheck can close this session. Staged
+        // relays use the same retirement path as an established capability.
+        self.ai = AiSession::Prepared {
+            binding: Arc::clone(&token),
+            relay,
+        };
         if !self.poll(task, current(), clock) {
-            drop(relay);
             return Err("bridgeUnavailable".into());
         }
         if ServiceBinding::recognized(service()) != Some(*token) {
-            drop(relay);
             self.ai
                 .close(WindowsAiState::Invalidated, cleanup_deadline());
             return Err("ccUnavailable".into());
         }
-        self.ai = AiSession::Prepared {
-            binding: token,
-            relay,
-        };
+        if let AiSession::Prepared { relay, .. } = &self.ai {
+            relay.set_enabled(true);
+        }
         Ok(())
     }
 
@@ -274,11 +281,12 @@ impl LocalRuntime<'_, '_> {
         Some((state, report))
     }
 
+    #[cfg(test)]
     pub(in super::super::super) fn preview_ai_tool(
         &self,
         task: &Task,
         now: ClockSample,
-        tool: RemoteToolId,
+        tool: crate::features::remote_bridge::tool_adapter::RemoteToolId,
         version: &str,
         source: Option<&[u8]>,
     ) -> BridgeResult<tool_config::ToolConfigPreview> {

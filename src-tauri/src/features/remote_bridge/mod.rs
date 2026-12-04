@@ -178,6 +178,8 @@ pub struct Summary {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) relay_cleanup: Option<ShutdownOutcome>,
     pub tool_installations: Vec<tool_adapter::RemoteToolInstallation>,
     pub configured: bool,
     pub reachable: bool,
@@ -1614,7 +1616,7 @@ pub fn launch_mobaxterm(target_id: String) -> BridgeResult<()> {
 }
 pub fn check(target_id: String) -> BridgeResult<PortAllocation> {
     ssh::validate_target(&target_id)?;
-    ssh::remote(&target_id, json!({"operation":"check","ports":[]}))?;
+    ssh::check_bridge_ports(&target_id, &ssh::fingerprint(&target_id)?, &[])?;
     let mut state = lock()?;
     state.reachable = true;
     state.ssh_auth = SshAuthState {
@@ -1779,8 +1781,8 @@ pub fn preview(request: &Request) -> BridgeResult<Summary> {
     if request.proxy_port.is_some() && request.proxy_port == request.cc_port {
         return Err("portInUse".into());
     }
-    let context = active::snapshot().map_err(|_| "stateUnavailable")?;
     let proxy = if let Some(remote_port) = request.proxy_port {
+        let context = active::snapshot().map_err(|_| "stateUnavailable")?;
         port(remote_port)?;
         if context.revision != request.expected_revision {
             return Err("activeChanged".into());
@@ -1825,7 +1827,7 @@ pub fn preview(request: &Request) -> BridgeResult<Summary> {
         runtime_proxy_match,
         cc,
         environment,
-        active_proxy_revision: request.proxy_port.map(|_| context.revision),
+        active_proxy_revision: request.proxy_port.map(|_| request.expected_revision),
         ..Summary::default()
     };
     sync_tool_states(&mut summary);
@@ -2261,9 +2263,7 @@ pub(super) fn prepare_interactive_connect(
         if state.child.is_some() {
             return Err("alreadyConnected".into());
         }
-        if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
-            return Err("relayUnavailable".into());
-        }
+        require_drained_relays(&mut state)?;
     }
     let fingerprint = ssh::fingerprint(&request.target_id)?;
     ssh::require_linux_target(&request.target_id, &fingerprint)?;
@@ -2291,9 +2291,7 @@ pub(super) fn mark_interactive_connecting(id: &str) -> BridgeResult<()> {
         return Err("alreadyConnected".into());
     }
     reconnect::cancel(&mut state);
-    if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
-        return Err("relayUnavailable".into());
-    }
+    require_drained_relays(&mut state)?;
     state.interactive_connect = Some(id.into());
     state.disabled_tools.clear();
     state.pending = None;
@@ -2384,9 +2382,7 @@ pub(super) fn complete_interactive_connect(
     prepare_post_connect(&mut summary);
     let mut state = lock()?;
     check_interactive_connect(&state, id)?;
-    if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
-        return Err("relayUnavailable".into());
-    }
+    require_drained_relays(&mut state)?;
     if let Some(password) = password {
         credential_cache::store(fingerprint.clone(), password)?;
     }
@@ -2429,9 +2425,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         return Err("alreadyConnected".into());
     }
     reconnect::cancel(&mut state);
-    if reap_retiring_relays(&mut state, Instant::now()) != ShutdownOutcome::Completed {
-        return Err("relayUnavailable".into());
-    }
+    require_drained_relays(&mut state)?;
     state.disabled_tools.clear();
     state.pending = None;
     let connect_started = Instant::now();
@@ -2448,13 +2442,15 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         let fingerprint = ssh::fingerprint(&request.target_id)?;
         let mut next = preview(&request)?;
         state.summary.status = Status::Connecting;
+        let ports: Vec<_> = next
+            .proxy
+            .iter()
+            .chain(&next.cc)
+            .map(|endpoint| endpoint.remote_port)
+            .collect();
+        ssh::check_bridge_ports(&request.target_id, &fingerprint, &ports)?;
         let (proxy_relay, ai_relay) = relays_for(&next)?;
         let endpoints = forwarding_endpoints(&next, proxy_relay.as_ref(), ai_relay.as_ref())?;
-        let ports: Vec<_> = endpoints.iter().map(|e| e.0).collect();
-        ssh::remote(
-            &request.target_id,
-            json!({"operation":"check","ports":ports}),
-        )?;
         let forward_started = Instant::now();
         let mut child = ssh::tunnel(&request, &endpoints)?;
         let mut verified = false;
@@ -2593,9 +2589,8 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     state.summary.diagnostics.general_proxy_egress.reset();
     state.summary.diagnostics.server_direct.reset();
     state.summary.diagnostics.server_internet = None;
-    state.summary.error = vscode_restore_error.or_else(|| {
-        (relay_cleanup != ShutdownOutcome::Completed).then(|| "relayUnavailable".into())
-    });
+    state.summary.error =
+        vscode_restore_error.or_else(|| relay_cleanup.relay_error().map(String::from));
     let cleanup_error = state.summary.error.as_deref().map(ErrorCategory::from_code);
     state.events.push(
         EventComponent::Ssh,
@@ -2649,6 +2644,23 @@ fn close_bridge_relays(state: &mut Store, deadline: Instant) -> ShutdownOutcome 
     reap_retiring_relays(state, deadline)
 }
 
+impl ShutdownOutcome {
+    fn relay_error(self) -> Option<&'static str> {
+        match self {
+            Self::Completed => None,
+            Self::TimedOut => Some("relayCleanupPending"),
+            Self::Failed => Some("relayCleanupFailed"),
+        }
+    }
+}
+
+fn require_drained_relays(state: &mut Store) -> BridgeResult<()> {
+    match reap_retiring_relays(state, Instant::now()).relay_error() {
+        Some(code) => Err(code.into()),
+        None => Ok(()),
+    }
+}
+
 fn reap_retiring_relays(state: &mut Store, deadline: Instant) -> ShutdownOutcome {
     let mut failed = false;
     let mut incomplete = false;
@@ -2662,13 +2674,20 @@ fn reap_retiring_relays(state: &mut Store, deadline: Instant) -> ShutdownOutcome
             true
         }
     });
-    if failed {
+    let outcome = if failed {
         ShutdownOutcome::Failed
     } else if incomplete {
         ShutdownOutcome::TimedOut
     } else {
         ShutdownOutcome::Completed
+    };
+    if matches!(
+        state.summary.error.as_deref(),
+        None | Some("relayCleanupPending" | "relayCleanupFailed")
+    ) {
+        state.summary.error = outcome.relay_error().map(String::from);
     }
+    outcome
 }
 
 fn begin_shutdown(deadline: Option<Instant>) -> Option<std::sync::mpsc::Receiver<ShutdownOutcome>> {

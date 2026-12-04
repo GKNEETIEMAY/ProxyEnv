@@ -163,9 +163,18 @@ type ConnectionField = "displayName" | "destination" | "port" | "identityFile";
 const connectionTouched = ref<Record<ConnectionField, boolean>>({ displayName: false, destination: false, port: false, identityFile: false });
 const selectedTarget = computed(() => targets.value.find((target) => target.id === targetId.value));
 const {
-  platform: selectedPlatform, windowsBridge, checkPlatform, cancelProbe,
+  platform: selectedPlatform, windowsBridge, checkPlatform, acceptLoginProbe, cancelProbe,
   pending: platformPending, probeError,
 } = useRemoteTargetPlatform(selectedTarget, () => props.summary, remoteBackend.probeTargetPlatform);
+async function probeWithAuth() {
+  if (busy.value || platformPending.value || bridgeErrorCode(probeError.value) !== "sshAuth") return;
+  busy.value = true;
+  try {
+    await beginInteractiveAuth("probePlatform");
+  } catch {
+    busy.value = false;
+  }
+}
 const platformBlocked = computed(() => selectedPlatform.value === "windows" || selectedPlatform.value === "unsupported");
 const platformError = computed(() => probeError.value ? bridgeError(probeError.value, props.copy) : "");
 const reconnecting = computed(() => ["waiting", "retrying"].includes(props.summary.reconnectState ?? ""));
@@ -257,7 +266,7 @@ const {
     focusPrompt: () => authInput.value?.focus({ preventScroll: true }),
     focusHeading: () => connectedHeading.value?.focus({ preventScroll: true }),
   },
-  usePorts, request, connectPrepared, finishConnectionUi,
+  usePorts, acceptLoginProbe, request, connectPrepared, finishConnectionUi,
   isInteractiveAuthError: cause => needsInteractiveSshAuth(bridgeErrorCode(cause)),
   invalidateNetworkChecks() {
     networkRefreshRevision += 1;
@@ -962,6 +971,7 @@ onBeforeUnmount(() => {
             </header>
 
             <div class="remote-current-content">
+            <p v-if="summary.error === 'relayCleanupPending' || summary.error === 'relayCleanupFailed'" class="notice notice-warning" role="status">{{ bridgeError(summary.error, copy) }}</p>
             <template v-if="selectedTarget">
               <div class="remote-current-summary">
                 <span class="remote-server-icon" aria-hidden="true">
@@ -972,8 +982,9 @@ onBeforeUnmount(() => {
               </div>
               <p v-if="!selectedTarget.available" class="notice notice-warning">{{ copy.rbMobaUnsupported }}</p>
               <RemotePlatformStatus :copy="copy" :platform="selectedPlatform" :windows-bridge="windowsBridge" :cc-detection="props.ccDetection"
-                :pending="platformPending" :error="platformError" :disabled="!selectedTarget.available"
-                @probe="checkPlatform" @cancel="cancelProbe" />
+                :pending="platformPending" :error="platformError" :disabled="busy || !selectedTarget.available"
+                :login-required="bridgeErrorCode(probeError) === 'sshAuth'"
+                @probe="checkPlatform" @login="probeWithAuth" @cancel="cancelProbe" />
 
               <section v-if="!platformBlocked" class="remote-setup-panel">
                 <header><h2>{{ copy.rbCapabilitySelection }}</h2></header>

@@ -23,14 +23,22 @@ enum CommandMode {
     ManagedTerminal,
 }
 
-fn command_with_mode(mode: CommandMode) -> Command {
+#[cfg(windows)]
+pub(super) fn system_ssh_path() -> BridgeResult<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = [0u16; 32768];
+    // SAFETY: the system API receives a live, writable UTF-16 buffer.
+    let count = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if count == 0 || count >= buffer.len() {
+        return Err("sshMissing".into());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..count])).join("OpenSSH/ssh.exe"))
+}
+
+fn command_with_mode(mode: CommandMode) -> BridgeResult<Command> {
     #[cfg(windows)]
-    let mut command = Command::new(
-        std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
-        )
-        .join("System32/OpenSSH/ssh.exe"),
-    );
+    let mut command = Command::new(system_ssh_path()?);
     #[cfg(not(windows))]
     let mut command = Command::new("ssh");
     #[cfg(windows)]
@@ -78,12 +86,12 @@ fn command_with_mode(mode: CommandMode) -> Command {
             "-oPreferredAuthentications=publickey,keyboard-interactive,password",
         ]);
     }
-    command
+    Ok(command)
 }
 
 #[cfg(test)]
 pub fn command() -> Command {
-    command_with_mode(CommandMode::Batch)
+    command_with_mode(CommandMode::Batch).unwrap()
 }
 
 pub fn safe_name(value: &str) -> bool {
@@ -715,7 +723,7 @@ fn resolved_target_command(
             .clone()
             .unwrap_or_else(|| "targetUnsupported".into()));
     }
-    let mut cmd = command_with_mode(mode);
+    let mut cmd = command_with_mode(mode)?;
     let destination = match &target.connection {
         Connection::Config { alias, config } => {
             if let Some(path) = config {
@@ -796,6 +804,15 @@ fn remote_resolved_target_command(
     let Some((password, entropy)) = super::credential_cache::terminal_payload(fingerprint)? else {
         return resolved_target_command(target, CommandMode::Batch);
     };
+    askpass_target_command(target, password, entropy)
+}
+
+#[cfg(windows)]
+fn askpass_target_command(
+    target: &ResolvedTarget,
+    password: String,
+    entropy: String,
+) -> BridgeResult<(Command, String)> {
     let (mut command, destination) = resolved_target_command(target, CommandMode::CachedPassword)?;
     let askpass = std::env::current_exe().map_err(|_| "processFailed")?;
     command
@@ -1218,6 +1235,14 @@ impl BoundTarget {
 
 #[cfg(windows)]
 pub(super) fn probe_target_platform(id: String) -> BridgeResult<super::TargetPlatformProbe> {
+    probe_with_login(id, None)
+}
+
+#[cfg(windows)]
+pub(super) fn probe_with_login(
+    id: String,
+    login: Option<(&str, Option<&super::credential_cache::ProtectedPassword>)>,
+) -> BridgeResult<super::TargetPlatformProbe> {
     use super::target_os::windows::{self, WindowsProbeReason, WindowsTargetProbe};
     use super::{TargetPlatform, TargetPlatformProbe};
 
@@ -1234,14 +1259,32 @@ pub(super) fn probe_target_platform(id: String) -> BridgeResult<super::TargetPla
             ));
         }
         let target = BoundTarget::from_effective(target, &effective)?;
+        if let Some((fingerprint, _)) = login {
+            target.check_fingerprint(fingerprint)?;
+        }
         let run = |remote_command: &str| {
             target.check_current_before(deadline)?;
-            let (mut command, destination) = target.build_remote_command()?;
+            let (mut command, destination) = match login {
+                Some((fingerprint, Some(password))) => {
+                    let (cipher, entropy) = password.askpass_payload(fingerprint);
+                    let (mut command, destination) =
+                        askpass_target_command(&target.target, cipher, entropy)?;
+                    target.pin_endpoint(&mut command);
+                    (command, destination)
+                }
+                Some((_, None)) => {
+                    let (mut command, destination) =
+                        resolved_target_command(&target.target, CommandMode::Batch)?;
+                    target.pin_endpoint(&mut command);
+                    (command, destination)
+                }
+                None => target.build_remote_command()?,
+            };
             command
                 .args(windows::SSH_READ_ONLY_OPTIONS)
                 .arg(destination)
                 .arg(remote_command);
-            windows::capture(command, deadline)
+            super::target_os::windows_bridge::capture_ssh_probe(command, deadline)
         };
         let platform = run(TargetOs::PROBE_COMMAND)?.uname()?;
         if platform != TargetPlatform::Unknown {
@@ -1281,6 +1324,22 @@ pub(super) fn probe_target_platform(id: String) -> BridgeResult<super::TargetPla
         _ => Err(code),
     })?;
     Ok(TargetPlatformProbe::new(id, platform, windows_probe))
+}
+
+#[cfg(windows)]
+pub(super) fn probe_login_command(id: &str, fingerprint: &str) -> BridgeResult<(Command, String)> {
+    let resolved = resolve(id)?;
+    let effective = effective_resolved_target(&resolved)?;
+    if !super::target_os::windows::allows_direct_probe(&effective) {
+        return Err("sshConfigUnsafe".into());
+    }
+    let target = BoundTarget::from_effective(resolved, &effective)?;
+    target.check_fingerprint(fingerprint)?;
+    let (mut command, destination) =
+        resolved_target_command(&target.target, CommandMode::CachedPassword)?;
+    target.pin_endpoint(&mut command);
+    command.args(super::target_os::windows::SSH_READ_ONLY_OPTIONS);
+    Ok((command, destination))
 }
 
 pub struct OwnedChild {
@@ -1502,7 +1561,36 @@ fn require_linux(target: &BoundTarget) -> BridgeResult<()> {
 }
 
 pub(super) fn require_linux_target(id: &str, fingerprint: &str) -> BridgeResult<()> {
-    require_linux(&BoundTarget::capture_connected(id, fingerprint)?)
+    let target = BoundTarget::capture_connected(id, fingerprint)?;
+    require_bridge_platform(&target)
+}
+
+fn require_bridge_platform(target: &BoundTarget) -> BridgeResult<()> {
+    let result = require_linux(target);
+    #[cfg(windows)]
+    if matches!(&result, Err(code) if code == "remoteUnsupported") {
+        // A second observation may explain a denial. It cannot upgrade the
+        // original result to permission to execute a Linux payload.
+        let id = target.target.public.id.clone();
+        if probe_with_login(id, Some((&target.fingerprint, None)))?.platform
+            == super::TargetPlatform::Windows
+        {
+            return Err("windowsBridgeUnavailable".into());
+        }
+    }
+    result
+}
+
+pub(super) fn check_bridge_ports(id: &str, fingerprint: &str, ports: &[u16]) -> BridgeResult<()> {
+    let target = BoundTarget::capture_connected(id, fingerprint)?;
+    require_bridge_platform(&target)?;
+    let (source, operation) =
+        linux::remote_payload(&serde_json::json!({"operation":"check","ports":ports}))?;
+    linux::parse_remote_output(
+        operation,
+        &execute_linux_script(target.remote_command()?, source, 25)?,
+    )?;
+    Ok(())
 }
 
 fn execute_linux_script(
@@ -2071,7 +2159,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_probe_preserves_strict_host_keys_without_ssh_writes_or_forwarding() {
-        let mut command = command_with_mode(CommandMode::Batch);
+        let mut command = command_with_mode(CommandMode::Batch).unwrap();
         command
             .args(super::super::target_os::windows::SSH_READ_ONLY_OPTIONS)
             .args(["-F", "none", "-G", "localhost"]);
@@ -2095,7 +2183,7 @@ mod tests {
     }
     #[test]
     fn interactive_openssh_parameters_enable_prompts_without_weakening_hardening() {
-        let command = command_with_mode(CommandMode::Interactive);
+        let command = command_with_mode(CommandMode::Interactive).unwrap();
         let args: Vec<_> = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -2120,7 +2208,7 @@ mod tests {
     }
     #[test]
     fn cached_password_mode_keeps_host_key_strict_and_limits_password_prompts() {
-        let command = command_with_mode(CommandMode::CachedPassword);
+        let command = command_with_mode(CommandMode::CachedPassword).unwrap();
         let args: Vec<_> = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -2168,7 +2256,7 @@ mod tests {
     }
     #[test]
     fn managed_terminal_is_interactive_and_does_not_modify_shell_startup_files() {
-        let command = command_with_mode(CommandMode::ManagedTerminal);
+        let command = command_with_mode(CommandMode::ManagedTerminal).unwrap();
         let args: Vec<_> = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -2206,7 +2294,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn managed_terminal_uses_powershell_and_passes_ssh_arguments_as_data() {
-        let mut ssh = command_with_mode(CommandMode::ManagedTerminal);
+        let mut ssh = command_with_mode(CommandMode::ManagedTerminal).unwrap();
         ssh.args(["example", "printf 'safe'"]);
         let terminal = powershell_terminal_command(
             &ssh,

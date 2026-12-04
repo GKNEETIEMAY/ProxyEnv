@@ -21,13 +21,13 @@ export type RemoteTargetSource = "openssh" | "vscode" | "mobaxterm" | "manual";
 export type SshAuthMode = "nonInteractive" | "interactive";
 export type SshAuthMethod = "identityFile" | "agent" | "password" | "keyboardInteractive" | "unknown";
 export interface SshAuthState { mode: SshAuthMode; method: SshAuthMethod; authenticated: boolean; passwordStored: boolean }
-export type SshAuthOperation = "check" | "connect";
+export type SshAuthOperation = "check" | "connect" | "probePlatform";
 export type SshPromptType = "password" | "keyPassphrase" | "hostKeyConfirmation" | "verificationCode" | "keyboardInteractive" | "unknown";
 export type SshAuthSessionStatus = "starting" | "waitingPrompt" | "waitingUser" | "submitting" | "waitingServer" | "authenticated" | "succeeded" | "promptUnavailable" | "failed";
 export interface SshAuthPrompt { id: string; type: SshPromptType; message: string; secret: boolean; attempt: number; target: string | null; fingerprint: string | null }
 export interface SshPtyDiagnostic { bytesReceived: number; printableBytes: number; cprRequests: number; promptDetected: boolean; authMarkerDetected: boolean; remoteResultDetected: boolean; outputClosed: boolean }
 export interface SshAuthSnapshot { sessionId: string; operation: SshAuthOperation; status: SshAuthSessionStatus; auth: SshAuthState; prompt: SshAuthPrompt | null; diagnostic: SshPtyDiagnostic; error: string | null }
-export interface SshAuthOutcome { operation: SshAuthOperation; ports: PortAllocation | null; summary: BridgeSummary | null }
+export interface SshAuthOutcome { operation: SshAuthOperation; ports: PortAllocation | null; summary: BridgeSummary | null; platform?: TargetPlatformProbe }
 export interface RemoteTarget { id: string; displayName: string; source: RemoteTargetSource; sourceLabel: string; configPath: string; sshAlias: string | null; host: string | null; user: string | null; port: number | null; identityFile: string | null; authenticationMethod: SshAuthMethod; available: boolean; compatibility: "compatible" | "unsupported"; unavailableReason: string | null; canOpenVscode: boolean; canOpenMobaxterm: boolean }
 export interface ManualConnectionInput { displayName:string; destination:string; port:number; authentication:"automatic"|"password"|"identityFile"; identityFile:string|null }
 export interface BridgeEndpoint { local: ProxyEndpoint; remotePort: number }
@@ -45,7 +45,7 @@ export interface ToolVerificationResult { tool: RemoteToolId; verification: Remo
 export interface BridgeSummary { status: BridgeStatus; target: RemoteTarget | null; proxy: BridgeEndpoint | null; runtimeExpectedProxyPort?: number | null; runtimeProxyMatch?: UserProxyPortState; cc: BridgeEndpoint | null; proxyStatus: BridgeStatus | null; ccStatus: BridgeStatus | null; activeProxyRevision: number | null; environment: string; codexConfigured: boolean; claudeConfigured: boolean; codexProfileState?: ProfileSyncState; claudeProfileState?: ProfileSyncState; tools?: RemoteToolState[]; codexExtension?: string | null; claudeExtension?: string | null; error: string | null; sshAuth: SshAuthState; postConnectStatus?:PostConnectStatus; sessionEnvironmentState?:RemoteRuntimeState; vscodeState?:RemoteRuntimeState; codexState?:RemoteRuntimeState; claudeState?:RemoteRuntimeState; skillsState?:RemoteRuntimeState; postConnectError?:string|null; timings?:PhaseTiming[] }
 export interface BridgeRequest { targetId: string; proxyPort: number | null; ccPort: number | null; ccLocalPort: number; expectedRevision: number }
 export type TargetPlatform = "linux" | "windows" | "unknown" | "unsupported";
-export type WindowsAiState = "notEnabled" | "awaitingAuthorization" | "preparing" | "prepared" | "unavailable" | "configurationConflict" | "closed" | "invalidated" | "cleanupIncomplete";
+export type WindowsAiState = "notEnabled" | "awaitingAuthorization" | "preparing" | "prepared" | "unavailable" | "configurationConflict" | "closed" | "invalidated" | "cleanupIncomplete" | "cleanupFailed";
 export interface WindowsBridgeView {
   transport: "notPrepared" | "preparing" | "awaitingAuthorization" | "unavailable" | "closing" | "disconnected" | "closedAbnormally" | "cleanupIncomplete";
   terminal: "unprepared" | "awaitingEnvironment" | "prepared" | "unavailable" | "closed";

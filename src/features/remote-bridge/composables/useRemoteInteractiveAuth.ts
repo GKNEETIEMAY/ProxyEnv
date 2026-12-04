@@ -1,6 +1,6 @@
 import { computed, nextTick, ref, watch, type Ref } from "vue";
 import type { CheckState } from "../../../shared/types";
-import type { BridgeRequest, BridgeSummary, PortAllocation, remoteBackend, SshAuthOperation, SshAuthSnapshot } from "../state";
+import type { BridgeRequest, BridgeSummary, PortAllocation, remoteBackend, SshAuthOperation, SshAuthSnapshot, TargetPlatformProbe } from "../state";
 
 export type ConnectionPhase = "idle" | "checking" | "authenticating" | "building" | "succeeded" | "failed";
 
@@ -21,6 +21,7 @@ interface RemoteInteractiveAuthOptions {
     focusHeading: () => void;
   };
   usePorts: (ports: PortAllocation) => void;
+  acceptLoginProbe: (result: TargetPlatformProbe) => void;
   request: () => BridgeRequest;
   connectPrepared: (request: BridgeRequest, isCurrent: () => boolean) => Promise<BridgeSummary | undefined>;
   finishConnectionUi: (summary: BridgeSummary) => Promise<void>;
@@ -31,7 +32,7 @@ interface RemoteInteractiveAuthOptions {
 
 export function useRemoteInteractiveAuth({
   backend, targetId, connectionPhase, busy, checked, sshCheck, error, readinessAnnouncementTarget, dialog,
-  usePorts, request, connectPrepared, finishConnectionUi, isInteractiveAuthError, invalidateNetworkChecks, refresh,
+  usePorts, acceptLoginProbe, request, connectPrepared, finishConnectionUi, isInteractiveAuthError, invalidateNetworkChecks, refresh,
 }: RemoteInteractiveAuthOptions) {
   const authSession = ref<SshAuthSnapshot>();
   const lastAuthPrompt = ref<SshAuthSnapshot["prompt"]>(null);
@@ -70,9 +71,18 @@ export function useRemoteInteractiveAuth({
       && authSession.value?.sessionId === snapshot.sessionId && targetId.value === target;
     clearAuthPoll();
     authSession.value = snapshot;
-    connectionPhase.value = "building";
+    if (snapshot.operation !== "probePlatform") connectionPhase.value = "building";
     const outcome = await backend.sshAuthFinish(snapshot.sessionId);
     if (!isCurrent()) return;
+    if (snapshot.operation === "probePlatform") {
+      if (outcome.operation !== "probePlatform" || outcome.platform?.targetId !== target) throw "sshConfigChanged";
+      acceptLoginProbe(outcome.platform);
+      clearAuthSession();
+      connectionPhase.value = "idle";
+      busy.value = false;
+      dialog.close();
+      return;
+    }
     if (outcome.operation === "check" && outcome.ports) {
       usePorts(outcome.ports);
       checked.value = true;

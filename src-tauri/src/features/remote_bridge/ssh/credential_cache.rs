@@ -4,6 +4,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub struct ProtectedPassword(Zeroizing<Vec<u8>>);
 
+#[cfg(windows)]
+impl ProtectedPassword {
+    pub(super) fn askpass_payload(&self, fingerprint: &str) -> (String, String) {
+        (
+            hex::encode(self.0.as_slice()),
+            hex::encode(fingerprint.as_bytes()),
+        )
+    }
+}
+
 struct CacheEntry {
     fingerprint: String,
     password: ProtectedPassword,
@@ -58,10 +68,7 @@ pub fn terminal_payload(fingerprint: &str) -> BridgeResult<Option<(String, Strin
     else {
         return Ok(None);
     };
-    Ok(Some((
-        hex::encode(entry.password.0.as_slice()),
-        hex::encode(fingerprint.as_bytes()),
-    )))
+    Ok(Some(entry.password.askpass_payload(fingerprint)))
 }
 
 pub fn clear() {

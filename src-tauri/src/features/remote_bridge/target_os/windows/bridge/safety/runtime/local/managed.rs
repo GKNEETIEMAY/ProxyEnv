@@ -68,10 +68,18 @@ impl LocalRuntime<'_, '_> {
         if !self.runtime.owns(task) || !can_start {
             return false;
         }
+        let (port, protocol) = match &self.verified_endpoint {
+            Some(endpoint) => (endpoint.port, endpoint.protocol),
+            // Existing standalone terminal fixtures exercise environment and cleanup only.
+            #[cfg(test)]
+            None => (self.plan.remote_port, self.plan.input.upstream.protocol),
+            #[cfg(not(test))]
+            None => return false,
+        };
         let endpoint = ProxyEndpoint {
             host: "127.0.0.1".into(),
-            port: self.plan.remote_port,
-            protocol: self.plan.input.upstream.protocol,
+            port,
+            protocol,
         };
         let mut nonce = [0; 16];
         let shell = self.plan.input.shell;

@@ -506,6 +506,28 @@ test("SSH polling uses the original delays and stops for missing prompts or term
   }
 });
 
+test("platform login returns only the current target observation and never starts a bridge", async t => {
+  for (const targetId of ["lab", "other"]) {
+    const accepted = [];
+    const snapshot = { sessionId: "probe", operation: "probePlatform", status: "succeeded" };
+    const auth = mountInteractiveAuth(t, {
+      acceptLoginProbe: result => accepted.push(result.targetId),
+      usePorts: () => assert.fail("read-only probe allocated ports"),
+      connectPrepared: () => assert.fail("read-only probe started a bridge"),
+      backend: {
+        sshAuthBegin: async () => snapshot,
+        sshAuthState: async () => snapshot,
+        sshAuthFinish: async () => ({ operation: "probePlatform", platform: { targetId, platform: "windows" } }),
+      },
+    });
+    await auth.beginInteractiveAuth("probePlatform");
+    await auth.runTimer();
+    assert.deepEqual(accepted, targetId === "lab" ? ["lab"] : []);
+    assert.equal(auth.connectionPhase.value, targetId === "lab" ? "idle" : "failed");
+    assert.equal(auth.checked.value, false);
+  }
+});
+
 test("host confirmation is explicit and keyboard replies are removed before IPC", async t => {
   const host = { sessionId: "pty", status: "waitingUser", prompt: { id: "host", type: "hostKeyConfirmation", secret: false } };
   const keyboard = { sessionId: "pty", status: "waitingUser", prompt: { id: "keyboard", type: "keyboardInteractive", secret: true } };

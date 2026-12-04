@@ -209,7 +209,13 @@ pub(in super::super) struct LocalRuntime<'p, 'review> {
     policy: PolicyLifecycle<'review>,
     profile: Option<(PathBuf, FrozenProfile)>,
     managed: ManagedPhase,
-    transport_verified: bool,
+    verified_endpoint: Option<VerifiedRemoteEndpoint>,
+}
+
+// Held by this runtime only, issued after the bound listener and receipt checks.
+struct VerifiedRemoteEndpoint {
+    port: u16,
+    protocol: crate::features::proxy::ProxyProtocol,
 }
 
 pub(in super::super) struct LocalVerification {
@@ -258,7 +264,7 @@ impl<'p, 'review> LocalRuntime<'p, 'review> {
                 policy,
                 profile: None,
                 managed: ManagedPhase::Unprepared,
-                transport_verified: false,
+                verified_endpoint: None,
             },
             task,
         ))
@@ -468,7 +474,10 @@ impl<'p, 'review> LocalRuntime<'p, 'review> {
         if result.is_err() {
             self.stop(&task, End::SetupFailed, cleanup_deadline());
         } else {
-            self.transport_verified = true;
+            self.verified_endpoint = Some(VerifiedRemoteEndpoint {
+                port: prepared.scope.remote_port,
+                protocol: prepared.upstream.protocol,
+            });
         }
         result
     }
@@ -621,7 +630,7 @@ impl<'p, 'review> LocalRuntime<'p, 'review> {
             },
             deadline,
         );
-        self.transport_verified = false;
+        self.verified_endpoint = None;
         self.policy.stop();
         self.profile = None;
         self.managed = ManagedPhase::Unprepared;
@@ -629,7 +638,10 @@ impl<'p, 'review> LocalRuntime<'p, 'review> {
             let mut report = owned.unwrap_or(staged).close(end, deadline, pending, error);
             report.ai = ai;
             report.ai_close = ai_close;
-            if ai == WindowsAiState::CleanupIncomplete && report.completion == Completion::Complete
+            if matches!(
+                ai,
+                WindowsAiState::CleanupIncomplete | WindowsAiState::CleanupFailed
+            ) && report.completion == Completion::Complete
             {
                 report.completion = Completion::Partial;
             }

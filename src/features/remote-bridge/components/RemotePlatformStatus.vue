@@ -12,8 +12,9 @@ const props = defineProps<{
   pending: boolean;
   error: string;
   disabled: boolean;
+  loginRequired: boolean;
 }>();
-defineEmits<{ probe: []; cancel: [] }>();
+defineEmits<{ probe: []; login: []; cancel: [] }>();
 const label = computed(() => ({
   linux: "Linux", windows: "Windows",
   unknown: props.copy.rbPlatformUnknown, unsupported: props.copy.rbTargetUnsupported,
@@ -44,6 +45,7 @@ const ai = computed(() => ({
   configurationConflict: props.copy.rbAiConfigConflict,
   closed: props.copy.rbAiClosed,
   invalidated: props.copy.rbAiInvalidated,
+  cleanupFailed: props.copy.rbRelayCleanupFailed,
   cleanupIncomplete: props.copy.rbPlatformCleanupIncomplete,
 })[props.windowsBridge?.ai ?? "unavailable"]);
 </script>
@@ -56,6 +58,7 @@ const ai = computed(() => ({
       <button v-else class="text-action" type="button" :disabled="disabled" @click="$emit('probe')">{{ copy.rbProbePlatform }}</button>
     </div>
     <p v-if="error" class="notice notice-warning" role="alert">{{ error }}</p>
+    <button v-if="loginRequired && !pending" class="secondary-action" type="button" :disabled="disabled" @click="$emit('login')">{{ copy.rbProbeLogin }}</button>
     <div v-if="platform === 'windows'" class="remote-platform-windows">
       <dl aria-live="polite">
         <div><dt>{{ copy.rbStatus }}</dt><dd>{{ transport }}</dd></div>

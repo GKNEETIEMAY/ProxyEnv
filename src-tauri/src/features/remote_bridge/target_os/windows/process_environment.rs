@@ -19,6 +19,12 @@ pub(in crate::features::remote_bridge) enum EnvironmentError {
 /// An owned Unicode environment block for CreateProcessW.
 pub(in crate::features::remote_bridge) struct ProcessEnvironment(Vec<u16>);
 
+impl Drop for ProcessEnvironment {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 impl ProcessEnvironment {
     pub fn prepare(
         endpoint: &ProxyEndpoint,
@@ -86,6 +92,37 @@ impl ProcessEnvironment {
         };
         entries.push((wide(BYPASS), wide(&bypass)));
 
+        Ok(Self::from_entries(entries))
+    }
+
+    /// Only the bound SSH builder supplies overrides (including scoped askpass).
+    pub fn for_ssh(command: &std::process::Command) -> Result<Self, EnvironmentError> {
+        let mut entries = std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.encode_wide().collect::<Vec<_>>(),
+                    v.encode_wide().collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (key, value) in command.get_envs() {
+            let key: Vec<_> = key.encode_wide().collect();
+            if !valid_name(&key) {
+                return Err(EnvironmentError::InvalidEntry);
+            }
+            entries.retain(|(name, _)| compare_names(name, &key) != Ordering::Equal);
+            if let Some(value) = value {
+                let value: Vec<_> = value.encode_wide().collect();
+                if value.contains(&0) {
+                    return Err(EnvironmentError::InvalidEntry);
+                }
+                entries.push((key, value));
+            }
+        }
+        Ok(Self::from_entries(entries))
+    }
+
+    fn from_entries(mut entries: Vec<(Vec<u16>, Vec<u16>)>) -> Self {
         entries.sort_by(|(left, _), (right, _)| compare_names(left, right));
         let mut block = Vec::new();
         for (name, value) in entries {
@@ -95,7 +132,7 @@ impl ProcessEnvironment {
             block.push(0);
         }
         block.push(0);
-        Ok(Self(block))
+        Self(block)
     }
 
     pub fn block(&self) -> &[u16] {

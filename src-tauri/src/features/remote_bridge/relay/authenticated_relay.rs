@@ -340,6 +340,10 @@ impl AuthenticatedRelay {
         }
     }
 
+    pub(super) fn retirement_failed(&self) -> bool {
+        self.worker_failed || self.session.connections.is_poisoned()
+    }
+
     pub(super) fn close_until(&mut self, deadline: Instant) -> RelayClose {
         self.revoke();
         loop {
@@ -379,6 +383,38 @@ impl Drop for AuthenticatedRelay {
         if !report.complete() {
             tracing::warn!(?report, "relay cleanup incomplete");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn permanent_relay_retirement_failure_stays_owned_and_reported() {
+    use super::{project_report, require_drained_relays, ShutdownOutcome, Store};
+    let mut relay = AuthenticatedRelay::start(
+        ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: 7897,
+            protocol: ProxyProtocol::Http,
+        },
+        RelayMode::AiHttp,
+    )
+    .unwrap();
+    relay.revoke();
+    relay.worker_failed = true;
+    let mut state = Store {
+        retiring_relays: vec![relay],
+        ..Store::default()
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            require_drained_relays(&mut state).unwrap_err(),
+            "relayCleanupFailed"
+        );
+        assert_eq!(
+            project_report(&state).relay_cleanup,
+            Some(ShutdownOutcome::Failed)
+        );
+        assert_eq!(state.retiring_relays.len(), 1);
     }
 }
 

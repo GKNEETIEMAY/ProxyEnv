@@ -474,9 +474,9 @@ fn add_lane(
     cc_port: u16,
     fingerprint: &str,
 ) -> BridgeResult<()> {
-    let context = active::snapshot().map_err(|_| "activeChanged")?;
     let local = match change.capability {
         Capability::Proxy => {
+            let context = active::snapshot().map_err(|_| "activeChanged")?;
             if context.revision != change.expected_revision {
                 return Err("activeChanged".into());
             }
@@ -583,7 +583,7 @@ fn add_lane(
         Capability::Proxy => {
             state.paused_proxy = Some(endpoint);
             state.proxy_relay = Some(relay);
-            state.summary.active_proxy_revision = Some(context.revision);
+            state.summary.active_proxy_revision = Some(change.expected_revision);
         }
         Capability::Cc => {
             if let Some(proxy) = state.proxy_relay.as_ref() {

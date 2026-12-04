@@ -46,8 +46,15 @@ impl ErrorCategory {
             | "toolVerificationUnsupported"
             | "cliUnsupported"
             | "customHome" => Self::Unsupported,
-            "bridgeUnavailable" | "proxyUnavailable" | "routeUnavailable" | "relayUnavailable"
-            | "toolNotConfigured" | "ccUnavailable" | "stateUnavailable" => Self::Unavailable,
+            "bridgeUnavailable"
+            | "proxyUnavailable"
+            | "routeUnavailable"
+            | "relayUnavailable"
+            | "relayCleanupPending"
+            | "relayCleanupFailed"
+            | "toolNotConfigured"
+            | "ccUnavailable"
+            | "stateUnavailable" => Self::Unavailable,
             "remoteFailed" => Self::InvalidResponse,
             "localRouteInactive" => Self::LocalRouteInactive,
             "localCodexProfileInvalid"
