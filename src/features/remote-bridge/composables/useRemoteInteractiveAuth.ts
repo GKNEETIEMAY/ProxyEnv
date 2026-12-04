@@ -133,7 +133,9 @@ export function useRemoteInteractiveAuth({
       if (revision !== authBeginRevision) return;
       connectionPhase.value = "failed";
       readinessAnnouncementTarget.value = undefined;
-      sshCheck.value = { state: "failed", checkedAt: Date.now() };
+      if (session.operation !== "probePlatform") {
+        sshCheck.value = { state: "failed", checkedAt: Date.now() };
+      }
       busy.value = false;
       error.value = cause;
       clearAuthPoll();

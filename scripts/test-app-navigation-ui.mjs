@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { createRemoteFixturePage } from "./fixtures/remote-ui-browser.mjs";
 
 const require = createRequire(process.env.PROXYENV_LAYOUT_PLAYWRIGHT || import.meta.url);
 const { chromium } = require("playwright");
-const browser = await chromium.launch({ headless: true, ...(process.env.PROXYENV_LAYOUT_BROWSER ? { executablePath: process.env.PROXYENV_LAYOUT_BROWSER } : {}) });
+const browser = await chromium.launch({ headless: true, args: ["--no-proxy-server"], ...(process.env.PROXYENV_LAYOUT_BROWSER ? { executablePath: process.env.PROXYENV_LAYOUT_BROWSER } : {}) });
 const shots = resolve(".impeccable/review/app-navigation");
 if (process.argv.includes("--screenshots")) mkdirSync(shots, { recursive: true });
 try {
-  const page = await browser.newPage({ viewport: { width: 980, height: 800 }, reducedMotion: "reduce" });
+  const page = await createRemoteFixturePage(browser, { viewport: { width: 980, height: 800 }, reducedMotion: "reduce" });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.addInitScript(() => {
@@ -95,8 +96,8 @@ try {
   await update.click();
   assert.equal(await page.locator('.settings-tabs button').last().getAttribute('aria-current'), 'page', 'Arrow opens About');
   assert.equal(await update.locator('svg circle').count(), 1, 'Update icon has a circle around the arrow');
-  assert.match(await page.locator('.changelog-heading').innerText(), /当前版本更新日志\s+v0\.2\.1/);
-  assert.match(await page.locator('.new-version-notes summary').innerText(), /新版本说明.*v0\.2\.2/);
+  assert.match(await page.locator('.changelog-heading').innerText(), /当前版本更新日志\s+v0\.2\.2/);
+  assert.match(await page.locator('.new-version-notes summary').innerText(), /新版本说明.*v0\.2\.3/);
   assert.equal(await page.locator('.about-update-detail').evaluate(node => node === document.activeElement), true, 'Update entry moves focus to update information');
   if (process.argv.includes('--screenshots')) await page.screenshot({ path: resolve(shots, 'update-about.png') });
   assert.equal(await page.locator('.install-update-button').count(), 0, 'Manual-only update cannot install');

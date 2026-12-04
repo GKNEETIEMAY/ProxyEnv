@@ -121,6 +121,7 @@ export const remoteBackend = {
   extensionApply: (id: string) => invoke<void>("remote_bridge_extension_apply", { id, confirmed: true }),
   targets: () => invoke<RemoteTarget[]>("remote_bridge_targets"),
   probeTargetPlatform: (targetId: string) => invoke<TargetPlatformProbe>("remote_bridge_probe_target_os", { targetId }),
+  cancelProbe: (targetId: string | null = null) => invoke<void>("remote_bridge_cancel_probe", { targetId }),
   addConnection: (input:ManualConnectionInput) => invoke<RemoteTarget>("remote_bridge_add_connection", { input }),
   pickIdentityFile: (initialPath: string | null = null) => invoke<string | null>("remote_bridge_pick_identity_file", { initialPath }),
   updateConnection: (id:string, input:ManualConnectionInput) => invoke<RemoteTarget>("remote_bridge_update_connection", { id, input }),

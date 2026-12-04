@@ -241,7 +241,7 @@ test("post-auth SSH errors release the modal and stale polls cannot reopen it", 
     if (failure === "cancelledPoll") assert.equal(refreshes, 0, "Cancelled callbacks do not restore modal state");
     assert.deepEqual(auth.delays(), []);
   }
-  assert.match(source,/v-if="authPromptUnavailable \|\| connectionPhase === 'failed'"[^>]*@click="retryInteractiveAuth"/);
+  assert.match(source,/v-if="\(authPromptUnavailable \|\| connectionPhase === 'failed'\) && bridgeErrorCode\(authSession\?\.error \?\? error\) !== 'hostKeyChanged'"[^>]*@click="retryInteractiveAuth"/);
   assert.match(source,/connectionPhase === 'failed' \|\| authSession\?\.status !== 'succeeded'/);
 });
 
@@ -1158,7 +1158,8 @@ test("remote bridge resolves consumer and AI ports independently and restores en
   assert.match(bridge,/if result\.is_ok\(\) \{\s*configure_discovered_tools\(&target_id, &fingerprint, generation, ticket\)/);
   assert.doesNotMatch(bridge,/PostConnectResult::Tools|refresh_tool_configuration/,'Tool setup must wait for discovery instead of racing an outdated summary');
   assert.equal(bridge.match(/start_post_connect\(generation\);/g)?.length,2,"Initial connection and resumed transport both restore tool state through post-connect work");
-  assert.match(auth,/super::allocate_ports\(session\.target_id, true\)/);
+  assert.match(auth,/super::allocate_ports_cancellable\(\s*session\.target_id,\s*true,/);
+  assert.match(auth,/super::check_and_allocate_ports_cancellable\(\s*session\.target_id,\s*true,/);
   assert.match(state,/allocatePorts: \(targetId: string, preferDefaults = true\)/);
   assert.match(flow,/remoteBackend\.allocatePorts\(selected\.targetId, false\)/);
 });
@@ -2104,4 +2105,84 @@ test("failed Claude shared-settings replace restores the exact original",{skip:!
     assert.equal(existsSync(`${file}.proxyenv-original`),false);
     assert.equal(existsSync(`${file}.proxyenv-applied`),false);
   } finally { f.cleanup(); }
+});
+
+test("work package B: host key confirmation, backend probe cancellation, platform dispatch, and 4-locale error coverage", async () => {
+  const page = readFileSync("src/features/remote-bridge/components/RemoteBridgePage.vue", "utf8");
+  const authRs = readFileSync("src-tauri/src/features/remote_bridge/ssh/ssh_auth.rs", "utf8");
+  const sshRs = readFileSync("src-tauri/src/features/remote_bridge/ssh/mod.rs", "utf8");
+  const commandsRs = readFileSync("src-tauri/src/commands/remote_bridge.rs", "utf8");
+  const libRs = readFileSync("src-tauri/src/lib.rs", "utf8");
+
+  // B01: platform login allows unknown hostKey and sshAuth, never hostKeyChanged; retry hidden on hostKeyChanged.
+  assert.match(page, /:login-required="needsInteractiveSshAuth\(bridgeErrorCode\(probeError\)\)"/);
+  assert.match(page, /!needsInteractiveSshAuth\(bridgeErrorCode\(probeError\.value\)\)/);
+  assert.match(page, /bridgeErrorCode\(authSession\?\.error \?\? error\) !== 'hostKeyChanged'/);
+  assert.match(sshRs, /pub\(super\) fn probe_login_command[\s\S]*CommandMode::Interactive/);
+
+  // B05: backend cancel_probe command is registered and wired into useRemoteTargetPlatform.
+  assert.match(commandsRs, /pub fn remote_bridge_cancel_probe/);
+  assert.match(libRs, /commands::remote_bridge::remote_bridge_cancel_probe/);
+  assert.match(page, /useRemoteTargetPlatform\(selectedTarget, \(\) => props\.summary, remoteBackend\.probeTargetPlatform, remoteBackend\.cancelProbe\)/);
+  assert.match(authRs, /FinishingGuard::register/);
+
+  // B06: Operation::Check checks verified_platform before sending Linux shell payload.
+  assert.match(authRs, /Operation::Check =>[\s\S]*ssh::verified_platform\(&target_id, &target_fingerprint\)/);
+  assert.match(authRs, /Completion::CheckUnknownPlatform/);
+
+  // B05/B11 runtime behavior of useRemoteTargetPlatform with backend cancellation.
+  const vue = await import("vue");
+  const localeSource = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
+  const localeCompiled = ts.transpileModule(localeSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { remoteBridgeMessages, bridgeError } = await import(`data:text/javascript;base64,${Buffer.from(localeCompiled).toString("base64")}`);
+
+  const platformSource = readFileSync("src/features/remote-bridge/composables/useRemoteTargetPlatform.ts", "utf8")
+    .replace('import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";', "")
+    .replace('import { bridgeErrorCode } from "../../../shared/i18n/remote-bridge";', "")
+    .replace(/import type[^;]+;/g, "")
+    .replace("export function useRemoteTargetPlatform", "function useRemoteTargetPlatform");
+  const platformJs = ts.transpileModule(platformSource, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const { bridgeErrorCode } = await import(`data:text/javascript;base64,${Buffer.from(localeCompiled).toString("base64")}`);
+  const useRemoteTargetPlatform = new Function(
+    "computed", "onBeforeUnmount", "ref", "watch", "bridgeErrorCode",
+    `${platformJs}\nreturn useRemoteTargetPlatform;`,
+  )(vue.computed, () => {}, vue.ref, vue.watch, bridgeErrorCode);
+
+  const cancelledTargets = [];
+  let rejectProbe;
+  const target = vue.ref({ id: "win-1", available: true });
+  const state = useRemoteTargetPlatform(
+    target,
+    () => ({ target: null }),
+    () => new Promise((_, reject) => { rejectProbe = reject; }),
+    (id) => { cancelledTargets.push(id); },
+  );
+  const pendingProbe = state.checkPlatform();
+  assert.equal(state.pending.value, true);
+  state.cancelProbe();
+  assert.deepEqual(cancelledTargets, ["win-1"]);
+  assert.equal(state.pending.value, false);
+  rejectProbe({ code: "operationCancelled" });
+  await pendingProbe;
+  assert.equal(state.probeError.value, undefined, "cancelled probe must not surface an error banner");
+
+  // Switching target cancels in-flight backend probe for the previous target.
+  const pendingSecond = state.checkPlatform();
+  target.value = { id: "linux-2", available: true };
+  assert.deepEqual(cancelledTargets, ["win-1", "win-1"]);
+  rejectProbe({ code: "operationCancelled" });
+  await pendingSecond;
+
+  // B01/B03/B07: 4-locale messages for hostKey, sshAuthNotReusable, operationCancelled.
+  for (const key of ["rbAuthHostKeyUnknown", "rbAuthNotReusable", "rbOperationCancelled"]) {
+    const values = Object.values(remoteBridgeMessages).map((copy) => copy[key]);
+    assert.ok(values.every((value) => typeof value === "string" && value.trim().length > 0), `empty ${key}`);
+    assert.equal(new Set(values).size, 4, `untranslated ${key}`);
+  }
+  for (const copy of Object.values(remoteBridgeMessages)) {
+    assert.equal(bridgeError("hostKey", copy), copy.rbAuthHostKeyUnknown);
+    assert.equal(bridgeError("sshAuthNotReusable", copy), copy.rbAuthNotReusable);
+    assert.equal(bridgeError("operationCancelled", copy), copy.rbOperationCancelled);
+    assert.notEqual(bridgeError("hostKey", copy), bridgeError("hostKeyChanged", copy));
+  }
 });

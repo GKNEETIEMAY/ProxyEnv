@@ -20,6 +20,7 @@ try {
   await page.addInitScript(() => {
     window.isTauri = true;
     window.pendingPlatformProbes = [];
+    window.cancelledProbeTargets = [];
     window.probeLoginCalls = [];
     window.unexpectedBridgeCalls = [];
     window.copiedCommands = [];
@@ -38,6 +39,10 @@ try {
         if (command === "remote_bridge_summary") return structuredClone(window.fixtureSummary);
         if (command === "remote_bridge_detect_cc") return structuredClone(window.fixtureCc);
         if (command === "remote_bridge_clear_session_credential") return undefined;
+        if (command === "remote_bridge_cancel_probe") {
+          window.cancelledProbeTargets.push(args?.targetId ?? null);
+          return undefined;
+        }
         if (command === "ssh_auth_begin" && args.operation === "probePlatform" && args.request === null) {
           window.probeLoginCalls.push(args.targetId);
           return { sessionId: "readonly-login", operation: "probePlatform", status: "starting", prompt: null,
@@ -89,6 +94,7 @@ try {
   await pendingCount(1);
   assert.ok(await connect.isDisabled());
   await platform.getByRole("button", { name: "取消", exact: true }).click();
+  await page.waitForFunction(() => window.cancelledProbeTargets.length === 1);
   await complete(0, "windows", { transport: "unavailable", terminal: "unavailable" });
   await label("未知");
   assert.equal(await platform.locator(".remote-platform-windows").count(), 0);
@@ -96,11 +102,26 @@ try {
   await probe.click();
   await pendingCount(2);
   await candidate.click();
+  await page.waitForFunction(() => window.cancelledProbeTargets.length === 2);
   await complete(1, "windows", { transport: "unavailable", terminal: "unavailable" });
   await label("未知");
+
+  // Unknown host key offers interactive login/confirmation; changed host key stays strictly blocked.
   await probe.click();
   await pendingCount(3);
-  await page.evaluate(() => window.pendingPlatformProbes[2].reject({ code: "sshAuth" }));
+  await page.evaluate(() => window.pendingPlatformProbes[2].reject({ code: "hostKeyChanged" }));
+  assert.match(await platform.getByRole("alert").innerText(), /主机密钥与 known_hosts 中的记录不同/);
+  assert.equal(await platform.getByRole("button", { name: "登录 SSH 并检查平台" }).count(), 0);
+
+  await probe.click();
+  await pendingCount(4);
+  await page.evaluate(() => window.pendingPlatformProbes[3].reject({ code: "hostKey" }));
+  assert.match(await platform.getByRole("alert").innerText(), /known_hosts/);
+  assert.equal(await platform.getByRole("button", { name: "登录 SSH 并检查平台" }).count(), 1);
+
+  await probe.click();
+  await pendingCount(5);
+  await page.evaluate(() => window.pendingPlatformProbes[4].reject({ code: "sshAuth" }));
   assert.match(await platform.getByRole("alert").innerText(), /SSH 无法连接.*认证/);
   assert.equal(await platformLabel.innerText(), "未知");
 
@@ -112,8 +133,8 @@ try {
   assert.equal(await platformLabel.innerText(), "未知");
 
   await probe.click();
-  await pendingCount(4);
-  await complete(3, "windows", { transport: "unavailable", terminal: "unavailable", ai: "unavailable" });
+  await pendingCount(6);
+  await complete(5, "windows", { transport: "unavailable", terminal: "unavailable", ai: "unavailable" });
   await label("Windows");
   assert.ok(await connect.isDisabled());
   assert.equal(await page.locator(".remote-current-state.unavailable").innerText(), "当前不可用");
@@ -188,8 +209,8 @@ try {
   await page.getByRole("radio").filter({ hasText: "aliyun-dev" }).click();
   await label("未知");
   await probe.click();
-  await pendingCount(5);
-  await complete(4, "linux");
+  await pendingCount(7);
+  await complete(6, "linux");
   await label("Linux");
   assert.ok(await connect.isEnabled());
   assert.equal(await platform.locator(".remote-platform-windows").count(), 0);

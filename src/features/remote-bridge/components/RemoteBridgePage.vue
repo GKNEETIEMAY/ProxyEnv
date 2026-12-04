@@ -165,9 +165,9 @@ const selectedTarget = computed(() => targets.value.find((target) => target.id =
 const {
   platform: selectedPlatform, windowsBridge, checkPlatform, acceptLoginProbe, cancelProbe,
   pending: platformPending, probeError,
-} = useRemoteTargetPlatform(selectedTarget, () => props.summary, remoteBackend.probeTargetPlatform);
+} = useRemoteTargetPlatform(selectedTarget, () => props.summary, remoteBackend.probeTargetPlatform, remoteBackend.cancelProbe);
 async function probeWithAuth() {
-  if (busy.value || platformPending.value || bridgeErrorCode(probeError.value) !== "sshAuth") return;
+  if (busy.value || platformPending.value || !needsInteractiveSshAuth(bridgeErrorCode(probeError.value))) return;
   busy.value = true;
   try {
     await beginInteractiveAuth("probePlatform");
@@ -983,7 +983,7 @@ onBeforeUnmount(() => {
               <p v-if="!selectedTarget.available" class="notice notice-warning">{{ copy.rbMobaUnsupported }}</p>
               <RemotePlatformStatus :copy="copy" :platform="selectedPlatform" :windows-bridge="windowsBridge" :cc-detection="props.ccDetection"
                 :pending="platformPending" :error="platformError" :disabled="busy || !selectedTarget.available"
-                :login-required="bridgeErrorCode(probeError) === 'sshAuth'"
+                :login-required="needsInteractiveSshAuth(bridgeErrorCode(probeError))"
                 @probe="checkPlatform" @login="probeWithAuth" @cancel="cancelProbe" />
 
               <section v-if="!platformBlocked" class="remote-setup-panel">
@@ -1126,7 +1126,7 @@ onBeforeUnmount(() => {
       <div class="confirmation-actions">
         <button v-if="connectionPhase === 'failed' || authSession?.status !== 'succeeded'" class="secondary-action" type="button" :disabled="authSubmitting" @click="cancelInteractiveAuth">{{ connectionPhase === 'failed' || authSession?.status === 'failed' ? copy.rbClose : copy.rbAuthCancel }}</button>
         <button v-if="authDiagnosticAvailable" class="secondary-action" type="button" :aria-expanded="showAuthDiagnostic" :disabled="authSubmitting" @click="showAuthDiagnostic = !showAuthDiagnostic">{{ showAuthDiagnostic ? copy.rbAuthHideDiagnostic : copy.rbAuthOpenDiagnostic }}</button>
-        <button v-if="authPromptUnavailable || connectionPhase === 'failed'" class="primary-action" type="button" :disabled="authSubmitting" @click="retryInteractiveAuth">{{ copy.rbAuthRetry }}</button>
+        <button v-if="(authPromptUnavailable || connectionPhase === 'failed') && bridgeErrorCode(authSession?.error ?? error) !== 'hostKeyChanged'" class="primary-action" type="button" :disabled="authSubmitting" @click="retryInteractiveAuth">{{ copy.rbAuthRetry }}</button>
         <button v-if="authInteractionVisible || authSurfaceVisible" class="primary-action remote-auth-connect-action" :class="{ 'is-loading': connectionPhase === 'building' || authSubmitting || authCompleting }" type="submit" :aria-busy="connectionPhase === 'building' || authSubmitting || authCompleting" :disabled="!authCanRespond || (!authIsHostConfirmation && !authResponse) || authSubmitting"><svg v-if="connectionPhase === 'building' || authSubmitting || authCompleting" class="remote-button-spinner" aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M10 3a7 7 0 0 1 7 7"/></svg><span>{{ connectionPhase === 'building' ? copy.rbEstablishingBridge : connectionPhase === 'succeeded' ? copy.rbAuthBridgeReady : authSubmitting || authCompleting ? copy.rbAuthVerifying : authPromptCopy.action }}</span></button>
       </div>
     </form>

@@ -509,7 +509,7 @@ async function checkForUpdates(manual = true) {
   if (installPreparing.value || installer.busy || ["checking", "downloading", "installing"].includes(updateState.value)) return;
   if (reviewPreview) {
     // Explicit browser fixture only: no fetch, updater IPC, downloads or installs.
-    updateSnapshot.value = { state: "manual", version: "0.2.2", url: "https://github.com/GKNEETIEMAY/ProxyEnv/releases/tag/v0.2.2", body: "", date: "" };
+    updateSnapshot.value = { state: "manual", version: "0.2.3", url: "https://github.com/GKNEETIEMAY/ProxyEnv/releases/tag/v0.2.3", body: "", date: "" };
     updateState.value = "manual";
     return;
   }

@@ -1,19 +1,28 @@
 import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
+import { bridgeErrorCode } from "../../../shared/i18n/remote-bridge";
 import type { BridgeSummary, RemoteTarget, TargetPlatformProbe } from "../state";
 
 export function useRemoteTargetPlatform(
   target: Readonly<Ref<RemoteTarget | undefined>>,
   summary: () => BridgeSummary,
   probe: (id: string) => Promise<TargetPlatformProbe>,
+  cancelBackend?: (targetId: string | null) => Promise<void> | void,
 ) {
   const observation = ref<TargetPlatformProbe>();
   const pending = ref(false);
   const probeError = ref<unknown>();
   let revision = 0;
+  let pendingTargetId: string | null = null;
 
   function cancelProbe() {
     revision++;
+    const activeTarget = pendingTargetId;
+    pendingTargetId = null;
+    const wasPending = pending.value;
     pending.value = false;
+    if (wasPending && cancelBackend) {
+      void Promise.resolve(cancelBackend(activeTarget)).catch(() => undefined);
+    }
   }
   watch(target, () => {
     cancelProbe();
@@ -39,14 +48,18 @@ export function useRemoteTargetPlatform(
     if (!id || pending.value || !target.value?.available) return;
     const ticket = ++revision;
     pending.value = true;
+    pendingTargetId = id;
     probeError.value = undefined;
     try {
       const result = await probe(id);
       if (ticket === revision && target.value?.id === result.targetId) observation.value = result;
     } catch (cause) {
-      if (ticket === revision) probeError.value = cause;
+      if (ticket === revision && bridgeErrorCode(cause) !== "operationCancelled") probeError.value = cause;
     } finally {
-      if (ticket === revision) pending.value = false;
+      if (ticket === revision) {
+        pending.value = false;
+        pendingTargetId = null;
+      }
     }
   }
 
