@@ -401,6 +401,17 @@ pub async fn remote_bridge_set_capability(
     .await
 }
 #[tauri::command]
+pub async fn remote_bridge_migrate_proxy(
+    candidate_id: String,
+    expected_revision: u64,
+    confirmed: bool,
+) -> CommandResult<Summary> {
+    run("networkMigration", Some("proxy"), move || {
+        bridge::migrate_network_upstream(candidate_id, expected_revision, confirmed)
+    })
+    .await
+}
+#[tauri::command]
 pub async fn remote_bridge_retry_reconnect() -> CommandResult<Summary> {
     run("bridgeReconnect", Some("ssh"), bridge::retry_reconnect).await
 }

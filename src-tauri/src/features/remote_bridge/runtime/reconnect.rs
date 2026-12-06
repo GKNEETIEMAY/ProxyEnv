@@ -99,6 +99,7 @@ struct Job {
     endpoints: Vec<(u16, String, u16)>,
     bound_proxy_endpoint: Option<ProxyEndpoint>,
     bound_proxy_client_identity: Option<String>,
+    route_generation: Option<u64>,
 }
 
 // Called by the existing background monitor even when the window is hidden.
@@ -112,6 +113,7 @@ pub(super) fn tick() {
         };
         refresh(&mut state);
         if state.child.is_some()
+            || state.migration_in_flight.is_some()
             || state
                 .reconnect
                 .as_ref()
@@ -138,6 +140,10 @@ pub(super) fn tick() {
         };
         let bound_proxy_endpoint = transport.proxy.map(|endpoint| endpoint.local);
         let bound_proxy_client_identity = state.bound_proxy_client_identity.clone();
+        let route_generation = state
+            .proxy_relay
+            .as_ref()
+            .map(authenticated_relay::AuthenticatedRelay::route_generation);
         let (attempt, cancel) = state
             .reconnect
             .as_mut()
@@ -160,6 +166,7 @@ pub(super) fn tick() {
             endpoints,
             bound_proxy_endpoint,
             bound_proxy_client_identity,
+            route_generation,
         }
     };
     // No Store lock during network I/O: Disconnect can cancel this attempt.
@@ -257,6 +264,9 @@ fn validate_commit(state: &mut Store, job: &Job) -> BridgeResult<()> {
     if crate::desktop::updates::bridge_changes_busy() {
         return Err("updateInProgress".into());
     }
+    if state.migration_in_flight.is_some() {
+        return Err("migrationInProgress".into());
+    }
     require_drained_relays(state)?;
     if state.target_fingerprint.as_deref() != Some(job.fingerprint.as_str()) {
         return Err("sshConfigChanged".into());
@@ -265,6 +275,14 @@ fn validate_commit(state: &mut Store, job: &Job) -> BridgeResult<()> {
         return Err("bridgeUnavailable".into());
     }
     if state.bound_proxy_client_identity != job.bound_proxy_client_identity {
+        return Err("activeChanged".into());
+    }
+    if state
+        .proxy_relay
+        .as_ref()
+        .map(authenticated_relay::AuthenticatedRelay::route_generation)
+        != job.route_generation
+    {
         return Err("activeChanged".into());
     }
     if job.request.proxy_port.is_some() || job.bound_proxy_endpoint.is_some() {
@@ -700,7 +718,7 @@ mod tests {
             Some(attempt)
         );
 
-        // validate_commit rejects target fingerprint or request drift.
+        // validate_commit rejects target fingerprint, request, migration, or route_generation drift.
         let job = Job {
             generation: 0,
             attempt,
@@ -710,8 +728,15 @@ mod tests {
             endpoints: vec![],
             bound_proxy_endpoint: None,
             bound_proxy_client_identity: None,
+            route_generation: None,
         };
         assert!(validate_commit(&mut state, &job).is_ok());
+        state.migration_in_flight = Some(1);
+        assert_eq!(
+            validate_commit(&mut state, &job).unwrap_err(),
+            "migrationInProgress"
+        );
+        state.migration_in_flight = None;
         state.target_fingerprint = Some("fp-changed".into());
         assert_eq!(
             validate_commit(&mut state, &job).unwrap_err(),
@@ -723,6 +748,23 @@ mod tests {
             validate_commit(&mut state, &job).unwrap_err(),
             "activeChanged"
         );
+        state.bound_proxy_client_identity = None;
+        state.proxy_relay = Some(
+            authenticated_relay::AuthenticatedRelay::start(
+                ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7897,
+                    protocol: ProxyProtocol::Http,
+                },
+                authenticated_relay::RelayMode::General(ProxyProtocol::Http),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            validate_commit(&mut state, &job).unwrap_err(),
+            "activeChanged"
+        );
+        state.proxy_relay = None;
 
         // Cancelling signals the in-flight cancellation flag and invalidates the attempt.
         cancel(&mut state);
@@ -816,6 +858,7 @@ mod tests {
             endpoints: vec![],
             bound_proxy_endpoint: None,
             bound_proxy_client_identity: None,
+            route_generation: None,
         };
         assert_eq!(
             restore_transport(&job).err().as_deref(),

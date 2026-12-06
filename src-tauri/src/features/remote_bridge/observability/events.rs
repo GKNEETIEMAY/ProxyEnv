@@ -34,6 +34,7 @@ pub enum Action {
     CredentialClear,
     Enable,
     Disable,
+    Migrate,
 }
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

@@ -75,6 +75,7 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
         || state.profile_syncing.is_some()
         || state.pending.is_some()
         || state.extension_pending.is_some()
+        || state.migration_in_flight.is_some()
     {
         return Err("bridgeBusy".into());
     }

@@ -491,6 +491,52 @@ pub fn refresh_and_verify() -> Result<ActiveProxyContext> {
     verified_snapshot()
 }
 
+/// Runs a live proxy discovery outside the Store lock and returns both the verified
+/// active context and the freshly observed candidate list.
+pub fn refresh_and_verify_with_candidates() -> Result<(ActiveProxyContext, Vec<ProxyCandidate>)> {
+    refresh_store()?;
+    with_snapshot(|store| {
+        if store.observation_freshness != ObservationFreshness::Current {
+            return Err(ProxyEnvError::Detection(
+                "active proxy observation is stale or last scan failed".into(),
+            ));
+        }
+        Ok((store.context.clone(), store.candidates.clone()))
+    })
+}
+
+/// Selects a verified candidate in `ActiveProxyStore` memory without modifying
+/// any local OS environment variables (DR04: remote Relay migration is decoupled
+/// from local environment configuration).
+pub fn select_candidate_in_memory(
+    candidate_id: &str,
+    expected_revision: u64,
+) -> Result<ActiveProxyContext> {
+    with_snapshot(|store| {
+        if store.observation_freshness != ObservationFreshness::Current {
+            return Err(ProxyEnvError::Detection(
+                "active proxy observation is stale or last scan failed".into(),
+            ));
+        }
+        if store.context.revision != expected_revision {
+            return Err(ProxyEnvError::ActiveProxyChanged);
+        }
+        if store.context.selected_candidate_id.as_deref() == Some(candidate_id)
+            && store.context.available
+        {
+            return Ok(store.context.clone());
+        }
+        let candidate = store
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == candidate_id && usable(candidate))
+            .cloned()
+            .ok_or(ProxyEnvError::ActiveProxyMissing)?;
+        store.select(candidate, SelectionSource::User);
+        Ok(store.context.clone())
+    })
+}
+
 pub fn snapshot_status(selected: &[ProxyVariable]) -> Result<ProxyEnvironmentStatus> {
     with_snapshot(|store| store.status(selected))
 }

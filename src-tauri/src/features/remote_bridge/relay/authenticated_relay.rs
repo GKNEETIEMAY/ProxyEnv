@@ -30,7 +30,6 @@ pub(super) enum RelayMode {
 /// Checks whether migrating an active network lane from `active` protocol to
 /// `candidate` protocol is safe without changing the remote endpoint or
 /// rewriting running remote process environment variables (DR05).
-#[allow(dead_code)]
 pub(super) fn protocols_compatible_for_hot_migration(
     active: ProxyProtocol,
     candidate: ProxyProtocol,
@@ -49,7 +48,6 @@ pub(super) fn protocols_compatible_for_hot_migration(
 
 /// Indivisible, generation-bound upstream routing snapshot published atomically
 /// by an authorized migration transaction (DR01 + DR02).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RouteBinding {
     pub route_generation: u64,
@@ -59,7 +57,6 @@ pub(super) struct RouteBinding {
     pub active_proxy_revision: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RouteDrainReport {
     pub staged_generation: u64,
@@ -68,7 +65,6 @@ pub(super) struct RouteDrainReport {
     pub timed_out: bool,
 }
 
-#[allow(dead_code)]
 impl RouteDrainReport {
     pub(super) fn complete(self) -> bool {
         self.pending_connections == 0 && !self.timed_out
@@ -387,6 +383,27 @@ impl RelayClose {
     }
 }
 
+/// Lock-free-to-Store migration handle allowing old-generation drain outside
+/// `remote_bridge::Store` lock while preserving the single `Session` mutex
+/// linearization point for generation transitions.
+#[derive(Clone)]
+pub(crate) struct RouteMigrationHandle {
+    session: Arc<Session>,
+}
+
+impl RouteMigrationHandle {
+    pub(crate) fn begin_route_migration(
+        &self,
+        deadline: Instant,
+    ) -> BridgeResult<RouteDrainReport> {
+        self.session.begin_route_migration(deadline)
+    }
+
+    pub(crate) fn abort_route_migration_and_pause(&self) {
+        self.session.set_enabled(false);
+    }
+}
+
 /// Lock-free revocation handle for independent hard-deadline watchdogs.
 #[derive(Clone)]
 pub(crate) struct RelayRevoker {
@@ -672,7 +689,13 @@ impl AuthenticatedRelay {
     /// closes the old route generation entrance, aborts & shuts down all
     /// old-generation connections without closing the stable ingress listener,
     /// and waits up to `deadline` for them to untrack.
-    #[allow(dead_code)]
+    pub(super) fn migration_handle(&self) -> RouteMigrationHandle {
+        RouteMigrationHandle {
+            session: Arc::clone(&self.session),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn begin_route_migration(
         &self,
         deadline: Instant,
@@ -685,7 +708,6 @@ impl AuthenticatedRelay {
     /// linearization mutex, advancing `route_generation` and re-opening ingress
     /// ONLY if the relay is unrevoked, matches `expected_staged_generation`,
     /// and has zero remaining old-generation connections.
-    #[allow(dead_code)]
     pub(super) fn commit_route_migration(
         &self,
         expected_staged_generation: u64,
@@ -703,17 +725,16 @@ impl AuthenticatedRelay {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn abort_route_migration_and_pause(&self) {
         self.session.set_enabled(false);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn current_binding(&self) -> BridgeResult<RouteBinding> {
         self.session.current_binding()
     }
 
-    #[allow(dead_code)]
     pub(super) fn route_generation(&self) -> u64 {
         self.session
             .current_binding()

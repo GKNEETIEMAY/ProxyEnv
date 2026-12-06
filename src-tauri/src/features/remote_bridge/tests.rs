@@ -1477,3 +1477,467 @@ fn remote_proxy_in_use_guard_is_conservative_for_paused_connecting_reconnecting_
     let _held = store().lock().unwrap();
     assert!(has_active_proxy_bridge());
 }
+
+#[test]
+fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation() {
+    use super::{
+        authenticated_relay::{AuthenticatedRelay, RelayMode},
+        migrate_network_upstream_with, reconcile_proxy_relay_state, Endpoint,
+        NetworkMigrationState, RemoteTarget, RemoteTargetCompatibility, RemoteTargetSource,
+        Request, SshAuthMethod, StateStore, Status,
+    };
+    use crate::features::proxy::{
+        active, Confidence, ProxyCandidate, ProxyEndpoint, ProxyEndpointInspection, ProxyProtocol,
+    };
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    fn spawn_http_echo_upstream(tag: &'static str) -> (u16, Arc<AtomicU64>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&hits);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 1024];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = format!("tag={tag}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (port, hits)
+    }
+
+    fn http_get_through(port: u16) -> String {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    fn make_candidate(
+        id: &str,
+        name: &str,
+        port: u16,
+        protocol: ProxyProtocol,
+        identity: Option<&str>,
+    ) -> ProxyCandidate {
+        ProxyCandidate {
+            id: id.into(),
+            client_name: Some(name.into()),
+            icon_key: None,
+            client_identity: identity.map(String::from),
+            instance_id: Some(format!("inst-{id}")),
+            process_name: Some(name.into()),
+            pid: Some(1000 + u32::from(port % 100)),
+            host: "127.0.0.1".into(),
+            port,
+            protocol,
+            listening: true,
+            source: Vec::new(),
+            confidence: Confidence::High,
+        }
+    }
+
+    let (port_a, hits_a) = spawn_http_echo_upstream("clash");
+    let (port_b, hits_b) = spawn_http_echo_upstream("v2rayn");
+    let (port_c, hits_c) = spawn_http_echo_upstream("v2rayn-port2");
+    let (ai_port, _ai_hits) = spawn_http_echo_upstream("ai");
+
+    let ep_a = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: port_a,
+        protocol: ProxyProtocol::Http,
+    };
+    let ai_ep = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: ai_port,
+        protocol: ProxyProtocol::Http,
+    };
+    let proxy_relay =
+        AuthenticatedRelay::start(ep_a.clone(), RelayMode::General(ProxyProtocol::Http)).unwrap();
+    let ai_relay = AuthenticatedRelay::start(ai_ep.clone(), RelayMode::AiHttp).unwrap();
+    let stable_relay_port = proxy_relay.port();
+    let stable_ai_port = ai_relay.port();
+    let stable_ai_token = ai_relay.token();
+
+    // Baseline traffic goes to Clash Verge upstream A
+    assert!(http_get_through(stable_relay_port).ends_with("tag=clash"));
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+    let isolated = StateStore::default();
+    {
+        let mut state = isolated.lock().unwrap();
+        state.connection_generation = 42;
+        state.child = Some(Box::new(DiscoveryTransport));
+        state.target_fingerprint = Some("fp-linux-01".into());
+        state.bound_proxy_client_identity = Some("client:clash-verge:1111".into());
+        state.proxy_status = Status::Connected;
+        state.cc_status = Status::Connected;
+        state.summary.status = Status::Connected;
+        state.summary.proxy_status = Some(Status::Connected);
+        state.summary.cc_status = Some(Status::Connected);
+        state.summary.active_proxy_revision = Some(10);
+        state.summary.route_generation = Some(proxy_relay.route_generation());
+        state.summary.target = Some(RemoteTarget {
+            id: "manual|linux-dev".into(),
+            display_name: "Linux Dev".into(),
+            source: RemoteTargetSource::Manual,
+            source_label: "Manual".into(),
+            config_path: String::new(),
+            ssh_alias: None,
+            host: Some("10.0.0.50".into()),
+            user: Some("dev".into()),
+            port: Some(22),
+            identity_file: None,
+            authentication_method: SshAuthMethod::IdentityFile,
+            available: true,
+            compatibility: RemoteTargetCompatibility::Compatible,
+            unavailable_reason: None,
+            can_open_vscode: false,
+            can_open_mobaxterm: false,
+        });
+        state.summary.proxy = Some(Endpoint {
+            local: ep_a.clone(),
+            remote_port: 17897,
+        });
+        state.summary.cc = Some(Endpoint {
+            local: ai_ep.clone(),
+            remote_port: 15721,
+        });
+        state.last_request = Some(Request {
+            target_id: "manual|linux-dev".into(),
+            proxy_port: Some(17897),
+            cc_port: Some(15721),
+            cc_local_port: ai_port,
+            expected_revision: 10,
+        });
+        state.proxy_relay = Some(proxy_relay);
+        state.ai_relay = Some(ai_relay);
+    }
+
+    let v2ray_cand = make_candidate(
+        "cand-v2rayn",
+        "v2rayN",
+        port_b,
+        ProxyProtocol::Http,
+        Some("client:v2rayn:2222"),
+    );
+
+    // DR-T07 / DR-T09: Switching local proxy to v2rayN must NOT auto-takeover; it pauses
+    // proxy_relay, leaves ai_relay enabled, and surfaces network_migration_candidate.
+    {
+        let mut state = isolated.lock().unwrap();
+        let obs = active::ProxyObservation {
+            context: active::ActiveProxyContext {
+                selected_candidate_id: Some(v2ray_cand.id.clone()),
+                candidate: Some(v2ray_cand.clone()),
+                selection_source: active::SelectionSource::User,
+                available: true,
+                revision: 11,
+                recovery_candidate: None,
+                recovery_reason: None,
+            },
+            freshness: active::ObservationFreshness::Current,
+        };
+        reconcile_proxy_relay_state(&mut state, Some(&obs), true);
+        assert_eq!(state.proxy_status, Status::Stale);
+        assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+        assert!(state.ai_relay.as_ref().unwrap().is_enabled());
+        let mig = state
+            .summary
+            .network_migration_candidate
+            .as_ref()
+            .expect("migration candidate surfaced");
+        assert_eq!(mig.candidate_id, "cand-v2rayn");
+        assert!(mig.protocol_compatible);
+        assert!(!mig.same_client_identity);
+        assert_eq!(mig.revision, 11);
+    }
+
+    // Confirmed flag is mandatory
+    assert_eq!(
+        migrate_network_upstream_with(
+            &isolated,
+            "cand-v2rayn".into(),
+            11,
+            false,
+            Duration::from_secs(2),
+            || unreachable!(),
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err(),
+        "confirmationRequired"
+    );
+
+    // DR-T10: Stale revision rejected cleanly
+    let v2ray_ctx = active::ActiveProxyContext {
+        selected_candidate_id: Some(v2ray_cand.id.clone()),
+        candidate: Some(v2ray_cand.clone()),
+        selection_source: active::SelectionSource::User,
+        available: true,
+        revision: 11,
+        recovery_candidate: None,
+        recovery_reason: None,
+    };
+    assert_eq!(
+        migrate_network_upstream_with(
+            &isolated,
+            "cand-v2rayn".into(),
+            999,
+            true,
+            Duration::from_secs(2),
+            || Ok((v2ray_ctx.clone(), vec![v2ray_cand.clone()])),
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+            |_| Ok("fp-linux-01".into()),
+        )
+        .unwrap_err(),
+        "activeChanged"
+    );
+
+    // DR-T08: Incompatible protocol (Http -> Socks5) rejected pre-drain
+    let socks_cand = make_candidate(
+        "cand-socks",
+        "SocksClient",
+        port_b,
+        ProxyProtocol::Socks5,
+        Some("client:socks:3333"),
+    );
+    assert_eq!(
+        migrate_network_upstream_with(
+            &isolated,
+            "cand-socks".into(),
+            11,
+            true,
+            Duration::from_secs(2),
+            || Ok((v2ray_ctx.clone(), vec![socks_cand.clone()])),
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+            |_| Ok("fp-linux-01".into()),
+        )
+        .unwrap_err(),
+        "proxyProtocolIncompatible"
+    );
+
+    // DR-T08: Fake Mixed label whose live probe detects Socks5 while bound is Http -> rejected!
+    let fake_mixed = make_candidate(
+        "cand-fake-mixed",
+        "FakeMixed",
+        port_b,
+        ProxyProtocol::Mixed,
+        Some("client:fake:4444"),
+    );
+    assert_eq!(
+        migrate_network_upstream_with(
+            &isolated,
+            "cand-fake-mixed".into(),
+            11,
+            true,
+            Duration::from_secs(2),
+            || Ok((v2ray_ctx.clone(), vec![fake_mixed.clone()])),
+            |_| {
+                Ok(ProxyEndpointInspection {
+                    listening: true,
+                    detected_protocol: ProxyProtocol::Socks5,
+                    protocol_matches: false,
+                })
+            },
+            |_, _| unreachable!(),
+            |_| Ok("fp-linux-01".into()),
+        )
+        .unwrap_err(),
+        "proxyProtocolIncompatible"
+    );
+
+    // DR-T13: Single-flight blocks overlapping migration attempt
+    {
+        isolated.lock().unwrap().migration_in_flight = Some(777);
+    }
+    assert_eq!(
+        migrate_network_upstream_with(
+            &isolated,
+            "cand-v2rayn".into(),
+            11,
+            true,
+            Duration::from_secs(2),
+            || unreachable!(),
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err(),
+        "migrationInProgress"
+    );
+    {
+        isolated.lock().unwrap().migration_in_flight = None;
+    }
+
+    // DR-T07 / DR-T18 / DR-T20 / DR-T21: Confirmed hot switch Clash Verge -> v2rayN
+    let migrated = migrate_network_upstream_with(
+        &isolated,
+        "cand-v2rayn".into(),
+        11,
+        true,
+        Duration::from_secs(2),
+        || Ok((v2ray_ctx.clone(), vec![v2ray_cand.clone()])),
+        |_| {
+            Ok(ProxyEndpointInspection {
+                listening: true,
+                detected_protocol: ProxyProtocol::Http,
+                protocol_matches: true,
+            })
+        },
+        |_, _| Ok(v2ray_ctx.clone()),
+        |_| Ok("fp-linux-01".into()),
+    )
+    .expect("Clash Verge -> v2rayN hot switch succeeds");
+
+    assert_eq!(migrated.proxy.as_ref().unwrap().remote_port, 17897);
+    assert_eq!(migrated.proxy.as_ref().unwrap().local.port, port_b);
+    assert_eq!(migrated.active_proxy_revision, Some(11));
+    assert!(migrated.route_generation.unwrap() > 1);
+    assert_eq!(
+        migrated.network_migration_state,
+        Some(NetworkMigrationState::Idle)
+    );
+    assert!(migrated.network_migration_candidate.is_none());
+    {
+        let state = isolated.lock().unwrap();
+        // Stable local Relay port, SSH transport, and independent AI lane remain UNCHANGED!
+        assert_eq!(
+            state.proxy_relay.as_ref().unwrap().port(),
+            stable_relay_port
+        );
+        assert_eq!(state.ai_relay.as_ref().unwrap().port(), stable_ai_port);
+        assert_eq!(*state.ai_relay.as_ref().unwrap().token(), *stable_ai_token);
+        assert_eq!(state.cc_status, Status::Connected);
+        assert_eq!(state.last_request.as_ref().unwrap().expected_revision, 11);
+        assert_eq!(
+            state.bound_proxy_client_identity.as_deref(),
+            Some("client:v2rayn:2222")
+        );
+    }
+    // Live HTTP request over the EXACT SAME Relay port now hits v2rayN (B), zero hits on Clash (A)!
+    assert!(http_get_through(stable_relay_port).ends_with("tag=v2rayn"));
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+    // DR-T06: Same client port change (v2rayN port_b -> port_c) keeps Relay port & remote_port stable
+    let v2ray_port2 = make_candidate(
+        "cand-v2rayn-p2",
+        "v2rayN",
+        port_c,
+        ProxyProtocol::Http,
+        Some("client:v2rayn:2222"),
+    );
+    let v2ray_p2_ctx = active::ActiveProxyContext {
+        selected_candidate_id: Some(v2ray_port2.id.clone()),
+        candidate: Some(v2ray_port2.clone()),
+        selection_source: active::SelectionSource::User,
+        available: true,
+        revision: 12,
+        recovery_candidate: None,
+        recovery_reason: None,
+    };
+    let migrated2 = migrate_network_upstream_with(
+        &isolated,
+        "cand-v2rayn-p2".into(),
+        12,
+        true,
+        Duration::from_secs(2),
+        || Ok((v2ray_p2_ctx.clone(), vec![v2ray_port2.clone()])),
+        |_| {
+            Ok(ProxyEndpointInspection {
+                listening: true,
+                detected_protocol: ProxyProtocol::Http,
+                protocol_matches: true,
+            })
+        },
+        |_, _| Ok(v2ray_p2_ctx.clone()),
+        |_| Ok("fp-linux-01".into()),
+    )
+    .expect("same-client port migration succeeds");
+    assert_eq!(migrated2.proxy.as_ref().unwrap().remote_port, 17897);
+    assert_eq!(migrated2.proxy.as_ref().unwrap().local.port, port_c);
+    assert!(http_get_through(stable_relay_port).ends_with("tag=v2rayn-port2"));
+    assert_eq!(hits_c.load(Ordering::SeqCst), 1);
+
+    // DR-T14: Generation change (disconnect/switch device) mid-migration cancels stale attempt
+    assert_eq!(
+        migrate_network_upstream_with(
+            &isolated,
+            "cand-v2rayn".into(),
+            12,
+            true,
+            Duration::from_secs(2),
+            || {
+                // Simulate disconnect / generation bump while discovery runs outside Store lock!
+                isolated.lock().unwrap().connection_generation += 1;
+                Ok((v2ray_p2_ctx.clone(), vec![v2ray_cand.clone()]))
+            },
+            |_| {
+                Ok(ProxyEndpointInspection {
+                    listening: true,
+                    detected_protocol: ProxyProtocol::Http,
+                    protocol_matches: true,
+                })
+            },
+            |_, _| Ok(v2ray_ctx.clone()),
+            |_| Ok("fp-linux-01".into()),
+        )
+        .unwrap_err(),
+        "operationCancelled"
+    );
+
+    // DR-T18: AI-only session rejects network migration cleanly
+    let ai_only = StateStore::default();
+    {
+        let mut s = ai_only.lock().unwrap();
+        s.child = Some(Box::new(DiscoveryTransport));
+        s.summary.proxy = None;
+        s.summary.cc = Some(Endpoint {
+            local: ai_ep,
+            remote_port: 15721,
+        });
+    }
+    assert_eq!(
+        migrate_network_upstream_with(
+            &ai_only,
+            "cand-v2rayn".into(),
+            11,
+            true,
+            Duration::from_secs(2),
+            || unreachable!(),
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err(),
+        "bridgeUnavailable"
+    );
+}

@@ -135,6 +135,29 @@ pub struct Endpoint {
     pub local: ProxyEndpoint,
     pub remote_port: u16,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NetworkMigrationState {
+    #[default]
+    Idle,
+    Switching,
+    Paused,
+    CleanupIncomplete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkMigrationCandidate {
+    pub candidate_id: String,
+    pub client_name: String,
+    pub host: String,
+    pub port: u16,
+    pub protocol: ProxyProtocol,
+    pub protocol_compatible: bool,
+    pub same_client_identity: bool,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
@@ -146,6 +169,12 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_bridge: Option<WindowsBridgeView>,
     pub proxy: Option<Endpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_migration_state: Option<NetworkMigrationState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_migration_candidate: Option<NetworkMigrationCandidate>,
     pub runtime_expected_proxy_port: Option<u16>,
     pub runtime_proxy_match: RuntimeProxyMatch,
     pub cc: Option<Endpoint>,
@@ -352,6 +381,9 @@ struct Store {
     additional_tunnels: Vec<Box<dyn ssh::ManagedSsh>>,
     paused_proxy: Option<Endpoint>,
     bound_proxy_client_identity: Option<String>,
+    migration_in_flight: Option<u64>,
+    next_migration_ticket: u64,
+    network_migration_state: NetworkMigrationState,
     paused_cc: Option<Endpoint>,
     paused_tools: Vec<tool_adapter::RemoteToolId>,
     capability_vscode_managed: bool,
@@ -396,6 +428,9 @@ impl Default for Store {
             additional_tunnels: Vec::new(),
             paused_proxy: None,
             bound_proxy_client_identity: None,
+            migration_in_flight: None,
+            next_migration_ticket: 0,
+            network_migration_state: NetworkMigrationState::Idle,
             paused_cc: None,
             paused_tools: Vec::new(),
             capability_vscode_managed: false,
@@ -538,6 +573,7 @@ pub(crate) fn update_activity() -> BridgeResult<crate::desktop::updates::Activit
         || state.summary.post_connect_status == PostConnectStatus::Preparing
         || state.summary.status == Status::Connecting
         || state.connect_cancel.is_some()
+        || state.migration_in_flight.is_some()
         || state.reconnect.is_some()
     {
         return Err("updateBusy".into());
@@ -622,6 +658,7 @@ fn store_uses_local_proxy(state: &Store) -> bool {
         || state.paused_proxy.is_some()
         || state.interactive_connect.is_some()
         || state.connect_cancel.is_some()
+        || state.migration_in_flight.is_some()
         || state.summary.status == Status::Connecting
         || (state
             .last_request
@@ -691,6 +728,51 @@ pub(super) fn verify_bound_proxy_context(
     verify_bound_proxy_observation(&obs, expected_revision, bound_endpoint, bound_identity)
 }
 
+fn compute_migration_candidate(
+    bound: &Endpoint,
+    bound_identity: Option<&str>,
+    ctx: &active::ActiveProxyContext,
+) -> Option<NetworkMigrationCandidate> {
+    let bound_identity = bound_identity.filter(|id| !id.is_empty());
+    // Prefer the explicitly selected live candidate if it differs from the bound
+    // upstream (e.g. user switched Clash Verge -> v2rayN), otherwise surface a
+    // unique recovery candidate (e.g. same client changed listening port).
+    let candidate = ctx
+        .available_candidate()
+        .filter(|c| c.protocol != ProxyProtocol::Unknown)
+        .or_else(|| {
+            ctx.recovery_candidate
+                .as_ref()
+                .filter(|c| c.listening && c.protocol != ProxyProtocol::Unknown)
+        })?;
+    let endpoint = active::endpoint(candidate);
+    let candidate_identity = candidate
+        .client_identity
+        .as_deref()
+        .filter(|id| !id.is_empty());
+    let same_endpoint = endpoint == bound.local;
+    let same_client_identity = bound_identity.is_some() && candidate_identity == bound_identity;
+    if same_endpoint && same_client_identity {
+        return None;
+    }
+    Some(NetworkMigrationCandidate {
+        candidate_id: candidate.id.clone(),
+        client_name: candidate
+            .client_name
+            .clone()
+            .unwrap_or_else(|| "Local proxy".into()),
+        host: candidate.host.clone(),
+        port: candidate.port,
+        protocol: candidate.protocol,
+        protocol_compatible: authenticated_relay::protocols_compatible_for_hot_migration(
+            bound.local.protocol,
+            candidate.protocol,
+        ),
+        same_client_identity,
+        revision: ctx.revision,
+    })
+}
+
 fn reconcile_proxy_relay_state(
     state: &mut Store,
     current: Option<&active::ProxyObservation>,
@@ -699,39 +781,62 @@ fn reconcile_proxy_relay_state(
     let current_ctx = current
         .filter(|obs| obs.is_current())
         .map(|obs| &obs.context);
-    if let (Some(bound), Some(bound_identity), Some(ctx)) = (
-        state.summary.proxy.as_ref(),
-        state
-            .bound_proxy_client_identity
-            .as_deref()
-            .filter(|id| !id.is_empty()),
-        current_ctx,
-    ) {
-        let same_authorized_upstream = ctx.available
-            && ctx.candidate.as_ref().is_some_and(|candidate| {
-                active::endpoint(candidate) == bound.local
-                    && candidate.client_identity.as_deref() == Some(bound_identity)
-            });
-        if proxy_available
-            && state.paused_proxy.is_none()
-            && same_authorized_upstream
-            && state.summary.active_proxy_revision != Some(ctx.revision)
-        {
-            state.summary.active_proxy_revision = Some(ctx.revision);
-            if let Some(request) = state.last_request.as_mut() {
-                request.expected_revision = ctx.revision;
+    if state.migration_in_flight.is_none() {
+        if let (Some(bound), Some(bound_identity), Some(ctx)) = (
+            state.summary.proxy.as_ref(),
+            state
+                .bound_proxy_client_identity
+                .as_deref()
+                .filter(|id| !id.is_empty()),
+            current_ctx,
+        ) {
+            let same_authorized_upstream = ctx.available
+                && ctx.candidate.as_ref().is_some_and(|candidate| {
+                    active::endpoint(candidate) == bound.local
+                        && candidate.client_identity.as_deref() == Some(bound_identity)
+                });
+            if proxy_available
+                && state.paused_proxy.is_none()
+                && same_authorized_upstream
+                && state.summary.active_proxy_revision != Some(ctx.revision)
+            {
+                state.summary.active_proxy_revision = Some(ctx.revision);
+                if let Some(request) = state.last_request.as_mut() {
+                    request.expected_revision = ctx.revision;
+                }
             }
         }
     }
 
     state.proxy_status = observed_status(&state.summary, current_ctx, proxy_available);
-
-    if state.summary.proxy.is_some() {
-        if let Some(relay) = state.proxy_relay.as_ref() {
-            relay.set_enabled(
-                state.proxy_status == Status::Connected && state.paused_proxy.is_none(),
-            );
+    state.summary.route_generation = state
+        .proxy_relay
+        .as_ref()
+        .map(authenticated_relay::AuthenticatedRelay::route_generation);
+    state.summary.network_migration_candidate = match (state.summary.proxy.as_ref(), current_ctx) {
+        (Some(bound), Some(ctx)) => {
+            compute_migration_candidate(bound, state.bound_proxy_client_identity.as_deref(), ctx)
         }
+        _ => None,
+    };
+
+    if state.migration_in_flight.is_some() {
+        state.summary.network_migration_state = Some(NetworkMigrationState::Switching);
+    } else if state.network_migration_state == NetworkMigrationState::CleanupIncomplete {
+        state.summary.network_migration_state = Some(NetworkMigrationState::CleanupIncomplete);
+    } else if state.summary.proxy.is_some() {
+        let lane_active = state.proxy_status == Status::Connected && state.paused_proxy.is_none();
+        state.network_migration_state = if lane_active {
+            NetworkMigrationState::Idle
+        } else {
+            NetworkMigrationState::Paused
+        };
+        state.summary.network_migration_state = Some(state.network_migration_state);
+        if let Some(relay) = state.proxy_relay.as_ref() {
+            relay.set_enabled(lane_active);
+        }
+    } else {
+        state.summary.network_migration_state = None;
     }
 }
 
@@ -885,8 +990,11 @@ fn refresh(state: &mut Store) {
                         })
                 })
         });
+        let migration_active = state.migration_in_flight.is_some();
         let session_running = state.windows_session.as_mut().is_some_and(|session| {
-            session.set_relay_enabled(bound_proxy_ok);
+            if !migration_active {
+                session.set_relay_enabled(bound_proxy_ok);
+            }
             session.poll_health()
         });
         if !session_running {
@@ -938,11 +1046,34 @@ fn refresh(state: &mut Store) {
             );
         } else if let Some(session) = state.windows_session.as_ref() {
             state.summary.windows_bridge = Some(session.view());
+            state.summary.route_generation = Some(session.current_route_generation());
+            state.summary.network_migration_candidate =
+                match (state.summary.proxy.as_ref(), current_ctx) {
+                    (Some(bound), Some(ctx)) => compute_migration_candidate(
+                        bound,
+                        state.bound_proxy_client_identity.as_deref(),
+                        ctx,
+                    ),
+                    _ => None,
+                };
             state.proxy_status = if bound_proxy_ok {
                 Status::Connected
             } else {
                 observed_status(&state.summary, current_ctx, false)
             };
+            if migration_active {
+                state.summary.network_migration_state = Some(NetworkMigrationState::Switching);
+            } else if state.network_migration_state == NetworkMigrationState::CleanupIncomplete {
+                state.summary.network_migration_state =
+                    Some(NetworkMigrationState::CleanupIncomplete);
+            } else {
+                state.network_migration_state = if bound_proxy_ok {
+                    NetworkMigrationState::Idle
+                } else {
+                    NetworkMigrationState::Paused
+                };
+                state.summary.network_migration_state = Some(state.network_migration_state);
+            }
             state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| state.proxy_status);
             state.summary.status = state.proxy_status;
         }
@@ -2825,6 +2956,13 @@ pub(super) fn complete_interactive_connect(
         summary.timings.push(timing("bridge.total", started, true));
     }
     state.bound_proxy_client_identity = bound_proxy_client_identity;
+    summary.route_generation = proxy_relay
+        .as_ref()
+        .map(authenticated_relay::AuthenticatedRelay::route_generation);
+    summary.network_migration_state = summary.proxy.as_ref().map(|_| NetworkMigrationState::Idle);
+    summary.network_migration_candidate = None;
+    state.network_migration_state = NetworkMigrationState::Idle;
+    state.migration_in_flight = None;
     state.summary = summary;
     state.last_request = Some(request);
     state.proxy_status = Status::Connected;
@@ -3166,7 +3304,16 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                 Err(code)
             } else {
                 state.bound_proxy_client_identity = bound_proxy_client_identity;
-                state.summary = *summary;
+                let mut summary = *summary;
+                summary.route_generation = proxy_relay
+                    .as_ref()
+                    .map(authenticated_relay::AuthenticatedRelay::route_generation);
+                summary.network_migration_state =
+                    summary.proxy.as_ref().map(|_| NetworkMigrationState::Idle);
+                summary.network_migration_candidate = None;
+                state.network_migration_state = NetworkMigrationState::Idle;
+                state.migration_in_flight = None;
+                state.summary = summary;
                 state.last_request = Some(request.clone());
                 state.proxy_status = Status::Connected;
                 state.cc_status = Status::Connected;
@@ -3194,6 +3341,11 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                 match staged.activate() {
                     Ok(owner) => {
                         summary.windows_bridge = Some(owner.view());
+                        summary.route_generation = Some(owner.current_route_generation());
+                        summary.network_migration_state = Some(NetworkMigrationState::Idle);
+                        summary.network_migration_candidate = None;
+                        state.network_migration_state = NetworkMigrationState::Idle;
+                        state.migration_in_flight = None;
                         state.bound_proxy_client_identity = bound_proxy_client_identity;
                         state.summary = *summary;
                         state.last_request = Some(request.clone());
@@ -3302,6 +3454,11 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     state.additional_tunnels.clear();
     state.paused_proxy = None;
     state.bound_proxy_client_identity = None;
+    state.migration_in_flight = None;
+    state.network_migration_state = NetworkMigrationState::Idle;
+    state.summary.route_generation = None;
+    state.summary.network_migration_state = None;
+    state.summary.network_migration_candidate = None;
     state.paused_cc = None;
     state.paused_tools.clear();
     state.capability_vscode_managed = false;
@@ -3343,8 +3500,442 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     Ok(exposed_state_summary(&state))
 }
 
+/// Controlled dynamic upstream migration for the active general-proxy lane
+/// (DR01–DR10). Keeps the existing SSH transport, remote loopback port,
+/// local Relay ingress port, managed terminals, and independent AI lane intact
+/// while draining old-generation connections and atomically publishing the
+/// freshly verified next upstream.
+pub fn migrate_network_upstream(
+    candidate_id: String,
+    expected_revision: u64,
+    confirmed: bool,
+) -> BridgeResult<Summary> {
+    migrate_network_upstream_with(
+        store(),
+        candidate_id,
+        expected_revision,
+        confirmed,
+        authenticated_relay::SHUTDOWN_BUDGET,
+        || active::refresh_and_verify_with_candidates().map_err(|_| "proxyUnavailable".to_owned()),
+        |endpoint| {
+            super::proxy::inspect_endpoint(endpoint).map_err(|_| "proxyUnavailable".to_owned())
+        },
+        |id, rev| {
+            active::select_candidate_in_memory(id, rev).map_err(|error| match error {
+                crate::error::ProxyEnvError::ActiveProxyChanged => "activeChanged".to_owned(),
+                _ => "proxyUnavailable".to_owned(),
+            })
+        },
+        ssh::fingerprint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn migrate_network_upstream_with<FDiscover, FInspect, FSelect, FFingerprint>(
+    state_store: &StateStore,
+    candidate_id: String,
+    expected_revision: u64,
+    confirmed: bool,
+    drain_budget: Duration,
+    discover_fresh: FDiscover,
+    inspect_probe: FInspect,
+    select_in_memory: FSelect,
+    check_fingerprint: FFingerprint,
+) -> BridgeResult<Summary>
+where
+    FDiscover: FnOnce() -> BridgeResult<(
+        active::ActiveProxyContext,
+        Vec<super::proxy::ProxyCandidate>,
+    )>,
+    FInspect: FnOnce(&ProxyEndpoint) -> BridgeResult<super::proxy::ProxyEndpointInspection>,
+    FSelect: FnOnce(&str, u64) -> BridgeResult<active::ActiveProxyContext>,
+    FFingerprint: FnOnce(&str) -> BridgeResult<String>,
+{
+    if !confirmed {
+        return Err("confirmationRequired".into());
+    }
+    if is_stopping() {
+        return Err("bridgeUnavailable".into());
+    }
+    let _operation = crate::desktop::updates::bridge_operation()?;
+    let started = Instant::now();
+
+    // Phase 1: Short Store lock to validate active session & claim single-flight slot.
+    let (
+        generation,
+        ticket,
+        bound_endpoint,
+        bound_remote_port,
+        target_id,
+        target_fingerprint,
+        is_windows,
+        migration_handle,
+    ) = {
+        let mut state = state_store.lock()?;
+        if state.migration_in_flight.is_some() {
+            return Err("migrationInProgress".into());
+        }
+        if state.reconnect.is_some() {
+            return Err("reconnectInProgress".into());
+        }
+        if state.connect_cancel.is_some() || state.interactive_connect.is_some() {
+            return Err("bridgeUnavailable".into());
+        }
+        let bound = state.summary.proxy.clone().ok_or("bridgeUnavailable")?;
+        let target_id = state
+            .summary
+            .target
+            .as_ref()
+            .map(|target| target.id.clone())
+            .ok_or("bridgeUnavailable")?;
+        let target_fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+
+        #[cfg(windows)]
+        let (is_windows, handle) = if let Some(session) = state.windows_session.as_ref() {
+            (true, session.migration_handle()?)
+        } else {
+            let ssh_running = state
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.is_running(), Ok(true)));
+            if !ssh_running {
+                return Err("bridgeUnavailable".into());
+            }
+            let relay = state
+                .proxy_relay
+                .as_ref()
+                .filter(|relay| relay.is_running())
+                .ok_or("relayUnavailable")?;
+            (false, relay.migration_handle())
+        };
+        #[cfg(not(windows))]
+        let (is_windows, handle) = {
+            let ssh_running = state
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.is_running(), Ok(true)));
+            if !ssh_running {
+                return Err("bridgeUnavailable".into());
+            }
+            let relay = state
+                .proxy_relay
+                .as_ref()
+                .filter(|relay| relay.is_running())
+                .ok_or("relayUnavailable")?;
+            (false, relay.migration_handle())
+        };
+
+        state.next_migration_ticket = state.next_migration_ticket.wrapping_add(1);
+        let ticket = state.next_migration_ticket;
+        state.migration_in_flight = Some(ticket);
+        state.network_migration_state = NetworkMigrationState::Switching;
+        state.summary.network_migration_state = Some(NetworkMigrationState::Switching);
+        state.events.push(
+            EventComponent::GeneralProxy,
+            EventAction::Migrate,
+            EventOutcome::Started,
+            None,
+            None,
+        );
+        (
+            state.connection_generation,
+            ticket,
+            bound.local,
+            bound.remote_port,
+            target_id,
+            target_fingerprint,
+            is_windows,
+            handle,
+        )
+    };
+
+    let finish_pre_drain_failure = |code: String| -> BridgeResult<Summary> {
+        if let Ok(mut state) = state_store.lock() {
+            if state.connection_generation == generation
+                && state.migration_in_flight == Some(ticket)
+            {
+                state.migration_in_flight = None;
+                state.network_migration_state = NetworkMigrationState::Idle;
+                refresh(&mut state);
+                state.events.push(
+                    EventComponent::GeneralProxy,
+                    EventAction::Migrate,
+                    EventOutcome::Failed,
+                    Some(ErrorCategory::from_code(&code)),
+                    Some(elapsed_ms(started)),
+                );
+            }
+        }
+        Err(code)
+    };
+
+    // Phase 2: Fresh discovery, candidate lookup, protocol compatibility & live probe
+    // completely outside Store lock (DR02 + DR05 + DR07).
+    let (ctx, candidates) = match discover_fresh() {
+        Ok(result) => result,
+        Err(code) => return finish_pre_drain_failure(code),
+    };
+    if ctx.revision != expected_revision {
+        return finish_pre_drain_failure("activeChanged".into());
+    }
+    let candidate = match candidates
+        .iter()
+        .find(|c| c.id == candidate_id && c.listening && c.protocol != ProxyProtocol::Unknown)
+        .or_else(|| {
+            ctx.available_candidate()
+                .filter(|c| c.id == candidate_id && c.protocol != ProxyProtocol::Unknown)
+        })
+        .or_else(|| {
+            ctx.recovery_candidate.as_ref().filter(|c| {
+                c.id == candidate_id && c.listening && c.protocol != ProxyProtocol::Unknown
+            })
+        })
+        .cloned()
+    {
+        Some(candidate) => candidate,
+        None => return finish_pre_drain_failure("proxyUnavailable".into()),
+    };
+    let next_endpoint = match plan::validate_and_normalize_endpoint(&active::endpoint(&candidate)) {
+        Ok(endpoint) => endpoint,
+        Err(_) => return finish_pre_drain_failure("proxyUnavailable".into()),
+    };
+    if !authenticated_relay::protocols_compatible_for_hot_migration(
+        bound_endpoint.protocol,
+        next_endpoint.protocol,
+    ) {
+        return finish_pre_drain_failure("proxyProtocolIncompatible".into());
+    }
+    let inspection = match inspect_probe(&next_endpoint) {
+        Ok(inspection) => inspection,
+        Err(code) => return finish_pre_drain_failure(code),
+    };
+    if !inspection.listening {
+        return finish_pre_drain_failure("proxyUnavailable".into());
+    }
+    if !inspection.protocol_matches
+        || !authenticated_relay::protocols_compatible_for_hot_migration(
+            bound_endpoint.protocol,
+            inspection.detected_protocol,
+        )
+    {
+        return finish_pre_drain_failure("proxyProtocolIncompatible".into());
+    }
+    if !is_windows {
+        match check_fingerprint(&target_id) {
+            Ok(fp) if fp == target_fingerprint => {}
+            Ok(_) => return finish_pre_drain_failure("sshConfigChanged".into()),
+            Err(code) => return finish_pre_drain_failure(code),
+        }
+    }
+
+    // Phase 3: Close old generation entrance & drain old connections outside Store lock (DR06).
+    let drain = match migration_handle.begin_route_migration(Instant::now() + drain_budget) {
+        Ok(report) => report,
+        Err(code) => {
+            migration_handle.abort_route_migration_and_pause();
+            if let Ok(mut state) = state_store.lock() {
+                if state.connection_generation == generation
+                    && state.migration_in_flight == Some(ticket)
+                {
+                    state.migration_in_flight = None;
+                    state.network_migration_state = NetworkMigrationState::Paused;
+                    state.summary.network_migration_state = Some(NetworkMigrationState::Paused);
+                    state.proxy_status = Status::Unavailable;
+                    state.summary.proxy_status = Some(Status::Unavailable);
+                    state.summary.error = Some(code.clone());
+                    state.events.push(
+                        EventComponent::GeneralProxy,
+                        EventAction::Migrate,
+                        EventOutcome::Failed,
+                        Some(ErrorCategory::from_code(&code)),
+                        Some(elapsed_ms(started)),
+                    );
+                }
+            }
+            return Err(code);
+        }
+    };
+    if !drain.complete() {
+        migration_handle.abort_route_migration_and_pause();
+        if let Ok(mut state) = state_store.lock() {
+            if state.connection_generation == generation
+                && state.migration_in_flight == Some(ticket)
+            {
+                state.migration_in_flight = None;
+                state.network_migration_state = NetworkMigrationState::CleanupIncomplete;
+                state.summary.network_migration_state =
+                    Some(NetworkMigrationState::CleanupIncomplete);
+                state.proxy_status = Status::Unavailable;
+                state.summary.proxy_status = Some(Status::Unavailable);
+                state.summary.error = Some("relayCleanupPending".into());
+                state.events.push(
+                    EventComponent::GeneralProxy,
+                    EventAction::Migrate,
+                    EventOutcome::Failed,
+                    Some(ErrorCategory::Unavailable),
+                    Some(elapsed_ms(started)),
+                );
+            }
+        }
+        return Err("relayCleanupPending".into());
+    }
+
+    let selected_ctx = match select_in_memory(&candidate.id, expected_revision) {
+        Ok(selected) => selected,
+        Err(code) => {
+            migration_handle.abort_route_migration_and_pause();
+            if let Ok(mut state) = state_store.lock() {
+                if state.connection_generation == generation
+                    && state.migration_in_flight == Some(ticket)
+                {
+                    state.migration_in_flight = None;
+                    state.network_migration_state = NetworkMigrationState::Paused;
+                    state.summary.network_migration_state = Some(NetworkMigrationState::Paused);
+                    state.proxy_status = Status::Unavailable;
+                    state.summary.proxy_status = Some(Status::Unavailable);
+                    state.summary.error = Some(code.clone());
+                    state.events.push(
+                        EventComponent::GeneralProxy,
+                        EventAction::Migrate,
+                        EventOutcome::Failed,
+                        Some(ErrorCategory::from_code(&code)),
+                        Some(elapsed_ms(started)),
+                    );
+                }
+            }
+            return Err(code);
+        }
+    };
+    let committed_revision = selected_ctx.revision;
+    let next_identity = candidate.client_identity.clone();
+
+    // Phase 4: Final Store-locked linearization & atomic RouteBinding commit (DR02 + DR07 + DR08).
+    // Note: `_operation` is held across all 4 phases, guaranteeing update exclusion without
+    // self-blocking on `bridge_changes_busy()` (which counts active operations).
+    let mut state = state_store.lock()?;
+    if is_stopping()
+        || state.connection_generation != generation
+        || state.migration_in_flight != Some(ticket)
+    {
+        migration_handle.abort_route_migration_and_pause();
+        if state.connection_generation == generation && state.migration_in_flight == Some(ticket) {
+            state.migration_in_flight = None;
+            state.network_migration_state = NetworkMigrationState::Paused;
+            state.summary.network_migration_state = Some(NetworkMigrationState::Paused);
+            state.proxy_status = Status::Unavailable;
+            state.summary.proxy_status = Some(Status::Unavailable);
+        }
+        return Err("operationCancelled".into());
+    }
+
+    let commit_result: BridgeResult<authenticated_relay::RouteBinding> = if is_windows {
+        #[cfg(windows)]
+        {
+            match state.windows_session.as_mut() {
+                Some(session) => session.commit_relay_migration(
+                    drain.staged_generation,
+                    next_endpoint.clone(),
+                    next_identity.clone(),
+                    committed_revision,
+                ),
+                None => Err("bridgeUnavailable".into()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err("targetUnsupported".into())
+        }
+    } else {
+        let ssh_running = state
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.is_running(), Ok(true)));
+        if !ssh_running {
+            Err("bridgeUnavailable".into())
+        } else if let Some(relay) = state.proxy_relay.as_ref() {
+            relay.commit_route_migration(
+                drain.staged_generation,
+                next_endpoint.clone(),
+                next_identity.clone(),
+                committed_revision,
+            )
+        } else {
+            Err("relayUnavailable".into())
+        }
+    };
+
+    state.migration_in_flight = None;
+    match commit_result {
+        Ok(binding) => {
+            if let Some(proxy) = state.summary.proxy.as_mut() {
+                proxy.local = next_endpoint.clone();
+                debug_assert_eq!(proxy.remote_port, bound_remote_port);
+            }
+            state.bound_proxy_client_identity = next_identity;
+            state.paused_proxy = None;
+            state.summary.active_proxy_revision = Some(committed_revision);
+            state.summary.route_generation = Some(binding.route_generation);
+            state.network_migration_state = NetworkMigrationState::Idle;
+            state.summary.network_migration_state = Some(NetworkMigrationState::Idle);
+            state.summary.network_migration_candidate = None;
+            state.proxy_status = Status::Connected;
+            state.summary.proxy_status = Some(Status::Connected);
+            state.summary.status =
+                if state.summary.cc.is_some() && state.cc_status != Status::Connected {
+                    state.cc_status
+                } else {
+                    Status::Connected
+                };
+            state.summary.error = None;
+            state.summary.diagnostics.general_proxy_egress.reset();
+            if let Some(request) = state.last_request.as_mut() {
+                request.expected_revision = committed_revision;
+            }
+            if let Some(target) = state.summary.target.as_ref() {
+                state.summary.runtime_expected_proxy_port =
+                    runtime_expected_port(target, Some(next_endpoint.protocol));
+                state.summary.runtime_proxy_match = runtime_proxy_match(
+                    state.summary.runtime_expected_proxy_port,
+                    Some(bound_remote_port),
+                );
+            }
+            #[cfg(windows)]
+            if let Some(session) = state.windows_session.as_ref() {
+                state.summary.windows_bridge = Some(session.view());
+            }
+            state.events.push(
+                EventComponent::GeneralProxy,
+                EventAction::Migrate,
+                EventOutcome::Success,
+                None,
+                Some(elapsed_ms(started)),
+            );
+            Ok(exposed_state_summary(&state))
+        }
+        Err(code) => {
+            migration_handle.abort_route_migration_and_pause();
+            state.network_migration_state = NetworkMigrationState::Paused;
+            state.summary.network_migration_state = Some(NetworkMigrationState::Paused);
+            state.proxy_status = Status::Unavailable;
+            state.summary.proxy_status = Some(Status::Unavailable);
+            state.summary.error = Some(code.clone());
+            state.events.push(
+                EventComponent::GeneralProxy,
+                EventAction::Migrate,
+                EventOutcome::Failed,
+                Some(ErrorCategory::from_code(&code)),
+                Some(elapsed_ms(started)),
+            );
+            Err(code)
+        }
+    }
+}
+
 pub fn retry_reconnect() -> BridgeResult<Summary> {
     let mut state = lock()?;
+    if state.migration_in_flight.is_some() {
+        return Err("migrationInProgress".into());
+    }
     refresh(&mut state);
     reconnect::resume(&mut state)?;
     Ok(exposed_state_summary(&state))

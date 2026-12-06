@@ -1481,3 +1481,156 @@ fn c_t31_authority_cli_lifecycle_and_restart_persistence() {
         "revocation must monotonically increment sequence"
     );
 }
+
+/// DR-T16 + DR-T20 (Windows): Live `WindowsSessionOwner` migrates between two isolated
+/// local upstreams while keeping `ingress_port()`, `remote_port()`, and `ssh_process`
+/// unchanged, and fails closed on revocation (cannot migrate or reopen after revoke).
+#[test]
+fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed() {
+    let root = TempDirGuard::new("dr16-win-mig");
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let (bound, effective, key_path) =
+        make_bound_target_with_real_ssh_g(root.path(), "10.0.0.41", "winuser", 2222, &blob, "");
+
+    let (upstream_a, hits_a, stop_a) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let (upstream_b, hits_b, stop_b) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let proxy_ctx = make_active_proxy_context(&upstream_a, 14, "client:clash-verge:1111");
+
+    let ingress_holder = Arc::new(std::sync::Mutex::new(0u16));
+    let ingress_for_receipt = Arc::clone(&ingress_holder);
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
+    let engine = Arc::new(engine.with_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |_port, payload| {
+            let ingress = *ingress_for_receipt.lock().unwrap();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress))
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            stream
+                .write_all(payload)
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Ok(())
+        })),
+        Some(Arc::new(|_| Ok(()))),
+        None,
+    ));
+    let server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+    let data_root = root.path().join("data");
+    let now = unix_now();
+    let payload = make_enrollment_payload(
+        "rev-dr16-01",
+        "10.0.0.41",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload).expect("enroll");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "dr16.json");
+
+    let ingress_for_spawn = Arc::clone(&ingress_holder);
+    let staged = establish_windows_network_bridge_at(
+        &data_root,
+        &bound,
+        &effective,
+        1,
+        18610,
+        14,
+        &proxy_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        move |args, _, _| {
+            let spec = &args[5];
+            let ingress_port: u16 = spec.rsplit(':').next().unwrap().parse().unwrap();
+            *ingress_for_spawn.lock().unwrap() = ingress_port;
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.41", &fp, &key_path),
+            })
+        },
+    )
+    .expect("establish staged Windows session");
+
+    let mut owner = staged.activate().expect("activate session");
+    let stable_ingress = owner.ingress_port().expect("ingress port");
+    let stable_remote = owner.remote_port().expect("remote port");
+    assert_eq!(stable_remote, 18610);
+    let gen_before = owner.current_route_generation();
+
+    // 1. Traffic flows to upstream A
+    {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_ingress)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("PONG"));
+    }
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+    // 2. Authorized hot migration to upstream B keeps ingress_port & remote_port unchanged!
+    let handle = owner.migration_handle().expect("authorized handle");
+    let drain = handle
+        .begin_route_migration(Instant::now() + Duration::from_secs(2))
+        .expect("drain old generation");
+    assert!(drain.complete());
+    let binding = owner
+        .commit_relay_migration(
+            drain.staged_generation,
+            upstream_b.clone(),
+            Some("client:v2rayn:9999".into()),
+            15,
+        )
+        .expect("commit Windows relay migration");
+    assert!(binding.route_generation > gen_before);
+    assert_eq!(owner.ingress_port(), Some(stable_ingress));
+    assert_eq!(owner.remote_port(), Some(stable_remote));
+    assert!(owner.is_active());
+
+    // 3. New traffic routes strictly to upstream B; upstream A stays at 1 hit!
+    {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_ingress)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("PONG"));
+    }
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+    // 4. After revocation/close, migration MUST fail closed and NEVER reopen!
+    let (close_report, leftover) =
+        owner.close(End::Revoked, Instant::now() + Duration::from_secs(3));
+    assert!(close_report.is_complete(), "{close_report:?}");
+    assert!(leftover.is_none());
+    assert!(owner.migration_handle().is_err());
+    assert!(owner
+        .commit_relay_migration(binding.route_generation + 1, upstream_a, None, 16)
+        .is_err());
+    stop_a.store(true, Ordering::Release);
+    stop_b.store(true, Ordering::Release);
+}

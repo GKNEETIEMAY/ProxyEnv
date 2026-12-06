@@ -47,7 +47,9 @@ use super::{
 use crate::features::{
     proxy::{active, plan as proxy_plan, ProxyEndpoint},
     remote_bridge::{
-        authenticated_relay::{AuthenticatedRelay, RelayClose, RelayRevoker},
+        authenticated_relay::{
+            AuthenticatedRelay, RelayClose, RelayRevoker, RouteBinding, RouteMigrationHandle,
+        },
         ssh::{self, BoundTarget, HandshakePurpose},
         target_os::{
             windows::WindowsTargetProbe, WindowsAiState, WindowsApprovalState, WindowsBridgeView,
@@ -485,6 +487,74 @@ impl WindowsSessionOwner {
         if let Some(relay) = self.relay.as_ref() {
             relay.set_enabled(enabled && !self.invalidated.load(Ordering::Acquire));
         }
+    }
+
+    pub(in crate::features::remote_bridge) fn current_route_generation(&self) -> u64 {
+        self.relay
+            .as_ref()
+            .map_or(0, AuthenticatedRelay::route_generation)
+    }
+
+    /// Verifies that this Windows production session still holds an active,
+    /// non-revoked, non-expired authorization lease and verified remote endpoint
+    /// before permitting any upstream migration step (DR03 + DR10 + DR-T16).
+    pub(in crate::features::remote_bridge) fn ensure_migration_authorized(
+        &self,
+    ) -> BridgeResult<()> {
+        if !self.is_active() || self.verified_endpoint.is_none() {
+            return Err(match self.invalidated_reason() {
+                Some(End::Revoked) => "windowsForwardPolicyRevoked".into(),
+                Some(End::Expired) => "windowsForwardPolicyExpired".into(),
+                _ => "bridgeUnavailable".into(),
+            });
+        }
+        let now = clock_now();
+        let lc = self.lifecycle.lock().map_err(|_| "stateUnavailable")?;
+        match lc.state() {
+            PolicyState::Active(_) => match lc.current_deadline() {
+                Some((exp_unix, exp_mono))
+                    if now.unix_seconds < exp_unix && now.monotonic < exp_mono =>
+                {
+                    Ok(())
+                }
+                _ => Err("windowsForwardPolicyExpired".into()),
+            },
+            PolicyState::Revoked => Err("windowsForwardPolicyRevoked".into()),
+            PolicyState::Expired => Err("windowsForwardPolicyExpired".into()),
+            PolicyState::StorageFault => Err("windowsHistoryUnavailable".into()),
+            _ => Err("windowsForwardPolicyDenied".into()),
+        }
+    }
+
+    pub(in crate::features::remote_bridge) fn migration_handle(
+        &self,
+    ) -> BridgeResult<RouteMigrationHandle> {
+        self.ensure_migration_authorized()?;
+        self.relay
+            .as_ref()
+            .map(AuthenticatedRelay::migration_handle)
+            .ok_or_else(|| "relayUnavailable".into())
+    }
+
+    pub(in crate::features::remote_bridge) fn commit_relay_migration(
+        &mut self,
+        expected_staged_generation: u64,
+        next_upstream: ProxyEndpoint,
+        proxy_identity: Option<String>,
+        active_proxy_revision: u64,
+    ) -> BridgeResult<RouteBinding> {
+        self.ensure_migration_authorized()?;
+        let relay = self.relay.as_ref().ok_or("relayUnavailable")?;
+        let binding = relay.commit_route_migration(
+            expected_staged_generation,
+            next_upstream.clone(),
+            proxy_identity.clone(),
+            active_proxy_revision,
+        )?;
+        self.bound_proxy_endpoint = next_upstream;
+        self.bound_proxy_revision = active_proxy_revision;
+        self.bound_proxy_client_identity = proxy_identity;
+        Ok(binding)
     }
 
     pub(in crate::features::remote_bridge) fn poll_health(&mut self) -> bool {

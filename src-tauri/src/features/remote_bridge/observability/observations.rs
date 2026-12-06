@@ -55,8 +55,11 @@ impl ErrorCategory {
             "configConflict"
             | "remoteProfileConflict"
             | "remoteProfileOutOfSync"
-            | "rollbackConflict" => Self::Conflict,
+            | "rollbackConflict"
+            | "migrationInProgress"
+            | "reconnectInProgress" => Self::Conflict,
             "remoteUnsupported"
+            | "proxyProtocolIncompatible"
             | "windowsBridgeUnavailable"
             | "windowsAiUnavailable"
             | "windowsWorkingDirectoryInvalid"
