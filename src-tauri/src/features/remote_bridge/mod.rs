@@ -2668,7 +2668,23 @@ pub(super) fn prepare_interactive_connect(
         require_drained_relays(&mut state)?;
     }
     let fingerprint = ssh::fingerprint(&request.target_id)?;
-    ssh::require_linux_target(&request.target_id, &fingerprint)?;
+    match ssh::verified_platform(&request.target_id, &fingerprint) {
+        Some(TargetPlatform::Windows) => return Err("windowsBridgeUnavailable".into()),
+        Some(TargetPlatform::Unsupported) => return Err("remoteUnsupported".into()),
+        _ => {}
+    }
+    if let Err(code) = ssh::require_linux_target(&request.target_id, &fingerprint) {
+        // Non-reusable interactive auth (passphrase/PAM/OTP) or uncached password
+        // cannot pass a BatchMode=yes preflight before the interactive PTY opens.
+        // Allow interactive Connect ONLY when Linux was already positively observed
+        // for this exact target & fingerprint (e.g. immediately after Operation::Check).
+        let interactive_auth_needed = matches!(code.as_str(), "sshAuth" | "hostKey");
+        let observed_linux =
+            ssh::verified_platform(&request.target_id, &fingerprint) == Some(TargetPlatform::Linux);
+        if !(interactive_auth_needed && observed_linux) {
+            return Err(code);
+        }
+    }
     if request.proxy_port.is_some() {
         active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
     }
@@ -2991,14 +3007,36 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
             .chain(&next.cc)
             .map(|endpoint| endpoint.remote_port)
             .collect();
+        let port_check_started = Instant::now();
         verified_target.check_ports(&ports, Some(&cancel))?;
+        next.timings
+            .push(timing("bridge.portCheck", port_check_started, true));
         let (proxy_relay, ai_relay) = relays_for(&next)?;
         let endpoints = forwarding_endpoints(&next, proxy_relay.as_ref(), ai_relay.as_ref())?;
         let forward_started = Instant::now();
         let mut child = verified_target.spawn_tunnel(&endpoints, Some(&cancel))?;
+        next.timings
+            .push(timing("bridge.tunnelStart", forward_started, true));
+        let verify_deadline = Instant::now() + Duration::from_secs(10);
+        let backoff_ms = [400u64, 600, 800, 1000, 1200, 1500];
         let mut verified = false;
-        for _ in 0..3 {
-            std::thread::sleep(Duration::from_millis(400));
+        let mut last_verify_error: Option<String> = None;
+        for delay_ms in backoff_ms {
+            let step_deadline = Instant::now() + Duration::from_millis(delay_ms);
+            while Instant::now() < step_deadline {
+                check_connect_still_active(generation, &cancel)?;
+                if child
+                    .child
+                    .try_wait()
+                    .map_err(|_| "processFailed")?
+                    .is_some()
+                {
+                    return Err(child
+                        .classify_exit_error("forwardDenied", verified_target.host_key_policy()));
+                }
+                let remaining = step_deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(40)));
+            }
             check_connect_still_active(generation, &cancel)?;
             if child
                 .child
@@ -3006,19 +3044,49 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                 .map_err(|_| "processFailed")?
                 .is_some()
             {
-                return Err("forwardDenied".into());
+                return Err(
+                    child.classify_exit_error("forwardDenied", verified_target.host_key_policy())
+                );
             }
             match verified_target.verify_ports(&ports, Some(&cancel)) {
                 Ok(_) => {
                     verified = true;
                     break;
                 }
-                Err(code) if code == "unsafeBinding" => return Err(code),
-                Err(_) => (),
+                Err(code)
+                    if matches!(
+                        code.as_str(),
+                        "unsafeBinding"
+                            | "sshAuth"
+                            | "hostKey"
+                            | "hostKeyStrict"
+                            | "hostKeyChanged"
+                            | "operationCancelled"
+                            | "sshConfigChanged"
+                    ) =>
+                {
+                    return Err(code);
+                }
+                Err(code) => {
+                    last_verify_error = Some(code);
+                    if Instant::now() >= verify_deadline {
+                        break;
+                    }
+                }
             }
         }
         if !verified {
-            return Err("forwardDenied".into());
+            if child
+                .child
+                .try_wait()
+                .map_err(|_| "processFailed")?
+                .is_some()
+            {
+                return Err(
+                    child.classify_exit_error("forwardDenied", verified_target.host_key_policy())
+                );
+            }
+            return Err(last_verify_error.unwrap_or_else(|| "forwardDenied".into()));
         }
         if ssh::fingerprint_cancellable(&request.target_id, Some(&cancel))? != fingerprint {
             return Err("sshConfigChanged".into());

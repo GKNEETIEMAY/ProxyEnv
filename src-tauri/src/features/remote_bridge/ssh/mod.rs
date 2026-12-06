@@ -1865,9 +1865,12 @@ pub(super) fn probe_login_command(
 
 pub struct OwnedChild {
     pub child: Child,
+    stderr_tail: Option<Arc<Mutex<Vec<u8>>>>,
     #[cfg(windows)]
     job: windows::Win32::Foundation::HANDLE,
 }
+
+const MAX_TUNNEL_STDERR_BYTES: usize = 4096;
 
 pub trait ManagedSsh: Send {
     fn is_running(&mut self) -> BridgeResult<bool>;
@@ -1886,7 +1889,39 @@ impl ManagedSsh for OwnedChild {
 unsafe impl Send for OwnedChild {}
 impl OwnedChild {
     pub fn spawn(cmd: &mut Command) -> BridgeResult<Self> {
-        let child = cmd.spawn().map_err(|_| "sshMissing")?;
+        Self::spawn_internal(cmd, false)
+    }
+
+    pub fn spawn_with_bounded_stderr(cmd: &mut Command) -> BridgeResult<Self> {
+        Self::spawn_internal(cmd, true)
+    }
+
+    fn spawn_internal(cmd: &mut Command, capture_stderr: bool) -> BridgeResult<Self> {
+        let mut child = cmd.spawn().map_err(|_| "sshMissing")?;
+        let stderr_tail = if capture_stderr {
+            child.stderr.take().map(|mut reader| {
+                let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+                let writer = Arc::clone(&buffer);
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut chunk = [0u8; 512];
+                    while let Ok(read) = reader.read(&mut chunk) {
+                        if read == 0 {
+                            break;
+                        }
+                        if let Ok(mut guard) = writer.lock() {
+                            let remaining = MAX_TUNNEL_STDERR_BYTES.saturating_sub(guard.len());
+                            if remaining > 0 {
+                                guard.extend_from_slice(&chunk[..read.min(remaining)]);
+                            }
+                        }
+                    }
+                });
+                buffer
+            })
+        } else {
+            None
+        };
         #[cfg(windows)]
         unsafe {
             use std::os::windows::io::AsRawHandle;
@@ -1894,7 +1929,6 @@ impl OwnedChild {
                 Foundation::{CloseHandle, HANDLE},
                 System::JobObjects::*,
             };
-            let mut child = child;
             let job = match CreateJobObjectW(None, None) {
                 Ok(job) => job,
                 Err(_) => {
@@ -1919,10 +1953,49 @@ impl OwnedChild {
                 let _ = CloseHandle(job);
                 return Err("processFailed".into());
             }
-            Ok(Self { child, job })
+            Ok(Self {
+                child,
+                stderr_tail,
+                job,
+            })
         }
         #[cfg(not(windows))]
-        Ok(Self { child })
+        Ok(Self { child, stderr_tail })
+    }
+
+    /// Classifies an early SSH tunnel exit from its bounded stderr capture
+    /// without ever exposing raw stderr bytes or credentials.
+    pub(super) fn classify_exit_error(&self, fallback: &str, policy: HostKeyPolicy) -> String {
+        let Some(buffer) = self.stderr_tail.as_ref() else {
+            return fallback.into();
+        };
+        // Give the background pipe drain a brief moment to finish reading EOF.
+        std::thread::sleep(Duration::from_millis(30));
+        let text = buffer
+            .lock()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            return fallback.into();
+        }
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("remote port forwarding failed")
+            || lower.contains("administratively prohibited")
+            || lower.contains("cannot assign requested address")
+        {
+            return "forwardDenied".into();
+        }
+        if lower.contains("connection timed out") || lower.contains("operation timed out") {
+            return "sshTimeout".into();
+        }
+        let classified = classify_ssh_error(&text);
+        if classified == "hostKey" && policy == HostKeyPolicy::StrictYes {
+            "hostKeyStrict".into()
+        } else if classified == "sshFailed" {
+            fallback.into()
+        } else {
+            classified
+        }
     }
 }
 impl Drop for OwnedChild {
@@ -2155,22 +2228,108 @@ pub(super) struct VerifiedLinuxTarget {
 }
 
 impl VerifiedLinuxTarget {
-    #[cfg(windows)]
-    pub(super) fn verify_with_login_probe(
+    /// Verifies that the target is Linux (`uname -s == Linux`) for the current
+    /// operation using either a freshly entered interactive session password
+    /// (not yet stored globally) or, when `allow_cached_password` is true, the
+    /// verified `credential_cache` entry for this exact target fingerprint.
+    ///
+    /// Unlike the Windows read-only platform detector (`probe_with_login_cancellable`),
+    /// this preserves valid Linux SSH options such as `ProxyCommand` (e.g.
+    /// `gcloud compute start-iap-tunnel`), `ProxyJump`, and `CheckHostIP`.
+    pub(super) fn verify_with_session_password(
         id: &str,
         fingerprint: &str,
-        password: Option<&super::credential_cache::ProtectedPassword>,
+        session_password: Option<&super::credential_cache::ProtectedPassword>,
+        allow_cached_password: bool,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> BridgeResult<Self> {
-        let probed = probe_with_login_cancellable(
-            id.to_owned(),
-            Some((fingerprint, password)),
-            cancelled.clone(),
-        )?;
-        probed.platform.require_linux()?;
         let target =
             BoundTarget::capture_connected_cancellable(id, fingerprint, cancelled.as_deref())?;
-        Ok(Self { target })
+        let obs_seq = begin_platform_observation();
+        let result: BridgeResult<super::TargetPlatform> = (|| {
+            target.check_current_cancellable(cancelled.as_deref())?;
+            #[cfg(windows)]
+            let (mut command, destination) = if let Some(password) = session_password {
+                let (cipher, entropy) = password.askpass_payload(&target.fingerprint);
+                let (mut cmd, dest) = askpass_target_command(&target.target, cipher, entropy)?;
+                target.pin_endpoint(&mut cmd);
+                (cmd, dest)
+            } else if allow_cached_password {
+                target.build_remote_command()?
+            } else {
+                let (mut cmd, dest) = resolved_target_command(&target.target, CommandMode::Batch)?;
+                target.pin_endpoint(&mut cmd);
+                (cmd, dest)
+            };
+            #[cfg(not(windows))]
+            let (mut command, destination) = {
+                let _ = (session_password, allow_cached_password);
+                target.build_remote_command()?
+            };
+            command
+                .args([
+                    "-oClearAllForwardings=yes",
+                    "-oUpdateHostKeys=no",
+                    "-oAddKeysToAgent=no",
+                ])
+                .arg(destination)
+                .arg(TargetOs::PROBE_COMMAND);
+            #[cfg(windows)]
+            let platform = super::target_os::windows::capture_cancellable(
+                command,
+                Instant::now() + Duration::from_secs(25),
+                cancelled.as_deref(),
+            )
+            .and_then(|reply| reply.uname())
+            .map_err(|code| target.map_host_key_error(code))?;
+            #[cfg(not(windows))]
+            let platform = super::TargetPlatform::from_uname(
+                &output_before_cancellable(
+                    command,
+                    None,
+                    Instant::now() + Duration::from_secs(25),
+                    cancelled.as_deref(),
+                )
+                .map_err(|code| target.map_host_key_error(code))?,
+            );
+            Ok(platform)
+        })();
+        match result {
+            Ok(platform) => {
+                record_platform_observation(
+                    &target.target.public.id,
+                    obs_seq,
+                    Some(&target.fingerprint),
+                    (platform != super::TargetPlatform::Unknown).then_some(platform),
+                );
+                #[cfg(windows)]
+                if platform == super::TargetPlatform::Unknown {
+                    // Only run the Windows-specific read-only probe as a secondary
+                    // diagnostic when the SSH config allows direct probe; it can
+                    // distinguish Windows from Unknown but never upgrade to Linux.
+                    if let Ok(probed) = probe_with_login_cancellable(
+                        id.to_owned(),
+                        Some((fingerprint, session_password)),
+                        cancelled.clone(),
+                    ) {
+                        if probed.platform == super::TargetPlatform::Windows {
+                            return Err("windowsBridgeUnavailable".into());
+                        }
+                    }
+                }
+                platform.require_linux()?;
+                Ok(Self { target })
+            }
+            Err(code) => {
+                record_platform_observation(
+                    &target.target.public.id,
+                    obs_seq,
+                    Some(&target.fingerprint),
+                    None,
+                );
+                Err(code)
+            }
+        }
     }
 
     pub(super) fn verify(
@@ -2182,6 +2341,10 @@ impl VerifiedLinuxTarget {
             BoundTarget::capture_connected_cancellable(id, fingerprint, cancelled.as_deref())?;
         require_bridge_platform_cancellable(&target, cancelled)?;
         Ok(Self { target })
+    }
+
+    pub(super) fn host_key_policy(&self) -> HostKeyPolicy {
+        self.target.host_key_policy
     }
 
     pub(super) fn fingerprint(&self) -> &str {
@@ -2253,11 +2416,11 @@ impl VerifiedLinuxTarget {
         cmd.arg(destination)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if is_cancelled(cancelled) {
             return Err("operationCancelled".into());
         }
-        let child = OwnedChild::spawn(&mut cmd)?;
+        let child = OwnedChild::spawn_with_bounded_stderr(&mut cmd)?;
         if is_cancelled(cancelled) {
             drop(child);
             return Err("operationCancelled".into());
@@ -3537,6 +3700,135 @@ mod tests {
             );
         }
 
+        fs::remove_file(config_path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tunnel_bounded_stderr_classifies_real_exit_causes_without_pipe_blocking() {
+        let cases = [
+            (
+                "Permission denied (publickey,password).",
+                HostKeyPolicy::Ask,
+                "sshAuth",
+            ),
+            (
+                "Host key verification failed.",
+                HostKeyPolicy::Ask,
+                "hostKey",
+            ),
+            (
+                "Host key verification failed.",
+                HostKeyPolicy::StrictYes,
+                "hostKeyStrict",
+            ),
+            (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
+                HostKeyPolicy::Ask,
+                "hostKeyChanged",
+            ),
+            (
+                "Warning: remote port forwarding failed for listen port 18000",
+                HostKeyPolicy::Ask,
+                "forwardDenied",
+            ),
+            (
+                "ssh: connect to host 34.1.2.3 port 22: Connection timed out",
+                HostKeyPolicy::Ask,
+                "sshTimeout",
+            ),
+        ];
+        for (stderr_line, policy, expected_code) in cases {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args([
+                "/d",
+                "/c",
+                &format!("echo {stderr_line} 1>&2 & exit /b 255"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+            let mut owned = OwnedChild::spawn_with_bounded_stderr(&mut cmd).unwrap();
+            let _ = owned.child.wait();
+            assert_eq!(
+                owned.classify_exit_error("forwardDenied", policy),
+                expected_code,
+                "stderr={stderr_line}"
+            );
+        }
+        // Flood >8 KiB of stderr to verify bounded 4 KiB capture drains without deadlocking.
+        let mut flood = Command::new("cmd.exe");
+        flood
+            .args([
+                "/d",
+                "/c",
+                "for /L %i in (1,1,200) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef 1>&2",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut owned = OwnedChild::spawn_with_bounded_stderr(&mut flood).unwrap();
+        let status = owned.child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(
+            owned.classify_exit_error("forwardDenied", HostKeyPolicy::Ask),
+            "forwardDenied"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linux_remote_command_preserves_proxy_command_and_uses_cached_password_when_allowed() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let config_path =
+            std::env::temp_dir().join(format!("routespan-gcp-proxycmd-{}.ssh", hex::encode(nonce)));
+        fs::write(
+            &config_path,
+            "Host gcp-iap\n  HostName 34.100.200.1\n  User gcpuser\n  Port 22\n  ProxyCommand gcloud compute start-iap-tunnel %h %p\n  CheckHostIP yes\n",
+        )
+        .unwrap();
+        let resolved = ResolvedTarget {
+            public: RemoteTarget {
+                id: "openssh|test|gcp-iap".into(),
+                display_name: "gcp-iap".into(),
+                source: RemoteTargetSource::Openssh,
+                source_label: "OpenSSH".into(),
+                config_path: config_path.to_string_lossy().into_owned(),
+                ssh_alias: Some("gcp-iap".into()),
+                host: Some("34.100.200.1".into()),
+                user: Some("gcpuser".into()),
+                port: Some(22),
+                identity_file: None,
+                authentication_method: SshAuthMethod::Unknown,
+                available: true,
+                compatibility: RemoteTargetCompatibility::Compatible,
+                unavailable_reason: None,
+                can_open_vscode: false,
+                can_open_mobaxterm: false,
+            },
+            connection: Connection::Config {
+                alias: "gcp-iap".into(),
+                config: Some(config_path.clone()),
+            },
+            config_path: config_path.clone(),
+        };
+        let effective = effective_resolved_target(&resolved).unwrap();
+        // Windows read-only direct probe rightly refuses ProxyCommand/CheckHostIP=yes...
+        assert!(
+            !crate::features::remote_bridge::target_os::windows::allows_direct_probe(&effective)
+        );
+        // ...while Linux BoundTarget::from_effective + build_remote_command MUST allow it
+        // without injecting `-oProxyCommand=none` or `-oProxyJump=none`!
+        let bound = BoundTarget::from_effective(resolved, &effective).unwrap();
+        let (cmd, destination) = bound.build_remote_command().unwrap();
+        assert_eq!(destination, "gcp-iap");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "-oProxyCommand=none"));
+        assert!(!args.iter().any(|a| a == "-oProxyJump=none"));
         fs::remove_file(config_path).unwrap();
     }
 }

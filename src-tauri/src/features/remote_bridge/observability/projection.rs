@@ -64,6 +64,9 @@ fn safe_extension_status(value: Option<&str>) -> Option<String> {
 fn safe_phase_timings(timings: &[PhaseTiming]) -> Vec<PhaseTiming> {
     const PHASES: &[&str] = &[
         "bridge.prepare",
+        "bridge.platformVerify",
+        "bridge.portCheck",
+        "bridge.tunnelStart",
         "ssh.authenticate",
         "coreBridge.total",
         "bridge.forwardReady",

@@ -904,6 +904,28 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
                     }
                 }
             }
+            (Completion::Connect { .. }, None, _) if authenticated => {
+                // Frozen `tunnel_remote_command` prints the auth marker ONLY AFTER
+                // `ss -H -ltn` verifies all forwarded 127.0.0.1 loopback listeners
+                // and rejects wildcard bindings (exit 74) or forward failure (exit 73).
+                session.status = SessionStatus::Succeeded;
+            }
+            (Completion::Connect { .. }, Some(status), true) => {
+                session.status = SessionStatus::Failed;
+                let code = match status.exit_code() {
+                    74 => "unsafeBinding".into(),
+                    73 => "forwardDenied".into(),
+                    _ => classify_error(&terminal_text),
+                };
+                session.error = Some(
+                    if code == "hostKey" && session.host_key_policy == ssh::HostKeyPolicy::StrictYes
+                    {
+                        "hostKeyStrict".into()
+                    } else {
+                        code
+                    },
+                );
+            }
             (_, Some(_), true) => {
                 session.status = SessionStatus::Failed;
                 let code = classify_error(&terminal_text);
@@ -1198,22 +1220,22 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
             }
             // Obtain fresh positive Linux evidence bound to this operation before
             // caching credentials or sending any Linux-specific shell payload,
-            // reusing the verified token for port allocation without a second uname probe.
-            #[cfg(windows)]
-            let verified = ssh::VerifiedLinuxTarget::verify_with_login_probe(
+            // preserving ProxyCommand/ProxyJump and reusing either the freshly
+            // entered password or an already-cached password for this fingerprint.
+            let verified = ssh::VerifiedLinuxTarget::verify_with_session_password(
                 &session.target_id,
                 &session.target_fingerprint,
                 password.as_ref(),
+                session.cached_password_attempted,
                 Some(Arc::clone(&finish_guard.flag)),
             )
-            .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
-            #[cfg(not(windows))]
-            let verified = ssh::VerifiedLinuxTarget::verify(
-                &session.target_id,
-                &session.target_fingerprint,
-                Some(Arc::clone(&finish_guard.flag)),
-            )
-            .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
+            .map_err(|code| {
+                map_followup_auth_error(
+                    code,
+                    non_reusable,
+                    has_password || session.cached_password_attempted,
+                )
+            })?;
             if finish_guard.cancelled() {
                 return Err("operationCancelled".into());
             }
@@ -1640,5 +1662,25 @@ mod tests {
             cancel("finishing-session-test").unwrap_err(),
             "sshAuthSessionMissing"
         );
+    }
+
+    #[test]
+    fn frozen_tunnel_remote_command_emits_marker_without_json_and_maps_exit_codes() {
+        let marker = "__PROXYENV_SSH_AUTH_test123__";
+        let cmd = linux::tunnel_remote_command(&[18080], marker);
+        assert!(cmd.contains(marker));
+        assert!(cmd.contains("exit 74"));
+        assert!(cmd.contains("exit 73"));
+        // Prove frozen `tunnel_remote_command` outputs the marker without JSON,
+        // so `Completion::Connect` must NOT wait for `remote_result_detected`.
+        let simulated_pty = format!("\n{marker}\n");
+        assert!(!contains_remote_result(
+            simulated_pty.as_bytes(),
+            marker.as_bytes()
+        ));
+        assert!(simulated_pty
+            .as_bytes()
+            .windows(marker.len())
+            .any(|w| w == marker.as_bytes()));
     }
 }

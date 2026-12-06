@@ -280,6 +280,7 @@ fn validate_commit(state: &mut Store, job: &Job) -> BridgeResult<()> {
 fn wait_for_tunnel_cancellable(
     duration: Duration,
     child: &mut ssh::OwnedChild,
+    host_key_policy: ssh::HostKeyPolicy,
     cancel: &AtomicBool,
 ) -> BridgeResult<()> {
     let deadline = Instant::now() + duration;
@@ -293,7 +294,7 @@ fn wait_for_tunnel_cancellable(
             .map_err(|_| "processFailed")?
             .is_some()
         {
-            return Err("forwardDenied".into());
+            return Err(child.classify_exit_error("forwardDenied", host_key_policy));
         }
         let now = Instant::now();
         if now >= deadline {
@@ -338,8 +339,14 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
     }
     let mut child = verified.spawn_tunnel(&job.endpoints, Some(&job.cancel))?;
     let ports: Vec<_> = job.endpoints.iter().map(|entry| entry.0).collect();
-    for _ in 0..2 {
-        wait_for_tunnel_cancellable(Duration::from_millis(300), &mut child, &job.cancel)?;
+    let policy = verified.host_key_policy();
+    for delay_ms in [350u64, 600, 900, 1200] {
+        wait_for_tunnel_cancellable(
+            Duration::from_millis(delay_ms),
+            &mut child,
+            policy,
+            &job.cancel,
+        )?;
         match verified.verify_ports(&ports, Some(&job.cancel)) {
             Ok(_) => {
                 if is_stopping() || job.cancel.load(Ordering::Acquire) {
@@ -363,6 +370,14 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
             Err(code) if !transient(&code) => return Err(code),
             Err(_) => {}
         }
+    }
+    if child
+        .child
+        .try_wait()
+        .map_err(|_| "processFailed")?
+        .is_some()
+    {
+        return Err(child.classify_exit_error("forwardDenied", policy));
     }
     Err("forwardDenied".into())
 }
@@ -763,7 +778,12 @@ mod tests {
             trigger.store(true, Ordering::Release);
         });
         let started = Instant::now();
-        let result = wait_for_tunnel_cancellable(Duration::from_secs(10), &mut owned, &cancel_flag);
+        let result = wait_for_tunnel_cancellable(
+            Duration::from_secs(10),
+            &mut owned,
+            ssh::HostKeyPolicy::Ask,
+            &cancel_flag,
+        );
         thread.join().unwrap();
         assert_eq!(result.unwrap_err(), "operationCancelled");
         assert!(

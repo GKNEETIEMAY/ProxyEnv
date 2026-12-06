@@ -105,6 +105,7 @@ fn synthetic_host_keypair() -> (Vec<u8>, [u8; 32], String) {
     (blob, sha, fp)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_enrollment_payload(
     review_id: &str,
     host: &str,
