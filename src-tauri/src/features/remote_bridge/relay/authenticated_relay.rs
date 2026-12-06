@@ -19,12 +19,60 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 pub(super) const SESSION_HEADER: &str = "x-proxyenv-session";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RelayMode {
     General(ProxyProtocol),
     AiHttp,
     #[cfg(test)]
     FixtureHttp,
+}
+
+/// Checks whether migrating an active network lane from `active` protocol to
+/// `candidate` protocol is safe without changing the remote endpoint or
+/// rewriting running remote process environment variables (DR05).
+#[allow(dead_code)]
+pub(super) fn protocols_compatible_for_hot_migration(
+    active: ProxyProtocol,
+    candidate: ProxyProtocol,
+) -> bool {
+    matches!(
+        (active, candidate),
+        (
+            ProxyProtocol::Http,
+            ProxyProtocol::Http | ProxyProtocol::Mixed
+        ) | (
+            ProxyProtocol::Socks5,
+            ProxyProtocol::Socks5 | ProxyProtocol::Mixed
+        ) | (ProxyProtocol::Mixed, ProxyProtocol::Mixed)
+    )
+}
+
+/// Indivisible, generation-bound upstream routing snapshot published atomically
+/// by an authorized migration transaction (DR01 + DR02).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RouteBinding {
+    pub route_generation: u64,
+    pub upstream: ProxyEndpoint,
+    pub mode: RelayMode,
+    pub proxy_identity: Option<String>,
+    pub active_proxy_revision: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RouteDrainReport {
+    pub staged_generation: u64,
+    pub closed_count: usize,
+    pub pending_connections: usize,
+    pub timed_out: bool,
+}
+
+#[allow(dead_code)]
+impl RouteDrainReport {
+    pub(super) fn complete(self) -> bool {
+        self.pending_connections == 0 && !self.timed_out
+    }
 }
 
 // Only the active AI relay can issue this route. It is not an arbitrary
@@ -58,15 +106,21 @@ impl AiRoute {
     }
 }
 
+struct SessionConnections {
+    binding: RouteBinding,
+    entries: HashMap<u64, TrackedConnection>,
+}
+
 struct Session {
     secret: Zeroizing<[u8; 32]>,
     revoked: AtomicBool,
     enabled: AtomicBool,
     next_connection: AtomicU64,
-    connections: Mutex<HashMap<u64, TrackedConnection>>,
+    connections: Mutex<SessionConnections>,
 }
 
 struct TrackedConnection {
+    route_generation: u64,
     downstream: TcpStream,
     upstream: Option<TcpStream>,
     request: AbortHandle,
@@ -75,18 +129,22 @@ struct TrackedConnection {
 struct Registration {
     session: Arc<Session>,
     id: u64,
+    route_generation: u64,
 }
 
 impl Registration {
     fn attach_upstream(&self, upstream: &TcpStream) -> Result<(), &'static str> {
         let socket = upstream.try_clone().map_err(|_| "relayUnavailable")?;
-        let mut connections = self
+        let mut state = self
             .session
             .connections
             .lock()
             .map_err(|_| "relayUnavailable")?;
-        let connection = connections.get_mut(&self.id).ok_or("relayUnavailable")?;
-        if !self.session.available() || connection.request.is_aborted() {
+        if !self.session.available() || state.binding.route_generation != self.route_generation {
+            return Err("relayUnauthorized");
+        }
+        let connection = state.entries.get_mut(&self.id).ok_or("relayUnavailable")?;
+        if connection.route_generation != self.route_generation || connection.request.is_aborted() {
             return Err("relayUnauthorized");
         }
         connection.upstream = Some(socket);
@@ -101,7 +159,7 @@ impl Drop for Registration {
 }
 
 impl Session {
-    fn new() -> BridgeResult<Self> {
+    fn new(initial_binding: RouteBinding) -> BridgeResult<Self> {
         let mut secret = Zeroizing::new([0u8; 32]);
         getrandom::fill(secret.as_mut()).map_err(|_| "stateUnavailable")?;
         Ok(Self {
@@ -109,7 +167,10 @@ impl Session {
             revoked: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
             next_connection: AtomicU64::new(1),
-            connections: Mutex::new(HashMap::new()),
+            connections: Mutex::new(SessionConnections {
+                binding: initial_binding,
+                entries: HashMap::new(),
+            }),
         })
     }
 
@@ -135,26 +196,47 @@ impl Session {
         downstream: &TcpStream,
         request: AbortHandle,
     ) -> Result<Registration, &'static str> {
+        self.track_for_current_route(downstream, request)
+            .map(|(registration, _)| registration)
+    }
+
+    /// Atomically checks availability, snapshots the current indivisible
+    /// `RouteBinding`, and registers the connection under that `route_generation`.
+    fn track_for_current_route(
+        self: &Arc<Self>,
+        downstream: &TcpStream,
+        request: AbortHandle,
+    ) -> Result<(Registration, RouteBinding), &'static str> {
         let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
-        let connection = TrackedConnection {
-            downstream: downstream.try_clone().map_err(|_| "relayUnavailable")?,
-            upstream: None,
-            request,
-        };
-        let mut connections = self.connections.lock().map_err(|_| "relayUnavailable")?;
+        let cloned = downstream.try_clone().map_err(|_| "relayUnavailable")?;
+        let mut state = self.connections.lock().map_err(|_| "relayUnavailable")?;
         if !self.available() {
             return Err("relayUnauthorized");
         }
-        connections.insert(id, connection);
-        Ok(Registration {
-            session: Arc::clone(self),
+        let binding = state.binding.clone();
+        let route_generation = binding.route_generation;
+        state.entries.insert(
             id,
-        })
+            TrackedConnection {
+                route_generation,
+                downstream: cloned,
+                upstream: None,
+                request,
+            },
+        );
+        Ok((
+            Registration {
+                session: Arc::clone(self),
+                id,
+                route_generation,
+            },
+            binding,
+        ))
     }
 
     fn untrack(&self, id: u64) {
-        if let Ok(mut connections) = self.connections.lock() {
-            connections.remove(&id);
+        if let Ok(mut state) = self.connections.lock() {
+            state.entries.remove(&id);
         }
     }
 
@@ -168,7 +250,7 @@ impl Session {
     }
 
     fn set_enabled(&self, enabled: bool) {
-        if let Ok(connections) = self.connections.lock() {
+        if let Ok(state) = self.connections.lock() {
             self.enabled.store(
                 enabled && !self.revoked.load(Ordering::Acquire),
                 Ordering::Release,
@@ -176,7 +258,7 @@ impl Session {
             if enabled {
                 return;
             }
-            for connection in connections.values() {
+            for connection in state.entries.values() {
                 connection.request.abort();
                 let _ = connection.downstream.shutdown(Shutdown::Both);
                 if let Some(upstream) = &connection.upstream {
@@ -184,6 +266,111 @@ impl Session {
                 }
             }
         }
+    }
+
+    fn begin_route_migration(&self, deadline: Instant) -> BridgeResult<RouteDrainReport> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err("relayUnavailable".into());
+        }
+        let (staged_generation, closed_count) = {
+            let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
+            if self.revoked.load(Ordering::Acquire) {
+                return Err("relayUnavailable".into());
+            }
+            if !matches!(state.binding.mode, RelayMode::General(_)) {
+                return Err("invalidRequest".into());
+            }
+            self.enabled.store(false, Ordering::Release);
+            state.binding.route_generation = state.binding.route_generation.wrapping_add(1);
+            let staged_generation = state.binding.route_generation;
+            let mut closed_count = 0usize;
+            for connection in state.entries.values() {
+                if connection.route_generation < staged_generation {
+                    closed_count += 1;
+                    connection.request.abort();
+                    let _ = connection.downstream.shutdown(Shutdown::Both);
+                    if let Some(upstream) = &connection.upstream {
+                        let _ = upstream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+            (staged_generation, closed_count)
+        };
+        loop {
+            let pending_connections = {
+                let state = self.connections.lock().map_err(|_| "stateUnavailable")?;
+                state
+                    .entries
+                    .values()
+                    .filter(|entry| entry.route_generation < staged_generation)
+                    .count()
+            };
+            if pending_connections == 0 {
+                return Ok(RouteDrainReport {
+                    staged_generation,
+                    closed_count,
+                    pending_connections: 0,
+                    timed_out: false,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(RouteDrainReport {
+                    staged_generation,
+                    closed_count,
+                    pending_connections,
+                    timed_out: true,
+                });
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+
+    fn commit_route_migration(
+        &self,
+        expected_staged_generation: u64,
+        next_upstream: ProxyEndpoint,
+        next_mode: RelayMode,
+        proxy_identity: Option<String>,
+        active_proxy_revision: u64,
+    ) -> BridgeResult<RouteBinding> {
+        let ip = next_upstream
+            .host
+            .parse::<IpAddr>()
+            .map_err(|_| "relayUnavailable")?;
+        if !ip.is_loopback()
+            || next_upstream.protocol == ProxyProtocol::Unknown
+            || !matches!(next_mode, RelayMode::General(_))
+        {
+            return Err("relayUnavailable".into());
+        }
+        let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
+        if self.revoked.load(Ordering::Acquire) {
+            return Err("relayUnavailable".into());
+        }
+        if state.binding.route_generation != expected_staged_generation {
+            return Err("activeChanged".into());
+        }
+        if !state.entries.is_empty() {
+            return Err("relayCleanupPending".into());
+        }
+        let next_binding = RouteBinding {
+            route_generation: expected_staged_generation.wrapping_add(1),
+            upstream: next_upstream,
+            mode: next_mode,
+            proxy_identity,
+            active_proxy_revision,
+        };
+        state.binding = next_binding.clone();
+        self.enabled.store(true, Ordering::Release);
+        Ok(next_binding)
+    }
+
+    fn current_binding(&self) -> BridgeResult<RouteBinding> {
+        self.connections
+            .lock()
+            .map(|state| state.binding.clone())
+            .map_err(|_| "stateUnavailable".into())
     }
 }
 
@@ -301,7 +488,14 @@ impl AuthenticatedRelay {
         listener
             .set_nonblocking(true)
             .map_err(|_| "relayUnavailable")?;
-        let session = Arc::new(Session::new()?);
+        let initial_binding = RouteBinding {
+            route_generation: 1,
+            upstream: upstream.clone(),
+            mode,
+            proxy_identity: None,
+            active_proxy_revision: 0,
+        };
+        let session = Arc::new(Session::new(initial_binding)?);
         if verification_gate.is_some() {
             session.set_enabled(false);
         }
@@ -311,7 +505,7 @@ impl AuthenticatedRelay {
         let ai_route = Arc::new(Mutex::new(ai_route));
         let worker_route = Arc::clone(&ai_route);
         let worker_gate = verification_gate.clone();
-        let route_upstream = upstream.clone();
+        let route_upstream = upstream;
         let worker = thread::Builder::new()
             .name("proxyenv-authenticated-relay".into())
             .spawn(move || {
@@ -356,13 +550,16 @@ impl AuthenticatedRelay {
                                     continue;
                                 }
                             }
-                            // Pause also closes clients waiting in an HTTP/SOCKS handshake.
+                            // Atomically register connection and capture its indivisible RouteBinding.
                             let (abort, registration) = AbortHandle::new_pair();
-                            let Ok(owned) = worker_session.track(&downstream, abort.clone()) else {
+                            let Ok((owned, binding)) =
+                                worker_session.track_for_current_route(&downstream, abort.clone())
+                            else {
                                 let _ = downstream.shutdown(Shutdown::Both);
                                 continue;
                             };
-                            let endpoint = upstream.clone();
+                            let endpoint = binding.upstream;
+                            let active_mode = binding.mode;
                             let route = worker_route.lock().ok().and_then(|route| route.clone());
                             let _ = thread::Builder::new()
                                 .name("proxyenv-authenticated-connection".into())
@@ -370,7 +567,7 @@ impl AuthenticatedRelay {
                                     let _ = handle(
                                         downstream,
                                         endpoint,
-                                        mode,
+                                        active_mode,
                                         &owned,
                                         route,
                                         abort,
@@ -471,6 +668,58 @@ impl AuthenticatedRelay {
         self.session.set_enabled(enabled);
     }
 
+    /// Stage 1 of controlled dynamic upstream migration (DR02 + DR06):
+    /// closes the old route generation entrance, aborts & shuts down all
+    /// old-generation connections without closing the stable ingress listener,
+    /// and waits up to `deadline` for them to untrack.
+    #[allow(dead_code)]
+    pub(super) fn begin_route_migration(
+        &self,
+        deadline: Instant,
+    ) -> BridgeResult<RouteDrainReport> {
+        self.session.begin_route_migration(deadline)
+    }
+
+    /// Stage 2 of controlled dynamic upstream migration (DR01 + DR02):
+    /// atomically publishes the verified next upstream under the single
+    /// linearization mutex, advancing `route_generation` and re-opening ingress
+    /// ONLY if the relay is unrevoked, matches `expected_staged_generation`,
+    /// and has zero remaining old-generation connections.
+    #[allow(dead_code)]
+    pub(super) fn commit_route_migration(
+        &self,
+        expected_staged_generation: u64,
+        next_upstream: ProxyEndpoint,
+        proxy_identity: Option<String>,
+        active_proxy_revision: u64,
+    ) -> BridgeResult<RouteBinding> {
+        let next_mode = RelayMode::General(next_upstream.protocol);
+        self.session.commit_route_migration(
+            expected_staged_generation,
+            next_upstream,
+            next_mode,
+            proxy_identity,
+            active_proxy_revision,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn abort_route_migration_and_pause(&self) {
+        self.session.set_enabled(false);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn current_binding(&self) -> BridgeResult<RouteBinding> {
+        self.session.current_binding()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn route_generation(&self) -> u64 {
+        self.session
+            .current_binding()
+            .map_or(0, |binding| binding.route_generation)
+    }
+
     #[cfg(test)]
     pub(super) fn is_enabled(&self) -> bool {
         self.session.enabled.load(Ordering::Acquire)
@@ -512,9 +761,7 @@ impl AuthenticatedRelay {
             let connections = self.session.connections.lock();
             let report = RelayClose {
                 listener_stopped: self.worker.is_none(),
-                pending_connections: connections
-                    .as_ref()
-                    .map_or(0, |connections| connections.len()),
+                pending_connections: connections.as_ref().map_or(0, |state| state.entries.len()),
                 failed: self.worker_failed || connections.is_err(),
             };
             drop(connections);
@@ -733,6 +980,11 @@ fn handle_socks5(
         return Err("relayUnauthorized");
     }
     let request = read_socks_request(&mut downstream)?;
+    // Only SOCKS5 TCP CONNECT (0x01) is supported; reject BIND/UDP ASSOCIATE explicitly.
+    if request.get(1) != Some(&1) {
+        let _ = downstream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return Err("invalidRequest");
+    }
     let mut upstream_stream = connect_upstream(&upstream)?;
     owned.attach_upstream(&upstream_stream)?;
     upstream_stream
@@ -882,7 +1134,20 @@ mod tests {
         };
         let (downstream, mut client) = pair();
         let (upstream, mut server) = pair();
-        let session = Arc::new(Session::new().unwrap());
+        let session = Arc::new(
+            Session::new(RouteBinding {
+                route_generation: 1,
+                upstream: ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7897,
+                    protocol: ProxyProtocol::Http,
+                },
+                mode: RelayMode::General(ProxyProtocol::Http),
+                proxy_identity: None,
+                active_proxy_revision: 1,
+            })
+            .unwrap(),
+        );
         let owned = session
             .track(&downstream, AbortHandle::new_pair().0)
             .unwrap();
@@ -891,14 +1156,14 @@ mod tests {
         let mut byte = [0];
         assert_connection_closed(client.read(&mut byte));
         assert_connection_closed(server.read(&mut byte));
-        assert_eq!(session.connections.lock().unwrap().len(), 1);
+        assert_eq!(session.connections.lock().unwrap().entries.len(), 1);
         assert!(session
             .track(&downstream, AbortHandle::new_pair().0)
             .is_err());
         session.set_enabled(true);
         assert_eq!(owned.attach_upstream(&upstream), Err("relayUnauthorized"));
         drop(owned);
-        assert!(session.connections.lock().unwrap().is_empty());
+        assert!(session.connections.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -928,12 +1193,12 @@ mod tests {
             .write_all(b"POST /v1/responses HTTP/1.1\r\n")
             .unwrap();
         for _ in 0..100 {
-            if !relay.session.connections.lock().unwrap().is_empty() {
+            if !relay.session.connections.lock().unwrap().entries.is_empty() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(!relay.session.connections.lock().unwrap().is_empty());
+        assert!(!relay.session.connections.lock().unwrap().entries.is_empty());
         relay.set_enabled(false);
         let mut byte = [0];
         assert_connection_closed(pending.read(&mut byte));
@@ -1737,5 +2002,500 @@ mod tests {
         assert!(relay
             .close_until(Instant::now() + Duration::from_secs(1))
             .complete());
+    }
+
+    fn spawn_tagged_http_upstream(tag: &'static str) -> (ProxyEndpoint, Arc<AtomicU64>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&hits);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let Ok(head) = read_head(&mut stream) else {
+                    continue;
+                };
+                let head_str = String::from_utf8_lossy(&head);
+                if head_str.starts_with("CONNECT ") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 {
+                            let mut reply = format!("{tag}:").into_bytes();
+                            reply.extend_from_slice(&buf[..n]);
+                            let _ = stream.write_all(&reply);
+                        }
+                    }
+                } else {
+                    let body = format!("upstream={tag}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        (
+            ProxyEndpoint {
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                port,
+                protocol: ProxyProtocol::Http,
+            },
+            hits,
+        )
+    }
+
+    fn spawn_tagged_socks5_upstream(
+        tag: &'static str,
+        protocol: ProxyProtocol,
+    ) -> (ProxyEndpoint, Arc<AtomicU64>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&hits);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut peek = [0u8; 1];
+                if stream.peek(&mut peek).unwrap_or(0) == 1 && peek[0] == 5 {
+                    let Ok(_) = read_socks_frame(&mut stream, 2, |h| usize::from(h[1])) else {
+                        continue;
+                    };
+                    if stream.write_all(&[5, 0]).is_err() {
+                        continue;
+                    }
+                    let Ok(req) = read_socks_request(&mut stream) else {
+                        continue;
+                    };
+                    if req.get(1) != Some(&1) {
+                        let _ = stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+                        continue;
+                    }
+                    let _ = stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]);
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 {
+                            let mut reply = format!("{tag}:").into_bytes();
+                            reply.extend_from_slice(&buf[..n]);
+                            let _ = stream.write_all(&reply);
+                        }
+                    }
+                } else if protocol == ProxyProtocol::Mixed && read_head(&mut stream).is_ok() {
+                    let body = format!("mixed-http={tag}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        (
+            ProxyEndpoint {
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                port,
+                protocol,
+            },
+            hits,
+        )
+    }
+
+    fn socks5_connect_echo(relay_port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, relay_port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client.write_all(&[5, 1, 0]).unwrap();
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).unwrap();
+        assert_eq!(method, [5, 0]);
+        // CONNECT 127.0.0.1:443
+        client
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0x01, 0xbb])
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], 5);
+        assert_eq!(reply[1], 0);
+        client.write_all(payload).unwrap();
+        let _ = client.shutdown(Shutdown::Write);
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn dr_t01_t02_dynamic_relay_migrates_http_and_connect_on_stable_ingress_port() {
+        let (upstream_a, hits_a) = spawn_tagged_http_upstream("A");
+        let (upstream_b, hits_b) = spawn_tagged_http_upstream("B");
+        let relay =
+            AuthenticatedRelay::start(upstream_a.clone(), RelayMode::General(ProxyProtocol::Http))
+                .unwrap();
+        let stable_port = relay.port();
+        assert_eq!(relay.route_generation(), 1);
+
+        // Plain HTTP goes to A
+        let resp_a = exchange(
+            stable_port,
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        assert!(resp_a.ends_with("upstream=A"), "{resp_a}");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        // CONNECT bidirectional tunnel goes to A
+        let mut connect_a = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_port)).unwrap();
+        connect_a
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        connect_a
+            .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+            .unwrap();
+        let head_a = read_head(&mut connect_a).unwrap();
+        assert!(String::from_utf8_lossy(&head_a).starts_with("HTTP/1.1 200"));
+        connect_a.write_all(b"ping-a").unwrap();
+        let _ = connect_a.shutdown(Shutdown::Write);
+        let mut echo_a = Vec::new();
+        connect_a.read_to_end(&mut echo_a).unwrap();
+        assert_eq!(echo_a, b"A:ping-a");
+
+        // Controlled hot migration A -> B without closing the stable ingress listener
+        let drain = relay
+            .begin_route_migration(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(drain.complete(), "{drain:?}");
+        assert_eq!(relay.port(), stable_port);
+        assert!(relay.is_running());
+
+        let binding = relay
+            .commit_route_migration(
+                drain.staged_generation,
+                upstream_b.clone(),
+                Some("v2rayn".into()),
+                2,
+            )
+            .unwrap();
+        assert_eq!(relay.port(), stable_port);
+        assert_eq!(binding.upstream, upstream_b);
+        assert_eq!(binding.active_proxy_revision, 2);
+        assert!(binding.route_generation > 1);
+
+        let hits_a_before = hits_a.load(Ordering::SeqCst);
+        // New plain HTTP request goes strictly to B
+        let resp_b = exchange(
+            stable_port,
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        assert!(resp_b.ends_with("upstream=B"), "{resp_b}");
+        assert_eq!(hits_a.load(Ordering::SeqCst), hits_a_before);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // New CONNECT bidirectional tunnel goes strictly to B
+        let mut connect_b = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_port)).unwrap();
+        connect_b
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        connect_b
+            .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+            .unwrap();
+        let head_b = read_head(&mut connect_b).unwrap();
+        assert!(String::from_utf8_lossy(&head_b).starts_with("HTTP/1.1 200"));
+        connect_b.write_all(b"ping-b").unwrap();
+        let _ = connect_b.shutdown(Shutdown::Write);
+        let mut echo_b = Vec::new();
+        connect_b.read_to_end(&mut echo_b).unwrap();
+        assert_eq!(echo_b, b"B:ping-b");
+        assert_eq!(hits_a.load(Ordering::SeqCst), hits_a_before);
+    }
+
+    #[test]
+    fn dr_t03_t04_socks5_tcp_connect_and_mixed_migration_rejects_udp_associate() {
+        let (socks_a, hits_a) = spawn_tagged_socks5_upstream("SA", ProxyProtocol::Socks5);
+        let (mixed_b, hits_b) = spawn_tagged_socks5_upstream("MB", ProxyProtocol::Mixed);
+        let relay =
+            AuthenticatedRelay::start(socks_a.clone(), RelayMode::General(ProxyProtocol::Socks5))
+                .unwrap();
+        let stable_port = relay.port();
+
+        assert_eq!(
+            socks5_connect_echo(stable_port, b"hello-sa"),
+            b"SA:hello-sa"
+        );
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // UDP ASSOCIATE (0x03) must be rejected without forwarding upstream
+        let mut udp_client = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_port)).unwrap();
+        udp_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        udp_client.write_all(&[5, 1, 0]).unwrap();
+        let mut m = [0u8; 2];
+        udp_client.read_exact(&mut m).unwrap();
+        assert_eq!(m, [5, 0]);
+        udp_client
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut udp_reply = [0u8; 10];
+        udp_client.read_exact(&mut udp_reply).unwrap();
+        assert_eq!(
+            udp_reply[1], 7,
+            "UDP ASSOCIATE must be rejected with command-not-supported"
+        );
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // Migrate Socks5 -> Mixed on the exact same stable port
+        assert!(protocols_compatible_for_hot_migration(
+            ProxyProtocol::Socks5,
+            ProxyProtocol::Mixed
+        ));
+        let drain = relay
+            .begin_route_migration(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(drain.complete());
+        relay
+            .commit_route_migration(
+                drain.staged_generation,
+                mixed_b,
+                Some("clash-verge".into()),
+                3,
+            )
+            .unwrap();
+
+        // Both SOCKS5 and HTTP now route through Mixed upstream B on the same port
+        assert_eq!(
+            socks5_connect_echo(stable_port, b"hello-mb"),
+            b"MB:hello-mb"
+        );
+        let http_resp = exchange(
+            stable_port,
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        assert!(http_resp.ends_with("mixed-http=MB"), "{http_resp}");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dr_t08_protocol_compatibility_matrix_blocks_unsafe_conversions() {
+        assert!(protocols_compatible_for_hot_migration(
+            ProxyProtocol::Http,
+            ProxyProtocol::Http
+        ));
+        assert!(protocols_compatible_for_hot_migration(
+            ProxyProtocol::Http,
+            ProxyProtocol::Mixed
+        ));
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Http,
+            ProxyProtocol::Socks5
+        ));
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Http,
+            ProxyProtocol::Unknown
+        ));
+
+        assert!(protocols_compatible_for_hot_migration(
+            ProxyProtocol::Socks5,
+            ProxyProtocol::Socks5
+        ));
+        assert!(protocols_compatible_for_hot_migration(
+            ProxyProtocol::Socks5,
+            ProxyProtocol::Mixed
+        ));
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Socks5,
+            ProxyProtocol::Http
+        ));
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Socks5,
+            ProxyProtocol::Unknown
+        ));
+
+        assert!(protocols_compatible_for_hot_migration(
+            ProxyProtocol::Mixed,
+            ProxyProtocol::Mixed
+        ));
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Mixed,
+            ProxyProtocol::Http
+        ));
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Mixed,
+            ProxyProtocol::Socks5
+        ));
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Mixed,
+            ProxyProtocol::Unknown
+        ));
+
+        assert!(!protocols_compatible_for_hot_migration(
+            ProxyProtocol::Unknown,
+            ProxyProtocol::Mixed
+        ));
+    }
+
+    #[test]
+    fn dr_t11_t12_t17_old_generation_aborted_late_attach_rejected_and_revoked_cannot_commit() {
+        // Blocking upstream so an in-flight connection stays open during migration
+        let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let blocker_port = blocker.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = blocker.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = read_head(&mut stream);
+                let _ = accepted_tx.send(());
+                let mut byte = [0u8; 1];
+                assert_connection_closed(stream.read(&mut byte));
+            }
+        });
+        let (upstream_b, _) = spawn_tagged_http_upstream("B");
+        let relay = AuthenticatedRelay::start(
+            ProxyEndpoint {
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                port: blocker_port,
+                protocol: ProxyProtocol::Http,
+            },
+            RelayMode::General(ProxyProtocol::Http),
+        )
+        .unwrap();
+
+        // 1. Live in-flight connection is aborted and drained by begin_route_migration
+        let mut inflight = test_relay_client(&relay);
+        inflight
+            .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let drain = relay
+            .begin_route_migration(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(drain.complete(), "{drain:?}");
+        assert!(drain.closed_count >= 1);
+        let mut byte = [0u8; 1];
+        assert_connection_closed(inflight.read(&mut byte));
+        server_thread.join().unwrap();
+
+        // 2. Stale generation and non-loopback commits fail closed
+        assert_eq!(
+            relay
+                .commit_route_migration(drain.staged_generation + 99, upstream_b.clone(), None, 2,)
+                .unwrap_err(),
+            "activeChanged"
+        );
+        assert_eq!(
+            relay
+                .commit_route_migration(
+                    drain.staged_generation,
+                    ProxyEndpoint {
+                        host: "198.51.100.10".into(),
+                        port: 8080,
+                        protocol: ProxyProtocol::Http,
+                    },
+                    None,
+                    2,
+                )
+                .unwrap_err(),
+            "relayUnavailable"
+        );
+
+        // 3. Commit succeeds for exact staged generation, then late old-gen attach fails
+        relay
+            .commit_route_migration(drain.staged_generation, upstream_b.clone(), None, 2)
+            .unwrap();
+        let pair_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _peer = TcpStream::connect(pair_listener.local_addr().unwrap()).unwrap();
+        let (held_down, _) = pair_listener.accept().unwrap();
+        let held = relay
+            .session
+            .track(&held_down, AbortHandle::new_pair().0)
+            .unwrap();
+        let timed_out = relay.begin_route_migration(Instant::now()).unwrap();
+        assert!(timed_out.timed_out);
+        assert_eq!(timed_out.pending_connections, 1);
+        assert_eq!(
+            relay
+                .commit_route_migration(timed_out.staged_generation, upstream_b.clone(), None, 3)
+                .unwrap_err(),
+            "relayCleanupPending"
+        );
+        assert_eq!(held.attach_upstream(&held_down), Err("relayUnauthorized"));
+        relay.abort_route_migration_and_pause();
+        assert!(!relay.is_enabled());
+        assert_eq!(
+            relay.current_binding().unwrap().route_generation,
+            timed_out.staged_generation
+        );
+        drop(held);
+
+        // 4. Revoked relay can NEVER commit or reopen
+        relay.revoke();
+        assert_eq!(
+            relay
+                .commit_route_migration(timed_out.staged_generation, upstream_b, None, 4)
+                .unwrap_err(),
+            "relayUnavailable"
+        );
+        assert!(!relay.is_enabled());
+    }
+
+    #[test]
+    fn dr_t19_ai_route_isolation_holds_across_general_proxy_dynamic_migration() {
+        let (ai_upstream, ai_rx) = upstream();
+        let ai = AuthenticatedRelay::start(ai_upstream, RelayMode::AiHttp).unwrap();
+        let (gen_a, hits_a) = spawn_tagged_http_upstream("GA");
+        let (gen_b, hits_b) = spawn_tagged_http_upstream("GB");
+        let proxy = AuthenticatedRelay::start_with_ai_route(
+            gen_a,
+            RelayMode::General(ProxyProtocol::Http),
+            Some(ai.ai_route(15721)),
+        )
+        .unwrap();
+        let stable_port = proxy.port();
+
+        // Migrate general proxy GA -> GB
+        let drain = proxy
+            .begin_route_migration(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(drain.complete());
+        proxy
+            .commit_route_migration(drain.staged_generation, gen_b, Some("v2rayn".into()), 2)
+            .unwrap();
+
+        // General traffic now routes to GB
+        let gen_resp = exchange(
+            stable_port,
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        assert!(gen_resp.ends_with("upstream=GB"), "{gen_resp}");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // Valid AI route still works through the migrated general proxy without leaking to GB
+        let ai_req = format!(
+            "POST http://127.0.0.1:15721/v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 0\r\n\r\n",
+            ai.token().as_str()
+        );
+        assert!(exchange(stable_port, &ai_req).starts_with("HTTP/1.1 200"));
+        assert!(ai_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // Paused AI lane still returns 502 and NEVER leaks to migrated GB
+        ai.set_enabled(false);
+        assert!(exchange(stable_port, &ai_req).starts_with("HTTP/1.1 502"));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // Invalid/stale AI token still returns 401 after AI resumes
+        ai.set_enabled(true);
+        let bad_ai_req = format!(
+            "POST http://127.0.0.1:15721/v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 0\r\n\r\n",
+            "0".repeat(64)
+        );
+        assert!(exchange(stable_port, &bad_ai_req).starts_with("HTTP/1.1 401"));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
     }
 }
