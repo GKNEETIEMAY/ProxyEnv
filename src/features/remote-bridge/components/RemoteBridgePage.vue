@@ -89,8 +89,9 @@ const localProxyCheck = ref<CheckSnapshot>({ state: "idle", checkedAt: null });
 const ccCheck = ref<CheckSnapshot>({ state: "idle", checkedAt: null });
 let networkRefreshRevision = 0;
 const busy = ref(false);
+const migratingProxy = ref(false);
 const error = ref<unknown>();
-const feedback = ref<"copied" | "tested" | "ports" | "terminal">();
+const feedback = ref<"copied" | "tested" | "ports" | "terminal" | "migrated">();
 const sessionCopying = ref(false);
 const sessionCopied = ref(false);
 let sessionCopyTimer:ReturnType<typeof setTimeout>|undefined;
@@ -213,7 +214,7 @@ const canStartConnection = computed(() => !!selectedTarget.value?.available
   && (windowsApproved.value ? proxy.value && proxyAvailable.value && !cc.value : (proxy.value || cc.value) && (!proxy.value || proxyAvailable.value) && (!cc.value || ccUsable.value))
   && ccLocalPort.value >= 1024 && ccLocalPort.value <= 65535);
 const errorText = computed(() => error.value ? bridgeError(error.value, props.copy) : "");
-const feedbackText = computed(() => feedback.value ? ({ copied: props.copy.rbCopied, tested: props.copy.rbTested, ports: props.copy.rbPortsGenerated, terminal: props.copy.rbTerminalLaunched })[feedback.value] : "");
+const feedbackText = computed(() => feedback.value ? ({ copied: props.copy.rbCopied, tested: props.copy.rbTested, ports: props.copy.rbPortsGenerated, terminal: props.copy.rbTerminalLaunched, migrated: props.copy.rbMigrateProxySucceeded })[feedback.value] : "");
 useNotification(errorText, "error", "remote-operation");
 useNotification(() => feedback.value && feedback.value !== "ports" ? feedbackText.value : "", "success", "remote-feedback");
 useNotification(connectionSaveErrorText, "error", "remote-connection-save");
@@ -753,6 +754,23 @@ function launchTerminal() {
   void perform(() => remoteBackend.launchManualTerminal());
 }
 
+const migrationCandidate = computed(() => props.summary.networkMigrationCandidate ?? null);
+const migrationSwitching = computed(() => migratingProxy.value || props.summary.networkMigrationState === "switching");
+function migrateNetworkProxy() {
+  const candidate = migrationCandidate.value;
+  if (!candidate || !candidate.protocolCompatible || busy.value || migrationSwitching.value || props.updateLocked) return;
+  void perform(async () => {
+    migratingProxy.value = true;
+    try {
+      const next = await remoteBackend.migrateProxy(candidate.candidateId, candidate.revision);
+      emit("connected", next);
+      feedback.value = "migrated";
+    } finally {
+      migratingProxy.value = false;
+    }
+  });
+}
+
 async function resolveSessionCommand():Promise<string> {
   if (sessionCommand.value) return sessionCommand.value;
   if (sessionCommandRequest) return sessionCommandRequest;
@@ -1029,7 +1047,20 @@ onBeforeUnmount(() => {
         </div>
 
         <template v-else>
-          <p v-if="summary.status === 'stale'" class="notice notice-warning">{{ copy.rbStaleHint }}</p>
+          <p v-if="migrationSwitching" class="notice notice-warning" role="status">{{ copy.rbMigrateProxySwitching }}</p>
+          <p v-else-if="summary.networkMigrationState === 'cleanupIncomplete'" class="notice notice-warning" role="alert">{{ copy.rbMigrateProxyCleanupIncomplete }}</p>
+          <div v-else-if="migrationCandidate" class="notice notice-warning remote-migration-banner" role="status">
+            <p>
+              <strong>{{ copy.rbMigrateProxyTitle }}</strong>
+              {{ (migrationCandidate.sameClientIdentity ? copy.rbMigrateProxySameClientHint : copy.rbMigrateProxyHint)
+                .replace("{client}", migrationCandidate.clientName)
+                .replace("{endpoint}", `${migrationCandidate.host}:${migrationCandidate.port}`)
+                .replace("{protocol}", migrationCandidate.protocol) }}
+            </p>
+            <p v-if="!migrationCandidate.protocolCompatible">{{ copy.rbMigrateProxyIncompatible }}</p>
+            <button v-else class="primary-action remote-migrate-proxy-action" type="button" :disabled="busy || migrationSwitching || updateLocked || !sshConnected" @click="migrateNetworkProxy">{{ copy.rbMigrateProxyAction }}</button>
+          </div>
+          <p v-else-if="summary.status === 'stale'" class="notice notice-warning">{{ copy.rbStaleHint }}</p>
           <div v-if="needsAttention" class="notice notice-warning" role="alert">
             <p>{{ copy.rbReconnectAttention }} {{ summary.error ? bridgeError(summary.error, copy) : '' }}</p>
             <button class="primary-action" type="button" :disabled="busy" @click="reconnectManually">{{ copy.rbReconnectAction }}</button>

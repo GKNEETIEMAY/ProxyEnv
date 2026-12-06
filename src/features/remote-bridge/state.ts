@@ -16,7 +16,7 @@ export interface RuntimeDiagnostics { running:boolean; observations:DiagnosticSn
 export interface BridgeSummary { diagnostics?:DiagnosticSnapshot; security?:SecuritySnapshot }
 export interface BridgeSummary { sessionEnvironmentCommand?:string|null }
 export type UserProxyPortState = "unknown" | "matched" | "mismatch" | "notSet" | "disabled" | "invalidSettings" | "readFailed" | "unsupportedProxy" | "notCompared";
-export interface BridgeEvent { timestamp:number; level:"info"|"warning"|"error"; component:"ssh"|"generalProxy"|"aiRoute"|"sessionEnvironment"|"vscode"|"codex"|"claude"|"skills"; action:"connect"|"disconnect"|"transportLost"|"reconnect"|"serverDirect"|"egressTest"|"toolVerify"|"toolDiscovery"|"environmentSetup"|"vscodeSetup"|"toolSetup"|"credentialClear"|"enable"|"disable"; outcome:"success"|"warning"|"failed"|"started"; errorCode:BridgeErrorCategory|null; durationMs:number|null }
+export interface BridgeEvent { timestamp:number; level:"info"|"warning"|"error"; component:"ssh"|"generalProxy"|"aiRoute"|"sessionEnvironment"|"vscode"|"codex"|"claude"|"skills"; action:"connect"|"disconnect"|"transportLost"|"reconnect"|"serverDirect"|"egressTest"|"toolVerify"|"toolDiscovery"|"environmentSetup"|"vscodeSetup"|"toolSetup"|"credentialClear"|"enable"|"disable"|"migrate"; outcome:"success"|"warning"|"failed"|"started"; errorCode:BridgeErrorCategory|null; durationMs:number|null }
 export type RemoteTargetSource = "openssh" | "vscode" | "mobaxterm" | "manual";
 export type SshAuthMode = "nonInteractive" | "interactive";
 export type SshAuthMethod = "identityFile" | "agent" | "password" | "keyboardInteractive" | "unknown";
@@ -64,9 +64,23 @@ export interface TargetPlatformProbe {
   shell?: "cmd" | "powerShell";
   windowsBridge?: WindowsBridgeView;
 }
+export type NetworkMigrationState = "idle" | "switching" | "paused" | "cleanupIncomplete";
+export interface NetworkMigrationCandidate {
+  candidateId: string;
+  clientName: string;
+  host: string;
+  port: number;
+  protocol: ProxyEndpoint["protocol"];
+  protocolCompatible: boolean;
+  sameClientIdentity: boolean;
+  revision: number;
+}
 export interface BridgeSummary {
   targetPlatform?: TargetPlatform;
   windowsBridge?: WindowsBridgeView;
+  routeGeneration?: number;
+  networkMigrationState?: NetworkMigrationState;
+  networkMigrationCandidate?: NetworkMigrationCandidate | null;
 }
 export type BridgeCapability = "proxy" | "cc";
 export interface BridgeCapabilityChange { targetId: string; capability: BridgeCapability; enabled: boolean; expectedRevision: number; ccLocalPort: number }
@@ -153,6 +167,7 @@ export const remoteBackend = {
   connect: (request: BridgeRequest) => invoke<BridgeSummary>("remote_bridge_connect", { request, confirmed:true }),
   disconnect: () => invoke<BridgeSummary>("remote_bridge_disconnect", { confirmed:true }),
   setCapability: (change: BridgeCapabilityChange) => invoke<BridgeSummary>("remote_bridge_set_capability", { change, confirmed:true }),
+  migrateProxy: (candidateId: string, expectedRevision: number) => invoke<BridgeSummary>("remote_bridge_migrate_proxy", { candidateId, expectedRevision, confirmed: true }),
   retryReconnect: () => invoke<BridgeSummary>("remote_bridge_retry_reconnect"),
   test: () => invoke<void>("remote_bridge_test"),
   launchProxyTerminal: () => invoke<void>("remote_bridge_launch_proxy_terminal"),

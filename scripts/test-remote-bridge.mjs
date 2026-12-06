@@ -2232,4 +2232,64 @@ test("work package B: host key confirmation, backend probe cancellation, platfor
   await secondRun;
   assert.equal(scopedState.pending.value, false);
   assert.equal(scopedState.platform.value, "linux");
+
+  // C-T28: Remounted / sibling useRemoteTargetPlatform instances generate globally unique probeIds.
+  const crossInstanceProbes = [];
+  const targetA = vue.ref({ id: "host-remount", available: true });
+  const targetB = vue.ref({ id: "host-remount", available: true });
+  const instA = useRemoteTargetPlatform(
+    targetA,
+    () => ({ target: null }),
+    async (id, probeId) => { crossInstanceProbes.push(probeId); return { targetId: id, platform: "linux", status: "confirmed" }; },
+    () => {},
+  );
+  const instB = useRemoteTargetPlatform(
+    targetB,
+    () => ({ target: null }),
+    async (id, probeId) => { crossInstanceProbes.push(probeId); return { targetId: id, platform: "linux", status: "confirmed" }; },
+    () => {},
+  );
+  await instA.checkPlatform();
+  await instB.checkPlatform();
+  assert.equal(crossInstanceProbes.length, 2);
+  assert.notEqual(crossInstanceProbes[0], crossInstanceProbes[1], "remounted instances must never collide on probeId");
+});
+
+test("C-T29 and DR-T22: Dynamic Relay UI/IPC contract and 4-locale migration/Windows error coverage", () => {
+  const page = readFileSync("src/features/remote-bridge/components/RemoteBridgePage.vue", "utf8");
+  const stateTs = readFileSync("src/features/remote-bridge/state.ts", "utf8");
+  const messages = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
+  const commandsRs = readFileSync("src-tauri/src/commands/remote_bridge.rs", "utf8");
+
+  // Frontend submits ONLY candidateId + expectedRevision + confirmed:true (never host/port/protocol/identity).
+  assert.match(stateTs, /migrateProxy:\s*\(candidateId:\s*string,\s*expectedRevision:\s*number\)\s*=>\s*invoke<BridgeSummary>\("remote_bridge_migrate_proxy",\s*\{\s*candidateId,\s*expectedRevision,\s*confirmed:\s*true\s*\}\)/);
+  assert.match(page, /remoteBackend\.migrateProxy\(candidate\.candidateId,\s*candidate\.revision\)/);
+  assert.match(page, /:disabled="busy \|\| migrationSwitching \|\| updateLocked \|\| !sshConnected"/);
+  assert.match(commandsRs, /pub async fn remote_bridge_migrate_proxy\(/);
+
+  // All 4 locales define every Dynamic Relay migration copy key and map migration/Windows error codes.
+  for (const key of [
+    "rbMigrateProxyTitle",
+    "rbMigrateProxyHint",
+    "rbMigrateProxySameClientHint",
+    "rbMigrateProxyAction",
+    "rbMigrateProxySwitching",
+    "rbMigrateProxyIncompatible",
+    "rbMigrateProxyCleanupIncomplete",
+    "rbMigrateProxyBusy",
+    "rbMigrateProxySucceeded",
+  ]) {
+    assert.equal((messages.match(new RegExp(`${key}:`, "g")) ?? []).length, 4, `${key} must exist in all 4 locales`);
+  }
+  for (const code of [
+    "proxyProtocolIncompatible",
+    "migrationInProgress",
+    "reconnectInProgress",
+    "windowsAuthRevoked",
+    "windowsAuthExpired",
+    "windowsBridgeUnavailable",
+    "windowsManagedTerminalBusy",
+  ]) {
+    assert.ok(messages.includes(`"${code}"`), `${code} must be mapped in bridgeError()`);
+  }
 });

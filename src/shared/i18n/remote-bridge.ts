@@ -75,6 +75,15 @@ const extensionEn = {
   rbModelTitle:'Codex model routing',rbModelFollow:'Follow the local Codex model',rbModelFollowHint:'Remote Codex keeps its native model and capability metadata. RouteSpan resolves only the local request target for each request.',rbModelCurrent:'Current local model',rbModelResolved:'Resolved',rbModelAmbiguous:'Ambiguous',rbModelUnsupported:'Not resolved',rbModelInvalid:'Local profile invalid',rbModelRules:'Compatibility fallbacks',rbModelRulesHint:'Used only when automatic resolution cannot map an incoming model. Automatic local resolution always wins.',rbModelIncoming:'Incoming model',rbModelDisplay:'Local display name',rbModelCanonical:'Canonical model',rbModelAdd:'Add fallback',rbModelRemove:'Remove',rbModelNoRules:'No compatibility fallbacks.',rbModelRuleValid:'Valid',rbModelRuleStale:'Stale',rbModelRuleAmbiguous:'Ambiguous',rbModelRuleInvalid:'Invalid',rbModelSaveError:'Could not save local model routing settings.',
   rbProfileTitle:'Codex client profile',rbProfileFollow:'Follow the local Codex profile',rbProfileHint:'While the Codex bridge is running, RouteSpan checks file modification times every 2 seconds. A detected change is debounced, fully validated and synchronized by hash.',rbProfileModel:'Selected model',rbProfilePrivacy:'Only the selected model and opaque model catalog are copied. Credentials, provider URLs and unrelated settings are excluded.',rbProfileDisabled:'Sync disabled',rbProfileNotStarted:'Not started',rbProfileSynced:'Synchronized',rbProfileLocalChanged:'Local change detected',rbProfileRemoteChanged:'Remote change detected',rbProfileConflict:'Configuration conflict',rbProfileInvalid:'Local profile invalid',rbProfileUnavailable:'Remote unavailable',rbProfileRestartRequired:'Synchronized · restart Codex',
   rbSkillsTitle:'Remote Skills',rbSkillsHint:'CC Switch links are selected for the matching remote agent by default. RouteSpan checks them while connected and safely removes only that agent\'s projection when its link is removed.',rbSkillsEmpty:'No CC Switch-managed linked Skills were found.',rbSkillEnable:'Enable',rbSkillDisable:'Disable',rbSkillNotLinked:'Not linked',rbSkillNotSynced:'Not synchronized',rbSkillSynced:'Synchronized',rbSkillChanged:'Local change detected',rbSkillConflict:'Remote name conflict',rbSkillUnavailable:'Unavailable',rbSkillRestart:'Start a new agent session if the remote tool does not discover the Skill immediately.',rbSkillError:'The Skill could not be projected safely. RouteSpan did not overwrite foreign remote content.',
+  rbMigrateProxyTitle:'Local proxy upstream changed.',
+  rbMigrateProxyHint:'Detected {client} ({endpoint}, {protocol}). The SSH transport and remote port remain connected, and the network lane will not switch silently. Confirm to migrate to this upstream (in-flight proxy requests may be interrupted).',
+  rbMigrateProxySameClientHint:'{client} moved to {endpoint} ({protocol}). The SSH transport and remote port remain connected. Confirm to migrate the network lane to the new endpoint (in-flight proxy requests may be interrupted).',
+  rbMigrateProxyAction:'Migrate network proxy',
+  rbMigrateProxySwitching:'Migrating the network proxy upstream… Existing network connections are closing while the SSH transport and remote port remain connected.',
+  rbMigrateProxyIncompatible:'Protocol incompatible: the active remote proxy protocol cannot switch cleanly to this upstream without changing remote environment settings. Keep the lane paused or reconnect with a compatible proxy.',
+  rbMigrateProxyCleanupIncomplete:'Previous network connections did not finish closing within the budget. The network lane stays paused to prevent mixed traffic until cleanup completes.',
+  rbMigrateProxyBusy:'Another network migration or reconnection is already in progress. Wait for it to finish before retrying.',
+  rbMigrateProxySucceeded:'Network proxy upstream migrated; SSH transport and remote port remained unchanged.',
 };
 type ExtensionLabels = { [K in keyof typeof extensionEn]: string };
 const extensionZh: ExtensionLabels = {
@@ -154,6 +163,15 @@ const extensionZh: ExtensionLabels = {
   rbModelTitle:'Codex 模型路由',rbModelFollow:'跟随本机 Codex 模型',rbModelFollowHint:'远端 Codex 保留原生模型名称和能力元数据；RouteSpan 每次请求只解析本地目标模型。',rbModelCurrent:'当前本机模型',rbModelResolved:'已解析',rbModelAmbiguous:'存在歧义',rbModelUnsupported:'无法解析',rbModelInvalid:'本机配置无效',rbModelRules:'兼容映射',rbModelRulesHint:'仅在自动解析无法匹配传入模型时使用；本机自动解析始终优先。',rbModelIncoming:'传入模型',rbModelDisplay:'本机显示名称',rbModelCanonical:'规范模型',rbModelAdd:'添加映射',rbModelRemove:'移除',rbModelNoRules:'暂无兼容映射。',rbModelRuleValid:'有效',rbModelRuleStale:'已失效',rbModelRuleAmbiguous:'存在歧义',rbModelRuleInvalid:'无效',rbModelSaveError:'无法保存本机模型路由设置。',
   rbProfileTitle:'Codex 客户端配置',rbProfileFollow:'跟随本机 Codex 配置',rbProfileHint:'仅在 Codex Bridge 运行时每 2 秒轻量检查文件修改时间；发现变化后防抖，再完整校验并按哈希同步。',rbProfileModel:'当前模型',rbProfilePrivacy:'只同步选中模型和原样模型目录，不复制凭据、Provider 地址及其它无关设置。',rbProfileDisabled:'同步已关闭',rbProfileNotStarted:'尚未开始',rbProfileSynced:'已同步',rbProfileLocalChanged:'检测到本机变化',rbProfileRemoteChanged:'检测到远端变化',rbProfileConflict:'配置冲突',rbProfileInvalid:'本机配置无效',rbProfileUnavailable:'远端不可用',rbProfileRestartRequired:'已同步 · 请重启 Codex',
   rbSkillsTitle:'远端 Skills',rbSkillsHint:'CC Switch 链接默认同步到对应远端智能体。桥接期间会动态检查；某个工具的链接被移除后，只安全移除该智能体的远端投影。',rbSkillsEmpty:'未发现 CC Switch 管理并链接到工具目录的 Skill。',rbSkillEnable:'启用',rbSkillDisable:'停用',rbSkillNotLinked:'未链接',rbSkillNotSynced:'未同步',rbSkillSynced:'已同步',rbSkillChanged:'检测到本机变化',rbSkillConflict:'远端同名冲突',rbSkillUnavailable:'暂不可用',rbSkillRestart:'如果远端工具没有立即发现 Skill，请新建一个 Agent 会话。',rbSkillError:'无法安全投影该 Skill，RouteSpan 未覆盖远端非托管内容。',
+  rbMigrateProxyTitle:'本机代理上游已变化。',
+  rbMigrateProxyHint:'检测到 {client}（{endpoint}，{protocol}）。SSH 传输与远端入口保持连接，网络通道不会静默切换；确认后可热迁移至新上游（进行中的代理请求可能中断）。',
+  rbMigrateProxySameClientHint:'{client} 已变更监听端口至 {endpoint}（{protocol}）。SSH 传输与远端入口保持连接；确认后可将网络通道迁移至新端点（进行中的代理请求可能中断）。',
+  rbMigrateProxyAction:'迁移远程网络代理',
+  rbMigrateProxySwitching:'正在迁移网络代理上游… 正在关闭旧代次代理连接，SSH 传输与远端入口保持不变。',
+  rbMigrateProxyIncompatible:'协议不兼容：当前远端代理协议与新上游不兼容，不能在保持远端环境不变的前提下热切换。请保持暂停，或使用兼容协议重新建立能力。',
+  rbMigrateProxyCleanupIncomplete:'旧代次网络连接未在限定时间内完成清退。为避免新旧流量混用，网络通道保持暂停，待清理完成后再操作。',
+  rbMigrateProxyBusy:'当前已有网络迁移或重连正在进行，请等待完成后重试。',
+  rbMigrateProxySucceeded:'已迁移远程网络代理上游，SSH 传输与远端入口保持不变。',
 };
 const extensionJa: ExtensionLabels = {
   rbUpdateInProgress: "更新の準備中です。設定 → バージョン情報でインストールを中止すると、ブリッジを変更できます。",
@@ -232,6 +250,15 @@ const extensionJa: ExtensionLabels = {
   rbModelTitle:'Codex モデル経路',rbModelFollow:'ローカル Codex モデルに追従',rbModelFollowHint:'リモート Codex は元のモデル名と機能メタデータを保持し、RouteSpan は要求ごとにローカル対象モデルだけを解決します。',rbModelCurrent:'現在のローカルモデル',rbModelResolved:'解決済み',rbModelAmbiguous:'曖昧',rbModelUnsupported:'解決不可',rbModelInvalid:'ローカル設定が無効',rbModelRules:'互換フォールバック',rbModelRulesHint:'自動解決で受信モデルを対応付けられない場合のみ使用します。自動解決が常に優先です。',rbModelIncoming:'受信モデル',rbModelDisplay:'ローカル表示名',rbModelCanonical:'正規モデル',rbModelAdd:'フォールバックを追加',rbModelRemove:'削除',rbModelNoRules:'互換フォールバックはありません。',rbModelRuleValid:'有効',rbModelRuleStale:'期限切れ',rbModelRuleAmbiguous:'曖昧',rbModelRuleInvalid:'無効',rbModelSaveError:'ローカルモデル経路設定を保存できません。',
   rbProfileTitle:'Codex クライアント設定',rbProfileFollow:'ローカル Codex 設定に追従',rbProfileHint:'Codex Bridge の実行中だけ、2 秒ごとに更新時刻を軽量確認します。変更時はデバウンス後に全体を検証し、ハッシュで同期します。',rbProfileModel:'選択中のモデル',rbProfilePrivacy:'選択モデルとモデルカタログの原文だけを同期し、認証情報、Provider URL、無関係な設定は除外します。',rbProfileDisabled:'同期無効',rbProfileNotStarted:'未開始',rbProfileSynced:'同期済み',rbProfileLocalChanged:'ローカル変更を検出',rbProfileRemoteChanged:'リモート変更を検出',rbProfileConflict:'設定競合',rbProfileInvalid:'ローカル設定が無効',rbProfileUnavailable:'リモート利用不可',rbProfileRestartRequired:'同期済み・Codex の再起動が必要',
   rbSkillsTitle:'リモート Skills',rbSkillsHint:'CC Switch のリンクは、対応するリモート Agent へ既定で同期されます。接続中は動的に確認し、リンクが削除された場合はその Agent の投影だけを安全に削除します。',rbSkillsEmpty:'CC Switch が管理するリンク済み Skill が見つかりません。',rbSkillEnable:'有効化',rbSkillDisable:'無効化',rbSkillNotLinked:'未リンク',rbSkillNotSynced:'未同期',rbSkillSynced:'同期済み',rbSkillChanged:'ローカル変更を検出',rbSkillConflict:'リモート名が競合',rbSkillUnavailable:'利用不可',rbSkillRestart:'リモートツールがすぐに Skill を認識しない場合は、新しい Agent セッションを開始してください。',rbSkillError:'Skill を安全に投影できませんでした。RouteSpan はリモートの非管理コンテンツを上書きしていません。',
+  rbMigrateProxyTitle:'ローカルプロキシの上流が変更されました。',
+  rbMigrateProxyHint:'{client}（{endpoint}、{protocol}）を検出しました。SSH 転送とリモート入口は維持され、自動では切り替わりません。確認して移行できます（進行中の接続は中断される場合があります）。',
+  rbMigrateProxySameClientHint:'{client} のポートが {endpoint}（{protocol}）に変更されました。SSH 転送とリモート入口は維持されます。確認して新しい接続先へ移行できます（進行中の接続は中断される場合があります）。',
+  rbMigrateProxyAction:'ネットワークプロキシを移行',
+  rbMigrateProxySwitching:'ネットワークプロキシの上流を移行中… 旧世代の接続を閉じています。SSH 転送とリモート入口は維持されます。',
+  rbMigrateProxyIncompatible:'プロトコル非互換：現在のリモートプロキシ設定のままではこの上流へ安全に切り替えられません。一時停止を維持するか、互換プロトコルで再接続してください。',
+  rbMigrateProxyCleanupIncomplete:'旧世代の接続終了が制限時間内に完了しませんでした。混在を防ぐためネットワークレーンは一時停止のままです。',
+  rbMigrateProxyBusy:'別のネットワーク移行または再接続が進行中です。完了後に再試行してください。',
+  rbMigrateProxySucceeded:'ネットワークプロキシの上流を移行しました。SSH 転送とリモート入口は変更されていません。',
 };
 const extensionKo: ExtensionLabels = {
   rbUpdateInProgress: "업데이트 준비 중입니다. 설정 → 정보에서 설치를 취소하면 브리지를 변경할 수 있습니다.",
@@ -310,6 +337,15 @@ const extensionKo: ExtensionLabels = {
   rbModelTitle:'Codex 모델 라우팅',rbModelFollow:'로컬 Codex 모델 따르기',rbModelFollowHint:'원격 Codex는 기존 모델 이름과 기능 메타데이터를 유지하고 RouteSpan는 요청마다 로컬 대상 모델만 확인합니다.',rbModelCurrent:'현재 로컬 모델',rbModelResolved:'확인됨',rbModelAmbiguous:'모호함',rbModelUnsupported:'확인할 수 없음',rbModelInvalid:'로컬 설정 오류',rbModelRules:'호환 대체 규칙',rbModelRulesHint:'자동 해석이 수신 모델을 연결하지 못할 때만 사용합니다. 자동 해석이 항상 우선합니다.',rbModelIncoming:'수신 모델',rbModelDisplay:'로컬 표시 이름',rbModelCanonical:'표준 모델',rbModelAdd:'대체 규칙 추가',rbModelRemove:'삭제',rbModelNoRules:'호환 대체 규칙이 없습니다.',rbModelRuleValid:'유효',rbModelRuleStale:'오래됨',rbModelRuleAmbiguous:'모호함',rbModelRuleInvalid:'무효',rbModelSaveError:'로컬 모델 라우팅 설정을 저장할 수 없습니다.',
   rbProfileTitle:'Codex 클라이언트 설정',rbProfileFollow:'로컬 Codex 설정 따르기',rbProfileHint:'Codex Bridge가 실행 중일 때만 2초마다 수정 시간을 가볍게 확인합니다. 변경 시 디바운스 후 전체 검증과 해시 동기화를 수행합니다.',rbProfileModel:'선택한 모델',rbProfilePrivacy:'선택 모델과 원본 모델 카탈로그만 동기화하며 자격 증명, Provider URL 및 무관한 설정은 제외합니다.',rbProfileDisabled:'동기화 꺼짐',rbProfileNotStarted:'시작 안 됨',rbProfileSynced:'동기화됨',rbProfileLocalChanged:'로컬 변경 감지',rbProfileRemoteChanged:'원격 변경 감지',rbProfileConflict:'설정 충돌',rbProfileInvalid:'로컬 설정 오류',rbProfileUnavailable:'원격 사용 불가',rbProfileRestartRequired:'동기화됨 · Codex 재시작 필요',
   rbSkillsTitle:'원격 Skills',rbSkillsHint:'CC Switch 링크는 해당 원격 Agent에 기본으로 동기화됩니다. 연결 중에 동적으로 확인하며 링크가 제거되면 해당 Agent의 투영만 안전하게 제거합니다.',rbSkillsEmpty:'CC Switch가 관리하는 연결된 Skill을 찾지 못했습니다.',rbSkillEnable:'활성화',rbSkillDisable:'비활성화',rbSkillNotLinked:'연결 안 됨',rbSkillNotSynced:'동기화 안 됨',rbSkillSynced:'동기화됨',rbSkillChanged:'로컬 변경 감지',rbSkillConflict:'원격 이름 충돌',rbSkillUnavailable:'사용 불가',rbSkillRestart:'원격 도구가 Skill을 즉시 찾지 못하면 새 Agent 세션을 시작하세요.',rbSkillError:'Skill을 안전하게 투영할 수 없습니다. RouteSpan는 원격의 관리되지 않은 내용을 덮어쓰지 않았습니다.',
+  rbMigrateProxyTitle:'로컬 프록시 업스트림이 변경되었습니다.',
+  rbMigrateProxyHint:'{client}({endpoint}, {protocol})가 감지되었습니다. SSH 전송과 원격 포트는 유지되며 자동으로 전환되지 않습니다. 확인 후 마이그레이션할 수 있습니다(진행 중인 요청이 중단될 수 있습니다).',
+  rbMigrateProxySameClientHint:'{client} 포트가 {endpoint}({protocol})로 변경되었습니다. SSH 전송과 원격 포트는 유지됩니다. 확인 후 새 엔드포인트로 마이그레이션할 수 있습니다(진행 중인 요청이 중단될 수 있습니다).',
+  rbMigrateProxyAction:'네트워크 프록시 마이그레이션',
+  rbMigrateProxySwitching:'네트워크 프록시 업스트림을 마이그레이션하는 중… 기존 연결을 닫고 있으며 SSH 전송과 원격 포트는 유지됩니다.',
+  rbMigrateProxyIncompatible:'프로토콜 비호환: 현재 원격 프록시 프로토콜은 원격 환경 변경 없이 이 업스트림으로 전환할 수 없습니다. 일시 중지를 유지하거나 호환 프록시로 다시 연결하세요.',
+  rbMigrateProxyCleanupIncomplete:'이전 세대 연결 정리가 제한 시간 내에 끝나지 않았습니다. 트래픽 혼용을 막기 위해 네트워크 레인은 일시 중지 상태를 유지합니다.',
+  rbMigrateProxyBusy:'다른 네트워크 마이그레이션 또는 재연결이 이미 진행 중입니다. 완료 후 다시 시도하세요.',
+  rbMigrateProxySucceeded:'네트워크 프록시 업스트림을 마이그레이션했습니다. SSH 전송과 원격 포트는 유지되었습니다.',
 };
 const flowEn = {
   rbSimpleView: "Overview", rbAdvancedView: "Advanced", rbViewMode: "Bridge detail level", rbToolsTitle: "AI tools", rbSkillsSummary: "{synced} of {total} synchronized", rbTargetAvailable: "Available", rbTargetUnavailableShort: "Unavailable", rbConnections: "Remote connections", rbCapabilitySelection: "Connection capabilities", rbCapabilitySelectionHint: "Choose what this SSH bridge should provide. Available capabilities are enabled by default.", rbOpenTerminal: "Open terminal", rbDiagnostics: "Diagnostics",
@@ -1254,6 +1290,8 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (value === "rootForbidden") return copy.rbRootForbiddenError;
   if (value === "jsonEditorMissing") return copy.rbJsonEditorMissingError;
   if (["portInUse","invalidPort"].includes(value)) return copy.rbPortError;
+  if (value === "proxyProtocolIncompatible") return copy.rbMigrateProxyIncompatible;
+  if (["migrationInProgress", "reconnectInProgress"].includes(value)) return copy.rbMigrateProxyBusy;
   if (["proxyUnavailable","activeChanged"].includes(value)) return copy.rbActiveError;
   return copy.rbFailed;
 }
