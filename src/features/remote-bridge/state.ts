@@ -45,11 +45,17 @@ export interface ToolVerificationResult { tool: RemoteToolId; verification: Remo
 export interface BridgeSummary { status: BridgeStatus; target: RemoteTarget | null; proxy: BridgeEndpoint | null; runtimeExpectedProxyPort?: number | null; runtimeProxyMatch?: UserProxyPortState; cc: BridgeEndpoint | null; proxyStatus: BridgeStatus | null; ccStatus: BridgeStatus | null; activeProxyRevision: number | null; environment: string; codexConfigured: boolean; claudeConfigured: boolean; codexProfileState?: ProfileSyncState; claudeProfileState?: ProfileSyncState; tools?: RemoteToolState[]; codexExtension?: string | null; claudeExtension?: string | null; error: string | null; sshAuth: SshAuthState; postConnectStatus?:PostConnectStatus; sessionEnvironmentState?:RemoteRuntimeState; vscodeState?:RemoteRuntimeState; codexState?:RemoteRuntimeState; claudeState?:RemoteRuntimeState; skillsState?:RemoteRuntimeState; postConnectError?:string|null; timings?:PhaseTiming[] }
 export interface BridgeRequest { targetId: string; proxyPort: number | null; ccPort: number | null; ccLocalPort: number; expectedRevision: number }
 export type TargetPlatform = "linux" | "windows" | "unknown" | "unsupported";
+export type WindowsApprovalState = "unreviewed" | "approved" | "expired" | "revoked";
+export type RemoteWindowsShell = "cmd" | "powershell51" | "pwsh7";
 export type WindowsAiState = "notEnabled" | "awaitingAuthorization" | "preparing" | "prepared" | "unavailable" | "configurationConflict" | "closed" | "invalidated" | "cleanupIncomplete" | "cleanupFailed";
 export interface WindowsBridgeView {
-  transport: "notPrepared" | "preparing" | "awaitingAuthorization" | "unavailable" | "closing" | "disconnected" | "closedAbnormally" | "cleanupIncomplete";
+  transport: "notPrepared" | "preparing" | "awaitingAuthorization" | "verifyingListener" | "connected" | "authorizationExpired" | "revoked" | "unavailable" | "closing" | "disconnected" | "closedAbnormally" | "cleanupIncomplete";
   terminal: "unprepared" | "awaitingEnvironment" | "prepared" | "unavailable" | "closed";
   ai?: WindowsAiState;
+  approvalState?: WindowsApprovalState;
+  remotePort?: number;
+  supportedShells?: RemoteWindowsShell[];
+  activeShell?: RemoteWindowsShell;
 }
 export interface TargetPlatformProbe {
   targetId: string;
@@ -122,6 +128,9 @@ export const remoteBackend = {
   targets: () => invoke<RemoteTarget[]>("remote_bridge_targets"),
   probeTargetPlatform: (targetId: string, probeId?: string | null) => invoke<TargetPlatformProbe>("remote_bridge_probe_target_os", { targetId, probeId: probeId ?? null }),
   cancelProbe: (targetId: string | null = null, probeId: string | null = null) => invoke<void>("remote_bridge_cancel_probe", { targetId, probeId }),
+  windowsStatus: (targetId: string) => invoke<WindowsBridgeView>("remote_bridge_windows_status", { targetId }),
+  launchWindowsTerminal: (shell: RemoteWindowsShell, workingDir: string | null = null) => invoke<BridgeSummary>("remote_bridge_launch_windows_terminal", { shell, workingDir }),
+  closeWindowsTerminal: () => invoke<BridgeSummary>("remote_bridge_close_windows_terminal"),
   addConnection: (input:ManualConnectionInput) => invoke<RemoteTarget>("remote_bridge_add_connection", { input }),
   pickIdentityFile: (initialPath: string | null = null) => invoke<string | null>("remote_bridge_pick_identity_file", { initialPath }),
   updateConnection: (id:string, input:ManualConnectionInput) => invoke<RemoteTarget>("remote_bridge_update_connection", { id, input }),
@@ -172,10 +181,17 @@ export function useRemoteBridge() {
     if (!isTauri()) return;
     try {
       const next = await remoteBackend.summary();
-      if (!disposed) summary.value = next.targetPlatform === "windows"
-        ? { ...next, status: "unavailable", proxy: null, cc: null, proxyStatus: null, ccStatus: null,
-            codexConfigured: false, claudeConfigured: false, tools: [] }
-        : next;
+      if (!disposed) {
+        const windowsApprovedLive = next.targetPlatform === "windows"
+          && next.windowsBridge?.approvalState === "approved"
+          && next.windowsBridge?.transport === "connected";
+        summary.value = next.targetPlatform === "windows" && !windowsApprovedLive
+          ? { ...next, status: "unavailable", proxy: null, cc: null, proxyStatus: null, ccStatus: null,
+              codexConfigured: false, claudeConfigured: false, tools: [] }
+          : next.targetPlatform === "windows"
+            ? { ...next, cc: null, ccStatus: null, codexConfigured: false, claudeConfigured: false, tools: [] }
+            : next;
+      }
     }
     catch { if (!disposed) summary.value={...summary.value,status:"unavailable"}; }
   }

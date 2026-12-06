@@ -175,7 +175,8 @@ async function probeWithAuth() {
     busy.value = false;
   }
 }
-const platformBlocked = computed(() => selectedPlatform.value === "windows" || selectedPlatform.value === "unsupported");
+const windowsApproved = computed(() => selectedPlatform.value === "windows" && windowsBridge.value?.approvalState === "approved");
+const platformBlocked = computed(() => (selectedPlatform.value === "windows" && !windowsApproved.value) || selectedPlatform.value === "unsupported");
 const platformError = computed(() => probeError.value ? bridgeError(probeError.value, props.copy) : "");
 const reconnecting = computed(() => ["waiting", "retrying"].includes(props.summary.reconnectState ?? ""));
 const needsAttention = computed(() => props.summary.reconnectState === "attentionRequired");
@@ -184,7 +185,15 @@ watch([() => props.summary.status, () => props.summary.reconnectState], ([status
     readinessAnnouncementTarget.value = undefined;
   }
 });
-const live = computed(() => props.summary.targetPlatform !== "windows" && !establishingBridge.value && (["connected", "stale", "unavailable", "connecting"].includes(props.summary.status) || needsAttention.value) && !!props.summary.target);
+const live = computed(() => {
+  const windowsLive = props.summary.targetPlatform === "windows"
+    && props.summary.windowsBridge?.approvalState === "approved"
+    && props.summary.windowsBridge?.transport === "connected";
+  return (props.summary.targetPlatform !== "windows" || windowsLive)
+    && !establishingBridge.value
+    && (["connected", "stale", "unavailable", "connecting"].includes(props.summary.status) || needsAttention.value)
+    && !!props.summary.target;
+});
 const sshConnected = computed(() => live.value && props.summary.status !== "connecting" && !needsAttention.value);
 const { skillGroups, skillPending, refreshSkills, scheduleSkillsPolling, disposeSkills, toggleSkill } = useRemoteSkills({
   backend: remoteBackend,
@@ -201,9 +210,7 @@ const ccService = computed(() => ccCheck.value.state === "checking"
   : ccServiceLabel(props.copy, ccDetection.value));
 const canStartConnection = computed(() => !!selectedTarget.value?.available
   && !platformBlocked.value && !platformPending.value
-  && (proxy.value || cc.value)
-  && (!proxy.value || proxyAvailable.value)
-  && (!cc.value || ccUsable.value)
+  && (windowsApproved.value ? proxy.value && proxyAvailable.value && !cc.value : (proxy.value || cc.value) && (!proxy.value || proxyAvailable.value) && (!cc.value || ccUsable.value))
   && ccLocalPort.value >= 1024 && ccLocalPort.value <= 65535);
 const errorText = computed(() => error.value ? bridgeError(error.value, props.copy) : "");
 const feedbackText = computed(() => feedback.value ? ({ copied: props.copy.rbCopied, tested: props.copy.rbTested, ports: props.copy.rbPortsGenerated, terminal: props.copy.rbTerminalLaunched })[feedback.value] : "");
@@ -966,7 +973,7 @@ onBeforeUnmount(() => {
             <header class="remote-panel-heading remote-current-heading">
               <h2>{{ copy.rbCurrentConnection }}</h2>
               <span v-if="selectedTarget" class="remote-current-state" :class="{ unavailable: platformBlocked }">
-                <span aria-hidden="true"></span>{{ selectedPlatform === 'windows' ? copy.rbStates.unavailable : platformBlocked ? copy.rbTargetUnsupported : copy.rbTargetAvailable }}
+                <span aria-hidden="true"></span>{{ selectedPlatform === 'windows' && !windowsApproved ? copy.rbStates.unavailable : platformBlocked ? copy.rbTargetUnsupported : copy.rbTargetAvailable }}
               </span>
             </header>
 
@@ -996,7 +1003,7 @@ onBeforeUnmount(() => {
                   <span class="remote-capability-copy"><span class="remote-capability-title"><label for="bridge-local-network">{{ copy.rbLocalNetworkTitle }}</label><HelpTooltip :label="copy.rbLocalNetworkTitle" :text="copy.rbLocalNetworkHelp" /></span><small v-if="proxyAvailable" :title="`${activeProxy.candidate?.clientName} · ${activeProxy.candidate?.host}:${activeProxy.candidate?.port}`">{{ activeProxy.candidate?.clientName }} · {{ activeProxy.candidate?.host }}:{{ activeProxy.candidate?.port }}<template v-if="proxyPort"> → 127.0.0.1:{{ proxyPort }}</template></small><small v-else>{{ copy.rbNoProxy }}</small></span>
                   <input id="bridge-local-network" v-model="proxy" class="switch-input" type="checkbox" role="switch" :disabled="!proxyAvailable" @change="rememberProxyChoice" />
                 </div>
-                <div class="remote-capability-choice" :class="{ unavailable: !ccUsable }">
+                <div v-if="!windowsApproved" class="remote-capability-choice" :class="{ unavailable: !ccUsable }">
                   <span class="remote-capability-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24"><path d="M8.5 7.5 5 12l3.5 4.5M15.5 7.5 19 12l-3.5 4.5M13.5 5l-3 14"/></svg>
                   </span>

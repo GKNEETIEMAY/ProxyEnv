@@ -250,6 +250,37 @@ pub fn remote_bridge_cancel_probe(target_id: Option<String>, probe_id: Option<St
 }
 
 #[tauri::command]
+pub async fn remote_bridge_windows_status(
+    target_id: String,
+) -> CommandResult<bridge::WindowsBridgeView> {
+    run("stateRead", Some("ssh"), move || {
+        bridge::windows_target_status(target_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remote_bridge_launch_windows_terminal(
+    shell: String,
+    working_dir: Option<String>,
+) -> CommandResult<Summary> {
+    run("managedTerminal", Some("ssh"), move || {
+        bridge::launch_windows_managed_terminal(shell, working_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remote_bridge_close_windows_terminal() -> CommandResult<Summary> {
+    run(
+        "managedTerminal",
+        Some("ssh"),
+        bridge::close_windows_managed_terminal,
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn remote_bridge_check_network(
     target_id: String,
 ) -> CommandResult<RemoteNetworkObservation> {

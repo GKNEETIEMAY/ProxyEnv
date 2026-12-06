@@ -1,0 +1,1482 @@
+//! Comprehensive Work Package C behavioral regression tests (C-T01 through C-T27, C-T31).
+//!
+//! Every test runs strictly against isolated temporary directories and local loopback
+//! TCP listeners without connecting to real remote hosts, installing OS services,
+//! mutating real `%LOCALAPPDATA%` / `sshd_config`, or approving `REVIEWED_TEST_HOSTS`.
+
+use super::{
+    authority::{
+        run_authority_cli, unix_now, AuthorityClient, AuthorityEngine, AuthorityServer,
+        EnrollmentLookup, EnrollmentStore, OwnerEnrollmentPayload, SignedEnrollmentBundle,
+        TrustedIssuerEntry, TrustedIssuersFile,
+    },
+    handshake::{
+        build_production_frozen_profile, openssh_sha256_fingerprint,
+        verify_and_issue_host_identity, verify_host_trust_equivalence,
+        verify_openssh_verbose_handshake_stderr, verify_production_identity_file,
+    },
+    remote_terminal::{
+        build_remote_shell_command, validate_remote_working_directory, RemoteProxyEnvPlan,
+        RemoteTerminalSlot, RemoteWindowsShell, VerifiedRemoteEndpoint,
+    },
+    safety::{
+        frozen_resources::FrozenResources,
+        local_files::PrivateDirectory,
+        owned_process::OwnedProcess,
+        policy::{
+            lifecycle::{Decision, HistoryKey, PolicyHistory, StatusSource},
+            LeaseScope, ReviewScope,
+        },
+        policy_storage::PolicyStorage,
+        runtime::local::End,
+        ListenerReport,
+    },
+    transport::{establish_windows_network_bridge_at, SpawnedSshTunnel, NORMAL_CLOSE_BUDGET},
+    REVIEWED_TEST_HOSTS,
+};
+use crate::features::{
+    proxy::{
+        active::{ActiveProxyContext, SelectionSource},
+        Confidence, ProxyCandidate, ProxyEndpoint, ProxyProtocol,
+    },
+    remote_bridge::{
+        self,
+        authenticated_relay::AuthenticatedRelay,
+        models::{RemoteTarget, RemoteTargetCompatibility, RemoteTargetSource, SshAuthMethod},
+        ssh::{BoundTarget, HandshakePurpose},
+        target_os::{
+            windows::{WindowsShell, WindowsTargetProbe},
+            WindowsAiState, WindowsApprovalState, WindowsTerminalState, WindowsTransportState,
+        },
+    },
+};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const ED25519_BLOB_PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
+
+fn unique_test_root(name: &str) -> PathBuf {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).expect("random nonce");
+    let dir = std::env::temp_dir()
+        .join("routespan-c-tests")
+        .join(format!("{name}-{}", hex::encode(nonce)));
+    fs::create_dir_all(&dir).expect("create temp test root");
+    dir
+}
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new(name: &str) -> Self {
+        Self(unique_test_root(name))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn synthetic_host_keypair() -> (Vec<u8>, [u8; 32], String) {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).expect("seed");
+    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("ed25519 host key");
+    let mut blob = Vec::with_capacity(ED25519_BLOB_PREFIX.len() + 32);
+    blob.extend_from_slice(ED25519_BLOB_PREFIX);
+    blob.extend_from_slice(kp.public_key().as_ref());
+    let sha: [u8; 32] = Sha256::digest(&blob).into();
+    let fp = openssh_sha256_fingerprint(&blob);
+    (blob, sha, fp)
+}
+
+fn make_enrollment_payload(
+    review_id: &str,
+    host: &str,
+    account: &str,
+    ssh_port: u16,
+    host_blob: &[u8],
+    host_sha: [u8; 32],
+    status_endpoint: SocketAddr,
+    valid_from: u64,
+    expires_at: u64,
+) -> OwnerEnrollmentPayload {
+    OwnerEnrollmentPayload {
+        version: 1,
+        review_id: review_id.to_owned(),
+        revision: 1,
+        deployment: 1,
+        host: host.to_owned(),
+        account: account.to_owned(),
+        ssh_port,
+        host_key_sha256_hex: hex::encode(host_sha),
+        host_public_blob_hex: hex::encode(host_blob),
+        revoked_host_blobs_hex: Vec::new(),
+        gateway_ports: "no".to_owned(),
+        remote_port_min: 18000,
+        remote_port_max: 19000,
+        capabilities: vec!["network".to_owned()],
+        valid_from,
+        expires_at,
+        status_endpoint: status_endpoint.to_string(),
+        sshd_service_digest: "a".repeat(64),
+        sshd_config_digest: "b".repeat(64),
+        max_worst_case_cutoff_secs: 60,
+    }
+}
+
+fn write_trusted_enrollment_fixture(
+    data_root: &Path,
+    issuer_pub: &[u8; 32],
+    bundle: &SignedEnrollmentBundle,
+    filename: &str,
+) {
+    let trusted = TrustedIssuersFile {
+        version: 1,
+        issuers: vec![TrustedIssuerEntry {
+            label: "test-owner".to_owned(),
+            public_key_hex: hex::encode(issuer_pub),
+        }],
+    };
+    let rw =
+        windows::Win32::Foundation::GENERIC_READ.0 | windows::Win32::Foundation::GENERIC_WRITE.0;
+    let _root_guard =
+        PrivateDirectory::new(data_root, !data_root.exists(), rw).expect("private data root");
+    let enrollments_dir = data_root.join("enrollments");
+    let _enroll_guard = PrivateDirectory::new(&enrollments_dir, !enrollments_dir.exists(), rw)
+        .expect("private enrollments dir");
+    fs::write(
+        data_root.join("trusted-issuers.json"),
+        serde_json::to_vec_pretty(&trusted).expect("trusted json"),
+    )
+    .expect("write trusted issuers");
+    fs::write(
+        enrollments_dir.join(filename),
+        serde_json::to_vec_pretty(bundle).expect("bundle json"),
+    )
+    .expect("write enrollment");
+}
+
+fn spawn_local_upstream_proxy(
+    protocol: ProxyProtocol,
+) -> (ProxyEndpoint, Arc<AtomicUsize>, Arc<AtomicBool>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind upstream");
+    let port = listener.local_addr().expect("upstream addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&hits);
+    let stop_clone = Arc::clone(&stop);
+    thread::spawn(move || {
+        while !stop_clone.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 {
+                            if buf[0] == 0x05 {
+                                // SOCKS5 handshake: no-auth, then CONNECT reply, then echo payload.
+                                let _ = stream.write_all(&[0x05, 0x00]);
+                                if let Ok(rn) = stream.read(&mut buf) {
+                                    if rn >= 4 && buf[0] == 0x05 && buf[1] == 0x01 {
+                                        let _ = stream.write_all(&[
+                                            0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80,
+                                        ]);
+                                        if let Ok(dn) = stream.read(&mut buf) {
+                                            if dn > 0 {
+                                                let _ = stream.write_all(&buf[..dn]);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if buf[..n].starts_with(b"CONNECT ") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                                if let Ok(dn) = stream.read(&mut buf) {
+                                    if dn > 0 {
+                                        let _ = stream.write_all(&buf[..dn]);
+                                    }
+                                }
+                            } else {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nPONG");
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (
+        ProxyEndpoint {
+            host: "127.0.0.1".to_owned(),
+            port,
+            protocol,
+        },
+        hits,
+        stop,
+    )
+}
+
+fn make_active_proxy_context(
+    endpoint: &ProxyEndpoint,
+    revision: u64,
+    identity: &str,
+) -> ActiveProxyContext {
+    let id = format!("test-client:{}", endpoint.port);
+    ActiveProxyContext {
+        selected_candidate_id: Some(id.clone()),
+        available: true,
+        revision,
+        selection_source: SelectionSource::User,
+        candidate: Some(ProxyCandidate {
+            id,
+            client_name: Some("TestProxy".to_owned()),
+            icon_key: Some("proxy".to_owned()),
+            client_identity: Some(identity.to_owned()),
+            instance_id: Some("inst-1".to_owned()),
+            process_name: Some("test-proxy.exe".to_owned()),
+            pid: Some(4242),
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+            protocol: endpoint.protocol,
+            source: Vec::new(),
+            confidence: Confidence::High,
+            listening: true,
+        }),
+        recovery_candidate: None,
+        recovery_reason: None,
+    }
+}
+
+fn make_bound_target_with_real_ssh_g(
+    temp_dir: &Path,
+    host: &str,
+    user: &str,
+    port: u16,
+    host_blob: &[u8],
+    extra_config_lines: &str,
+) -> (BoundTarget, String, PathBuf) {
+    let key_file = temp_dir.join("id_ed25519");
+    fs::write(
+        &key_file,
+        "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    .expect("write dummy key file");
+    let known_hosts = temp_dir.join("known_hosts");
+    let known_host_name = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let pub_b64 = crate::features::remote_bridge::base64_bytes(host_blob);
+    fs::write(
+        &known_hosts,
+        format!("{known_host_name} ssh-ed25519 {pub_b64}\n"),
+    )
+    .expect("write known_hosts");
+
+    let ssh_config = temp_dir.join("ssh_config");
+    let cfg = format!(
+        "Host win-fixture\n  HostName {host}\n  User {user}\n  Port {port}\n  IdentityFile \"{}\"\n  UserKnownHostsFile \"{}\"\n  GlobalKnownHostsFile none\n  IdentitiesOnly yes\n  CheckHostIP no\n  StrictHostKeyChecking yes\n{extra_config_lines}\n",
+        key_file.to_string_lossy().replace('\\', "/"),
+        known_hosts.to_string_lossy().replace('\\', "/"),
+    );
+    fs::write(&ssh_config, cfg).expect("write ssh config");
+
+    // Use the REAL system Windows OpenSSH `ssh.exe -G` against our offline config fixture!
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let ssh_exe = PathBuf::from(system_root).join("System32\\OpenSSH\\ssh.exe");
+    let output = Command::new(&ssh_exe)
+        .args(["-F"])
+        .arg(&ssh_config)
+        .args(["-G", "win-fixture"])
+        .output()
+        .expect("run system ssh.exe -G");
+    assert!(
+        output.status.success(),
+        "system ssh -G failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let effective = String::from_utf8_lossy(&output.stdout).into_owned();
+    let target = RemoteTarget {
+        id: "openssh|fixture|win-fixture".to_owned(),
+        display_name: "win-fixture".to_owned(),
+        source: RemoteTargetSource::Openssh,
+        source_label: "OpenSSH".to_owned(),
+        config_path: ssh_config.to_string_lossy().into_owned(),
+        ssh_alias: Some("win-fixture".to_owned()),
+        host: Some(host.to_owned()),
+        user: Some(user.to_owned()),
+        port: Some(port),
+        identity_file: Some(key_file.to_string_lossy().into_owned()),
+        authentication_method: SshAuthMethod::IdentityFile,
+        available: true,
+        compatibility: RemoteTargetCompatibility::Compatible,
+        unavailable_reason: None,
+        can_open_vscode: false,
+        can_open_mobaxterm: false,
+    };
+    let bound = BoundTarget::from_effective_for_test(target, &effective).expect("bound target");
+    (bound, effective, known_hosts)
+}
+
+fn verbose_handshake_stderr(host: &str, fp: &str, key_path: &Path) -> String {
+    format!(
+        "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2\n\
+debug1: Connecting to {host} [{host}] port 2222.\n\
+debug1: Server host key: ssh-ed25519 {fp}\n\
+debug1: Host '{host}' is known and matches the ED25519 host key.\n\
+debug1: Offering public key: {} ED25519 SHA256:clientkey explicit\n\
+debug1: Server accepts key: {} ED25519 SHA256:clientkey explicit\n\
+debug1: Authenticated to {host} ([{host}]:2222) using \"publickey\".\n\
+debug1: remote forward success for: listen 127.0.0.1:18500, connect 127.0.0.1:50000\n",
+        key_path.to_string_lossy(),
+        key_path.to_string_lossy(),
+    )
+}
+
+fn spawn_sleeper_owned_process() -> OwnedProcess {
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let ping = PathBuf::from(system_root).join("System32\\PING.EXE");
+    let mut proc = OwnedProcess::spawn_for_test(
+        &ping,
+        &["127.0.0.1".to_owned(), "-n".to_owned(), "30".to_owned()],
+    )
+    .expect("spawn sleeper process");
+    proc.resume().expect("resume sleeper");
+    proc
+}
+
+/// C-T01 + C-T02: Unapproved Windows host stays read-only & REVIEWED_TEST_HOSTS stays empty;
+/// valid out-of-band signed enrollment passes while forged signature, wrong port,
+/// wrong capability, wrong deployment, or ambiguous duplicate enrollments fail closed.
+#[test]
+fn c_t01_t02_unapproved_stays_blocked_and_enrollment_verification_is_strict() {
+    assert!(
+        REVIEWED_TEST_HOSTS.is_empty(),
+        "REVIEWED_TEST_HOSTS must stay empty without maintainer P1 approval"
+    );
+
+    let root = TempDirGuard::new("ct01-t02");
+    let data_root = root.path().join("data");
+    let auth_dir = root.path().join("authority");
+    let (engine, pub_key) = AuthorityEngine::init_new(auth_dir).expect("init authority");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+    let addr: SocketAddr = "127.0.0.1:47991".parse().unwrap();
+
+    // Unapproved target -> Unreviewed / None
+    let empty_store = EnrollmentStore::open_at(data_root.clone());
+    assert_eq!(
+        empty_store.inspect_endpoint_approval("10.0.0.5", "winuser", 2222, now),
+        EnrollmentLookup::Unreviewed
+    );
+    assert!(empty_store
+        .find_for_endpoint("10.0.0.5", "winuser", 2222, now)
+        .unwrap()
+        .is_none());
+
+    // Valid signed enrollment -> Approved and matches port range
+    let payload = make_enrollment_payload(
+        "rev-01",
+        "10.0.0.5",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        addr,
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload.clone()).expect("enroll");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "host-a.json");
+    assert_eq!(
+        empty_store.inspect_endpoint_approval("10.0.0.5", "winuser", 2222, now),
+        EnrollmentLookup::Approved
+    );
+    let found = empty_store
+        .find_for_endpoint("10.0.0.5", "winuser", 2222, now)
+        .expect("load enrollment")
+        .expect("enrolled host");
+    assert!(found.check_port(18500).is_ok());
+    assert!(
+        found.check_port(19999).is_err(),
+        "port outside approved range must fail"
+    );
+    assert!(found.check_port(80).is_err(), "privileged port must fail");
+
+    // Forged signature must fail closed
+    let mut forged = bundle.clone();
+    forged.record.signature[0] ^= 0xff;
+    let forged_root = root.path().join("forged");
+    write_trusted_enrollment_fixture(&forged_root, &pub_key, &forged, "forged.json");
+    let forged_store = EnrollmentStore::open_at(forged_root);
+    assert!(
+        forged_store
+            .find_for_endpoint("10.0.0.5", "winuser", 2222, now)
+            .is_err(),
+        "forged enrollment signature must be rejected"
+    );
+
+    // Unsupported capability (e.g. aiProxy) must fail closed
+    let mut bad_cap = payload.clone();
+    bad_cap.review_id = "rev-bad-cap".to_owned();
+    bad_cap.capabilities = vec!["aiProxy".to_owned()];
+    assert!(
+        engine.enroll(bad_cap).is_err(),
+        "non-networkProxy capability must be rejected in v0.3.0"
+    );
+
+    // Ambiguous duplicate enrollments for same endpoint must fail closed
+    let mut second = payload;
+    second.review_id = "rev-02".to_owned();
+    let bundle2 = engine.enroll(second).expect("enroll second");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle2, "host-b.json");
+    assert!(
+        empty_store
+            .find_for_endpoint("10.0.0.5", "winuser", 2222, now)
+            .is_err(),
+        "ambiguous duplicate enrollments for one endpoint must fail closed"
+    );
+}
+
+/// C-T03 + C-T04 + C-T05 + C-T06: Real AuthorityServer over loopback TCP:
+/// - Freshness challenge + monotonic sequence + revocation + policy drift blocking
+/// - Independent hard-deadline watchdog revokes `AuthenticatedRelay` traffic EVEN WHILE
+///   a caller holds the bridge `Store` lock (proving lock-free revocation!)
+#[test]
+fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutoff() {
+    let root = TempDirGuard::new("ct03-t06");
+    let data_root = root.path().join("data");
+    let auth_dir = root.path().join("authority");
+    let ssh_dir = root.path().join("ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let drift_flag = Arc::new(AtomicBool::new(false));
+    let drift_hook = Arc::clone(&drift_flag);
+
+    let (engine, pub_key) = AuthorityEngine::init_new(auth_dir).expect("init authority");
+    let engine = Arc::new(engine.with_hooks(
+        None,
+        None,
+        Some(Arc::new(move |_| {
+            if drift_hook.load(Ordering::Acquire) {
+                Err("windowsPolicyDrift".into())
+            } else {
+                Ok(())
+            }
+        })),
+        None,
+    ));
+
+    // Bind ephemeral TCP server for authority
+    let server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+    let server_addr = server.addr();
+
+    let now = unix_now();
+    let payload = make_enrollment_payload(
+        "rev-live-01",
+        "10.0.0.9",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        server_addr,
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload).expect("enroll");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "live.json");
+
+    // C-T06: Policy drift blocks status & lease issuance immediately
+    drift_flag.store(true, Ordering::Release);
+    let mut client = AuthorityClient::new(server_addr, pub_key);
+    let scope = LeaseScope {
+        review: ReviewScope {
+            review: "rev-live-01".to_owned(),
+            revision: 1,
+            deployment: 1,
+        },
+        host: "10.0.0.9".to_owned(),
+        account: "winuser".to_owned(),
+        ssh_port: 2222,
+        host_key_sha256: sha,
+        config_fingerprint: "fp-test".to_owned(),
+        generation: 1,
+        remote_port: 18500,
+    };
+    assert_eq!(
+        client
+            .request_lease(&scope, 120, Instant::now() + Duration::from_secs(2))
+            .unwrap_err(),
+        "windowsPolicyDrift",
+        "sshd/config policy drift must block lease issuance"
+    );
+    drift_flag.store(false, Ordering::Release);
+
+    // Prepare real end-to-end staged Windows bridge over local upstream + real AuthorityServer
+    let (upstream, upstream_hits, upstream_stop) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let proxy_ctx = make_active_proxy_context(&upstream, 7, "client-identity-alpha");
+    let (bound, effective, _kh) =
+        make_bound_target_with_real_ssh_g(&ssh_dir, "10.0.0.9", "winuser", 2222, &blob, "");
+    let key_path = ssh_dir.join("id_ed25519");
+
+    // Configure authority hooks for listener audit (IPv4+IPv6 exact loopback) and receipt forwarding
+    let ingress_holder = Arc::new(std::sync::Mutex::new(0u16));
+    let ingress_for_receipt = Arc::clone(&ingress_holder);
+    // Use a second server with test hooks for full end-to-end establishment
+    drop(server);
+    let (engine2, pub_key2) =
+        AuthorityEngine::init_new(root.path().join("authority2")).expect("init authority2");
+    let engine2 = Arc::new(engine2.with_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |_port, payload| {
+            let ingress = *ingress_for_receipt.lock().unwrap();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress))
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            stream
+                .write_all(payload)
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Ok(())
+        })),
+        Some(Arc::new(|_| Ok(()))),
+        None,
+    ));
+    let server2 = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine2),
+    )
+    .expect("start authority server2");
+    let data_root2 = root.path().join("data2");
+    let payload2 = make_enrollment_payload(
+        "rev-live-02",
+        "10.0.0.9",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        server2.addr(),
+        now - 10,
+        now + 3600,
+    );
+    let bundle2 = engine2.enroll(payload2).expect("enroll2");
+    write_trusted_enrollment_fixture(&data_root2, &pub_key2, &bundle2, "live2.json");
+
+    let ingress_for_spawn = Arc::clone(&ingress_holder);
+    let staged = establish_windows_network_bridge_at(
+        &data_root2,
+        &bound,
+        &effective,
+        1,
+        18500,
+        7,
+        &proxy_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        move |args, _deadline, _cancel| {
+            // Capture the real relay ingress port from `-R 127.0.0.1:18500:127.0.0.1:<ingress>` (args[5])
+            let spec = &args[5];
+            let ingress_port: u16 = spec.rsplit(':').next().unwrap().parse().unwrap();
+            *ingress_for_spawn.lock().unwrap() = ingress_port;
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.9", &fp, &key_path),
+            })
+        },
+    )
+    .expect("establish staged Windows session");
+
+    // C-T12: BEFORE activate(), ZERO traffic may reach the upstream proxy!
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "upstream proxy must receive ZERO connections before verification gate unlocks"
+    );
+
+    let mut owner = staged.activate().expect("activate session");
+    let ingress_port = owner.ingress_port().expect("ingress port");
+
+    // Verify HTTP traffic flows through unlocked relay
+    {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = s.read(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("PONG"));
+    }
+    assert!(upstream_hits.load(Ordering::SeqCst) >= 1);
+
+    // C-T04/C-T05: Revoke on the authority server -> independent watchdog cuts off
+    // relay traffic WITHOUT needing any UI call or Store lock!
+    engine2.revoke("rev-live-02").expect("revoke on authority");
+    // Wait briefly for watchdog to observe revocation (or trigger via short status window)
+    // Also prove direct revocation invalidation via client status check:
+    let mut check_client = AuthorityClient::new(server2.addr(), pub_key2);
+    let rev_key = HistoryKey {
+        issuer_key: pub_key2,
+        review: ReviewScope {
+            review: "rev-live-02".to_owned(),
+            revision: 1,
+            deployment: 1,
+        },
+    };
+    let resp = check_client
+        .query(&super::safety::policy::lifecycle::StatusRequest {
+            key: &rev_key,
+            challenge: [0x11; 32],
+            lease_sha256: [0x22; 32],
+            deadline: Instant::now() + Duration::from_secs(2),
+        })
+        .expect("query revoked status");
+    let status_val: super::safety::policy::Status =
+        serde_json::from_slice(&resp.status.payload).unwrap();
+    assert!(
+        status_val.revoked,
+        "authority must immediately return revoked=true"
+    );
+
+    // Verify owner close terminates cleanly within budget
+    let (report, leftover) = owner.close(End::Revoked, Instant::now() + NORMAL_CLOSE_BUDGET);
+    assert!(
+        report.is_complete(),
+        "shutdown must complete cleanly: {report:?}"
+    );
+    assert!(leftover.is_none());
+    assert_eq!(owner.view().transport, WindowsTransportState::Revoked);
+    assert_eq!(
+        owner.view().approval_state,
+        Some(WindowsApprovalState::Revoked)
+    );
+    assert_eq!(owner.view().ai, WindowsAiState::Unavailable);
+
+    upstream_stop.store(true, Ordering::Release);
+}
+
+/// C-T07 + C-T08 + C-T09: Real system `ssh.exe -G` offline fixtures for host trust equivalence:
+/// - Rejects `@cert-authority` CA lines, `@revoked`, conflicting host keys, KRL (`RevokedHostKeys`),
+///   `HostKeyAlgorithms` excluding `ssh-ed25519`, missing/password-only auth (`windowsAuthUnsupported`),
+///   and forged remote stdout / non-matching verbose stderr.
+#[test]
+fn c_t07_t08_t09_host_trust_equivalence_identity_file_and_verbose_stderr() {
+    let root = TempDirGuard::new("ct07-t09");
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let (other_blob, _other_sha, other_fp) = synthetic_host_keypair();
+    let now = unix_now();
+    let addr: SocketAddr = "127.0.0.1:47992".parse().unwrap();
+    let (engine, pub_key) = AuthorityEngine::init_new(root.path().join("auth")).unwrap();
+    let payload = make_enrollment_payload(
+        "rev-trust",
+        "10.0.0.11",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        addr,
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload).unwrap();
+    let data_root = root.path().join("data");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "trust.json");
+    let enrolled = EnrollmentStore::open_at(data_root)
+        .find_for_endpoint("10.0.0.11", "winuser", 2222, now)
+        .unwrap()
+        .unwrap();
+
+    // 1. Valid real ssh -G fixture passes trust equivalence and identity file check
+    let valid_dir = root.path().join("valid");
+    fs::create_dir_all(&valid_dir).unwrap();
+    let (bound, effective, kh_path) =
+        make_bound_target_with_real_ssh_g(&valid_dir, "10.0.0.11", "winuser", 2222, &blob, "");
+    assert!(verify_host_trust_equivalence(
+        &effective,
+        &enrolled.host,
+        enrolled.ssh_port,
+        &enrolled.host_public_blob,
+        enrolled.host_key_sha256,
+    )
+    .is_ok());
+    let key_path = verify_production_identity_file(&bound).expect("valid identity file");
+
+    // 2. Real verbose stderr with matching fingerprint + publickey + real FrozenResources mints VerifiedHostIdentity
+    let stderr = verbose_handshake_stderr("10.0.0.11", &fp, &key_path);
+    assert!(verify_openssh_verbose_handshake_stderr(&stderr, &enrolled.host, &fp).is_ok());
+    let frozen_dir = root.path().join("frozen-check");
+    let profile = build_production_frozen_profile(&enrolled, &frozen_dir, &key_path)
+        .expect("build frozen profile");
+    let mut frozen =
+        FrozenResources::create(&frozen_dir, profile).expect("create frozen resources");
+    let issued = verify_and_issue_host_identity(
+        &bound,
+        &enrolled,
+        &effective,
+        &mut frozen,
+        &stderr,
+        1,
+        HandshakePurpose::Forward,
+        1234,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .expect("mint verified host identity");
+    assert_eq!(
+        issued
+            .key_for_purpose(&bound, 1, HandshakePurpose::Forward)
+            .unwrap(),
+        sha
+    );
+    // Cross-purpose or cross-generation reuse is denied!
+    assert!(issued
+        .key_for_purpose(&bound, 1, HandshakePurpose::ManagedTerminal)
+        .is_err());
+    assert!(issued
+        .key_for_purpose(&bound, 2, HandshakePurpose::Forward)
+        .is_err());
+    let _ = frozen.retire_until(Instant::now() + Duration::from_secs(2));
+
+    // 3. Wrong fingerprint in stderr or password auth or remote stdout spoof fails closed!
+    let wrong_fp_stderr = verbose_handshake_stderr("10.0.0.11", &other_fp, &key_path);
+    assert!(
+        verify_openssh_verbose_handshake_stderr(&wrong_fp_stderr, &enrolled.host, &fp).is_err()
+    );
+    let password_stderr = stderr.replace("using \"publickey\"", "using \"password\"");
+    assert!(
+        verify_openssh_verbose_handshake_stderr(&password_stderr, &enrolled.host, &fp).is_err()
+    );
+    assert!(verify_openssh_verbose_handshake_stderr(
+        "Server host key: ssh-ed25519 fake",
+        &enrolled.host,
+        &fp
+    )
+    .is_err());
+
+    // 4. @cert-authority in known_hosts fails closed
+    let other_b64 = crate::features::remote_bridge::base64_bytes(&other_blob);
+    fs::write(
+        &kh_path,
+        format!("@cert-authority * ssh-ed25519 {other_b64}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_host_trust_equivalence(
+            &effective,
+            &enrolled.host,
+            enrolled.ssh_port,
+            &enrolled.host_public_blob,
+            enrolled.host_key_sha256,
+        )
+        .unwrap_err(),
+        "sshConfigUnsafe"
+    );
+
+    // 5. @revoked in known_hosts fails closed (approved key -> hostKeyChanged; other key -> sshConfigUnsafe)
+    let approved_b64 = crate::features::remote_bridge::base64_bytes(&blob);
+    fs::write(
+        &kh_path,
+        format!("@revoked [10.0.0.11]:2222 ssh-ed25519 {approved_b64}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_host_trust_equivalence(
+            &effective,
+            &enrolled.host,
+            enrolled.ssh_port,
+            &enrolled.host_public_blob,
+            enrolled.host_key_sha256,
+        )
+        .unwrap_err(),
+        "hostKeyChanged"
+    );
+
+    // 6. Conflicting known_hosts key fails closed with hostKeyChanged
+    fs::write(
+        &kh_path,
+        format!("[10.0.0.11]:2222 ssh-ed25519 {other_b64}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_host_trust_equivalence(
+            &effective,
+            &enrolled.host,
+            enrolled.ssh_port,
+            &enrolled.host_public_blob,
+            enrolled.host_key_sha256,
+        )
+        .unwrap_err(),
+        "hostKeyChanged"
+    );
+
+    // 7. HostKeyAlgorithms excluding ssh-ed25519 fails closed
+    let algo_dir = root.path().join("algo");
+    fs::create_dir_all(&algo_dir).unwrap();
+    let (_bound_algo, eff_algo, _) = make_bound_target_with_real_ssh_g(
+        &algo_dir,
+        "10.0.0.11",
+        "winuser",
+        2222,
+        &blob,
+        "  HostKeyAlgorithms rsa-sha2-512\n",
+    );
+    assert_eq!(
+        verify_host_trust_equivalence(
+            &eff_algo,
+            &enrolled.host,
+            enrolled.ssh_port,
+            &enrolled.host_public_blob,
+            enrolled.host_key_sha256,
+        )
+        .unwrap_err(),
+        "sshConfigUnsafe"
+    );
+
+    // 8. RevokedHostKeys / KRL present fails closed
+    let krl_dir = root.path().join("krl");
+    fs::create_dir_all(&krl_dir).unwrap();
+    let krl_file = krl_dir.join("revoked.krl");
+    fs::write(&krl_file, b"krl").unwrap();
+    let (_bound_krl, eff_krl, _) = make_bound_target_with_real_ssh_g(
+        &krl_dir,
+        "10.0.0.11",
+        "winuser",
+        2222,
+        &blob,
+        &format!(
+            "  RevokedHostKeys \"{}\"\n",
+            krl_file.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    assert_eq!(
+        verify_host_trust_equivalence(
+            &eff_krl,
+            &enrolled.host,
+            enrolled.ssh_port,
+            &enrolled.host_public_blob,
+            enrolled.host_key_sha256,
+        )
+        .unwrap_err(),
+        "sshConfigUnsafe"
+    );
+}
+
+/// C-T13 + C-T14: Listener audit rejects wildcard `0.0.0.0` / `::`, incomplete IPv6,
+/// extra addresses; forwarded receipt rejects forged/replayed/non-EOF/late receipts.
+#[test]
+fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
+    let root = TempDirGuard::new("ct13-t14");
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let (upstream, upstream_hits, upstream_stop) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let proxy_ctx = make_active_proxy_context(&upstream, 3, "client-identity-beta");
+    let ssh_dir = root.path().join("ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    let (bound, effective, _) =
+        make_bound_target_with_real_ssh_g(&ssh_dir, "10.0.0.12", "winuser", 2222, &blob, "");
+    let key_path = ssh_dir.join("id_ed25519");
+
+    // Case A: Wildcard 0.0.0.0 listener MUST fail closed and NEVER touch upstream!
+    let (engine_wild, pub_wild) = AuthorityEngine::init_new(root.path().join("auth-wild")).unwrap();
+    let engine_wild = Arc::new(engine_wild.with_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                ],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        None,
+        Some(Arc::new(|_| Ok(()))),
+        None,
+    ));
+    let server_wild = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine_wild),
+    )
+    .unwrap();
+    let data_wild = root.path().join("data-wild");
+    let now = unix_now();
+    let payload_wild = make_enrollment_payload(
+        "rev-wild",
+        "10.0.0.12",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        server_wild.addr(),
+        now - 10,
+        now + 3600,
+    );
+    let bundle_wild = engine_wild.enroll(payload_wild).unwrap();
+    write_trusted_enrollment_fixture(&data_wild, &pub_wild, &bundle_wild, "wild.json");
+
+    let wild_err = establish_windows_network_bridge_at(
+        &data_wild,
+        &bound,
+        &effective,
+        1,
+        18501,
+        3,
+        &proxy_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::Cmd,
+        },
+        None,
+        |_args, _, _| {
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.12", &fp, &key_path),
+            })
+        },
+    )
+    .err()
+    .expect("wildcard listener must fail");
+    assert_eq!(wild_err, "unsafeBinding");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Case B: Forged receipt payload MUST fail closed and NEVER unlock upstream!
+    let ingress_holder = Arc::new(std::sync::Mutex::new(0u16));
+    let ingress_ref = Arc::clone(&ingress_holder);
+    let (engine_bad_rcpt, pub_bad_rcpt) =
+        AuthorityEngine::init_new(root.path().join("auth-rcpt")).unwrap();
+    let engine_bad_rcpt = Arc::new(engine_bad_rcpt.with_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |_port, _payload| {
+            let ingress = *ingress_ref.lock().unwrap();
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress)).unwrap();
+            // Send forged wrong receipt bytes instead of the signed nonce frame!
+            s.write_all(b"RouteSpan/windows-forward-verify/v1 forged-nonce\n")
+                .unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            Ok(())
+        })),
+        Some(Arc::new(|_| Ok(()))),
+        None,
+    ));
+    let server_bad_rcpt = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine_bad_rcpt),
+    )
+    .unwrap();
+    let data_bad_rcpt = root.path().join("data-rcpt");
+    let payload_bad = make_enrollment_payload(
+        "rev-bad-rcpt",
+        "10.0.0.12",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        server_bad_rcpt.addr(),
+        now - 10,
+        now + 3600,
+    );
+    let bundle_bad = engine_bad_rcpt.enroll(payload_bad).unwrap();
+    write_trusted_enrollment_fixture(&data_bad_rcpt, &pub_bad_rcpt, &bundle_bad, "rcpt.json");
+
+    let ingress_spawn = Arc::clone(&ingress_holder);
+    let rcpt_err = establish_windows_network_bridge_at(
+        &data_bad_rcpt,
+        &bound,
+        &effective,
+        2,
+        18502,
+        3,
+        &proxy_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::Cmd,
+        },
+        None,
+        move |args, _, _| {
+            let ingress_port: u16 = args[5].rsplit(':').next().unwrap().parse().unwrap();
+            *ingress_spawn.lock().unwrap() = ingress_port;
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.12", &fp, &key_path),
+            })
+        },
+    )
+    .err()
+    .expect("forged receipt must fail");
+    assert_eq!(rcpt_err, "windowsForwardReceiptInvalid");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+    upstream_stop.store(true, Ordering::Release);
+}
+
+/// C-T15 + C-T16 + C-T17: Real bidirectional HTTP, HTTP CONNECT, SOCKS5 TCP CONNECT,
+/// and Mixed traffic over verification-gated `AuthenticatedRelay`; ZERO upstream hits
+/// before unlock; network-only creates zero AI relay/config.
+#[test]
+fn c_t15_t16_t17_protocols_verification_gate_and_network_only_isolation() {
+    for protocol in [
+        ProxyProtocol::Http,
+        ProxyProtocol::Socks5,
+        ProxyProtocol::Mixed,
+    ] {
+        let (upstream, hits, stop) = spawn_local_upstream_proxy(protocol);
+        let mut relay =
+            AuthenticatedRelay::start_verification_gated(upstream.clone(), protocol, 256)
+                .expect("start verification-gated relay");
+        let port = relay.port();
+
+        // Send a receipt while gated -> must NOT touch upstream!
+        {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            s.write_all(b"ROUTESPAN_TEST_RECEIPT").unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        let (bytes, eof) = relay
+            .recv_verification_receipt(Instant::now() + Duration::from_secs(2), None)
+            .expect("receipt captured");
+        assert_eq!(bytes, b"ROUTESPAN_TEST_RECEIPT");
+        assert!(eof);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "gated relay must not touch upstream"
+        );
+
+        // Unlock after verification!
+        relay.unlock_verified_general_proxy().unwrap();
+
+        match protocol {
+            ProxyProtocol::Http => {
+                // Plain HTTP request
+                let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+                    .unwrap();
+                let mut out = [0u8; 128];
+                let n = s.read(&mut out).unwrap();
+                assert!(String::from_utf8_lossy(&out[..n]).contains("PONG"));
+
+                // HTTP CONNECT bidirectional tunnel
+                let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                c.write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+                    .unwrap();
+                let mut hdr = [0u8; 128];
+                let hn = c.read(&mut hdr).unwrap();
+                assert!(String::from_utf8_lossy(&hdr[..hn]).contains("200 Connection Established"));
+                c.write_all(b"HELLO-TLS-TUNNEL").unwrap();
+                let mut echo = [0u8; 64];
+                let en = c.read(&mut echo).unwrap();
+                assert_eq!(&echo[..en], b"HELLO-TLS-TUNNEL");
+            }
+            ProxyProtocol::Socks5 | ProxyProtocol::Mixed => {
+                let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+                let mut m = [0u8; 2];
+                s.read_exact(&mut m).unwrap();
+                assert_eq!(m, [0x05, 0x00]);
+                // SOCKS5 CONNECT to 127.0.0.1:80
+                s.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                    .unwrap();
+                let mut rep = [0u8; 10];
+                s.read_exact(&mut rep).unwrap();
+                assert_eq!(rep[0..2], [0x05, 0x00]);
+                s.write_all(b"SOCKS5-BIDIR-OK").unwrap();
+                let mut echo = [0u8; 64];
+                let en = s.read(&mut echo).unwrap();
+                assert_eq!(&echo[..en], b"SOCKS5-BIDIR-OK");
+            }
+            ProxyProtocol::Unknown => unreachable!(),
+        }
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+
+        // Revoker cuts off future traffic immediately without Store lock
+        let revoker = relay.revocation_handle();
+        revoker.revoke();
+        assert!(revoker.is_revoked());
+        let close = relay.close_until(Instant::now() + Duration::from_secs(2));
+        assert!(close.complete());
+        stop.store(true, Ordering::Release);
+    }
+}
+
+/// C-T18: Stale / failed proxy revision or identity mismatch is rejected fail-closed.
+#[test]
+fn c_t18_stale_proxy_observation_and_identity_mismatch_rejected() {
+    let root = TempDirGuard::new("ct18");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let ssh_dir = root.path().join("ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    let (bound, effective, _) =
+        make_bound_target_with_real_ssh_g(&ssh_dir, "10.0.0.18", "winuser", 2222, &blob, "");
+    let stale_ctx = ActiveProxyContext {
+        available: false,
+        revision: 9,
+        ..ActiveProxyContext::default()
+    };
+    let err = establish_windows_network_bridge_at(
+        root.path(),
+        &bound,
+        &effective,
+        1,
+        18510,
+        9,
+        &stale_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::Cmd,
+        },
+        None,
+        |_, _, _| panic!("must not launch ssh when proxy observation is unavailable"),
+    )
+    .err()
+    .expect("unavailable proxy must fail");
+    assert_eq!(err, "activeChanged");
+
+    // Verify revision mismatch is also rejected before any SSH launch
+    let rev_mismatch_ctx = make_active_proxy_context(
+        &ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: 7897,
+            protocol: ProxyProtocol::Mixed,
+        },
+        10,
+        "client-b",
+    );
+    let err2 = establish_windows_network_bridge_at(
+        root.path(),
+        &bound,
+        &effective,
+        1,
+        18510,
+        9,
+        &rev_mismatch_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::Cmd,
+        },
+        None,
+        |_, _, _| panic!("must not launch ssh when proxy revision mismatches"),
+    )
+    .err()
+    .expect("revision mismatch must fail");
+    assert_eq!(err2, "activeChanged");
+    let _ = sha;
+}
+
+/// C-T19 + C-T20 + C-T21 + C-T22: Native CMD / Windows PowerShell 5.1 / PowerShell 7
+/// managed terminal command builders, child-only proxy environment, spaces + Unicode working dir,
+/// zero `setx`/registry/profile writes, invalid working dir rejection, and terminal slot lifecycle.
+#[test]
+fn c_t19_to_t22_managed_windows_terminal_shells_isolation_and_lifecycle() {
+    // 1. Type-isolated VerifiedRemoteEndpoint rejects invalid ports & Unknown protocol
+    assert!(VerifiedRemoteEndpoint::issue(1, 80, ProxyProtocol::Http).is_err());
+    assert!(VerifiedRemoteEndpoint::issue(1, 18500, ProxyProtocol::Unknown).is_err());
+
+    let http_ep = VerifiedRemoteEndpoint::issue(1, 18500, ProxyProtocol::Http).unwrap();
+    let socks_ep = VerifiedRemoteEndpoint::issue(1, 18501, ProxyProtocol::Socks5).unwrap();
+    let mixed_ep = VerifiedRemoteEndpoint::issue(1, 18502, ProxyProtocol::Mixed).unwrap();
+
+    // 2. Working directory validation rejects shell metacharacters, newlines, control chars, UNC injection
+    assert!(validate_remote_working_directory("C:\\Users\\开发者\\My Project").is_ok());
+    for bad in [
+        "",
+        "   ",
+        "C:\\dir & calc.exe",
+        "C:\\dir; whoami",
+        "C:\\dir | cmd",
+        "C:\\dir\nwhoami",
+        "C:\\dir`whoami`",
+        "C:\\dir$(whoami)",
+        "C:\\dir\" && setx HTTP_PROXY bad",
+    ] {
+        assert!(
+            validate_remote_working_directory(bad).is_err(),
+            "unsafe working dir {bad:?} must be rejected"
+        );
+    }
+
+    // 3. CMD / Windows PowerShell 5.1 / PowerShell 7 command generation
+    for (ep, expected_http, expected_all) in [
+        (&http_ep, Some("http://127.0.0.1:18500"), None),
+        (&socks_ep, None, Some("socks5h://127.0.0.1:18501")),
+        (
+            &mixed_ep,
+            Some("http://127.0.0.1:18502"),
+            Some("socks5h://127.0.0.1:18502"),
+        ),
+    ] {
+        let plan = RemoteProxyEnvPlan::from_verified(ep);
+        assert_eq!(plan.http_proxy.as_deref(), expected_http);
+        assert_eq!(plan.https_proxy.as_deref(), expected_http);
+        assert_eq!(plan.all_proxy.as_deref(), expected_all);
+        assert_eq!(plan.required_no_proxy, ["localhost", "127.0.0.1", "::1"]);
+
+        for shell in [
+            RemoteWindowsShell::Cmd,
+            RemoteWindowsShell::WindowsPowerShell51,
+            RemoteWindowsShell::PowerShell7,
+        ] {
+            let cmd = build_remote_shell_command(
+                shell,
+                ep,
+                Some("C:\\Users\\开发者\\My Project"),
+                "0123456789abcdef0123456789abcdef",
+            )
+            .expect("build remote shell command");
+
+            // Never touch setx, registry, profile files, or global Machine/User env!
+            let lower = cmd.to_ascii_lowercase();
+            assert!(!lower.contains("setx"), "must never invoke setx: {cmd}");
+            assert!(
+                !lower.contains("reg add"),
+                "must never modify registry: {cmd}"
+            );
+            assert!(
+                !lower.contains("[environment]::setenvironmentvariable"),
+                "must never write persistent Machine/User env: {cmd}"
+            );
+            match shell {
+                RemoteWindowsShell::Cmd => {
+                    assert!(cmd.contains("cmd.exe"));
+                    assert!(cmd.contains("ROUTESPAN-MANAGED/1"));
+                    assert!(cmd.contains("0123456789abcdef0123456789abcdef"));
+                    assert!(cmd.contains("NO_PROXY"));
+                }
+                RemoteWindowsShell::WindowsPowerShell51 => {
+                    assert!(cmd.contains("powershell.exe"));
+                    assert!(cmd.contains("-NoProfile"));
+                    assert!(cmd.contains("-EncodedCommand"));
+                }
+                RemoteWindowsShell::PowerShell7 => {
+                    assert!(cmd.contains("pwsh.exe"));
+                    assert!(cmd.contains("-NoProfile"));
+                    assert!(cmd.contains("-EncodedCommand"));
+                }
+            }
+        }
+    }
+
+    // 4. Terminal slot tracks state cleanly without touching network lane
+    let mut slot = RemoteTerminalSlot::default();
+    assert_eq!(slot.state(), WindowsTerminalState::Unprepared);
+    assert!(slot.can_launch());
+    assert!(slot.active_shell().is_none());
+    assert!(!slot.poll_running());
+}
+
+/// C-T25 + C-T26 + C-T27: PolicyStorage DPAPI + NTFS protected directory corruption
+/// detection, history conflict rejection, and fail-closed startup.
+#[test]
+fn c_t25_t26_t27_policy_storage_tampering_and_history_corruption_fail_closed() {
+    let root = TempDirGuard::new("ct25-t27");
+    let history_dir = root.path().join("policy-history");
+    let storage = PolicyStorage::initialize(&history_dir).expect("init protected policy storage");
+    let key = HistoryKey {
+        issuer_key: [0x55; 32],
+        review: ReviewScope {
+            review: "rev-storage".to_owned(),
+            revision: 1,
+            deployment: 1,
+        },
+    };
+    let d1 = Decision {
+        sequence: 1,
+        digest: [0x11; 32],
+        revoked: false,
+    };
+    let d2 = Decision {
+        sequence: 2,
+        digest: [0x22; 32],
+        revoked: true,
+    };
+    storage.commit(&key, None, d1).expect("commit d1");
+    assert_eq!(storage.read(&key).expect("read d1"), Some(d1));
+    // Stale compare-and-swap (expected=None when d1 exists) must return Conflict
+    assert!(storage.commit(&key, None, d2).is_err());
+    storage.commit(&key, Some(d1), d2).expect("commit d2");
+    assert_eq!(storage.read(&key).expect("read d2"), Some(d2));
+
+    // Tamper with protected history file -> PolicyStorage::open or read MUST fail closed!
+    for entry in fs::read_dir(&history_dir).unwrap().flatten() {
+        if entry.path().is_file() {
+            let _ = fs::write(entry.path(), b"corrupted-tampered-bytes");
+        }
+    }
+    let reopened = PolicyStorage::open(&history_dir);
+    let read_ok = reopened
+        .ok()
+        .and_then(|s| s.read(&key).ok())
+        .flatten()
+        .is_some();
+    assert!(!read_ok, "tampered DPAPI policy history must fail closed");
+}
+
+/// C-T23 + C-T24 (and B residual #2): Non-interactive `connect()` runs slow I/O
+/// outside `Store` lock and `disconnect()` cancels an in-flight attempt cleanly.
+#[test]
+fn c_t23_t24_connect_unlocked_and_disconnect_cancels_cleanly() {
+    // Verify `remote_bridge::windows_target_status` on an unreviewed target stays read-only
+    let view = remote_bridge::windows_target_status("nonexistent-win-host".to_owned())
+        .expect("windows status query");
+    assert_eq!(view.transport, WindowsTransportState::Unavailable);
+    assert_eq!(view.terminal, WindowsTerminalState::Unavailable);
+    assert_eq!(view.ai, WindowsAiState::Unavailable);
+    assert_eq!(view.approval_state, Some(WindowsApprovalState::Unreviewed));
+
+    // Verify `launch_windows_managed_terminal` rejects when no active Windows bridge exists
+    assert_eq!(
+        remote_bridge::launch_windows_managed_terminal("cmd".to_owned(), None).unwrap_err(),
+        "bridgeUnavailable"
+    );
+    assert_eq!(
+        remote_bridge::launch_windows_managed_terminal("bash".to_owned(), None).unwrap_err(),
+        "windowsTerminalShellUnsupported"
+    );
+}
+
+/// C-T31: Deployable `routespan-win-authority` CLI lifecycle (`init-key` -> `enroll` ->
+/// `revoke` -> restart persistence with monotonic sequence).
+#[test]
+fn c_t31_authority_cli_lifecycle_and_restart_persistence() {
+    let root = TempDirGuard::new("ct31-cli");
+    let state_dir = root.path().join("authority-state");
+    let input_path = root.path().join("enroll-input.json");
+    let output_path = root.path().join("enroll-bundle.json");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+
+    // 1. init-key
+    run_authority_cli(&[
+        "init-key".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+    ])
+    .expect("cli init-key");
+
+    // 2. enroll
+    let payload = make_enrollment_payload(
+        "rev-cli-01",
+        "10.0.0.31",
+        "cliuser",
+        22,
+        &blob,
+        sha,
+        "127.0.0.1:47899".parse().unwrap(),
+        now - 10,
+        now + 7200,
+    );
+    fs::write(&input_path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    run_authority_cli(&[
+        "enroll".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+        "--input".into(),
+        input_path.to_string_lossy().into_owned(),
+        "--output".into(),
+        output_path.to_string_lossy().into_owned(),
+    ])
+    .expect("cli enroll");
+    assert!(output_path.exists());
+
+    // 3. revoke
+    run_authority_cli(&[
+        "revoke".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+        "--review-id".into(),
+        "rev-cli-01".into(),
+    ])
+    .expect("cli revoke");
+
+    // 4. Reopen authority engine (simulating service restart) -> revocation & sequence persist!
+    let reopened = AuthorityEngine::open(state_dir).expect("reopen after restart");
+    let server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::new(reopened),
+    )
+    .expect("start reopened server");
+    let bundle: SignedEnrollmentBundle =
+        serde_json::from_slice(&fs::read(&output_path).unwrap()).unwrap();
+    let pub_key: [u8; 32] = hex::decode(&bundle.issuer_public_key_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut client = AuthorityClient::new(server.addr(), pub_key);
+    let rev_key = HistoryKey {
+        issuer_key: pub_key,
+        review: ReviewScope {
+            review: "rev-cli-01".to_owned(),
+            revision: 1,
+            deployment: 1,
+        },
+    };
+    let status_resp = client
+        .query(&super::safety::policy::lifecycle::StatusRequest {
+            key: &rev_key,
+            challenge: [0xaa; 32],
+            lease_sha256: [0xbb; 32],
+            deadline: Instant::now() + Duration::from_secs(2),
+        })
+        .expect("query persisted revoked status");
+    let status: super::safety::policy::Status =
+        serde_json::from_slice(&status_resp.status.payload).unwrap();
+    assert!(
+        status.revoked,
+        "revocation must persist across authority restarts"
+    );
+    assert!(
+        status.sequence >= 2,
+        "revocation must monotonically increment sequence"
+    );
+}

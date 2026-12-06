@@ -7,18 +7,19 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
-pub(in super::super) const FRESHNESS_DOMAIN: &[u8] = b"RouteSpan/windows-forward-status-proof/v1\0";
+pub(in super::super::super) const FRESHNESS_DOMAIN: &[u8] =
+    b"RouteSpan/windows-forward-status-proof/v1\0";
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
-pub(in super::super) struct HistoryKey {
+pub(in super::super::super) struct HistoryKey {
     pub issuer_key: [u8; 32],
     pub review: ReviewScope,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(in super::super) struct Decision {
+pub(in super::super::super) struct Decision {
     pub sequence: u64,
     pub digest: [u8; 32],
     pub revoked: bool,
@@ -40,14 +41,14 @@ impl Decision {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in super::super) enum HistoryError {
+pub(in super::super::super) enum HistoryError {
     Missing,
     Unavailable,
     Corrupt,
     Conflict,
 }
 
-pub(in super::super) trait PolicyHistory {
+pub(in super::super::super) trait PolicyHistory {
     /// None represents a confirmed never-enrolled scope. Lost enrollment data is Missing.
     fn read(&self, key: &HistoryKey) -> Result<Option<Decision>, HistoryError>;
 
@@ -61,29 +62,29 @@ pub(in super::super) trait PolicyHistory {
     ) -> Result<(), HistoryError>;
 }
 
-pub(in super::super) struct StatusRequest<'a> {
+pub(in super::super::super) struct StatusRequest<'a> {
     pub key: &'a HistoryKey,
     pub challenge: [u8; 32],
     pub lease_sha256: [u8; 32],
     pub deadline: Instant,
 }
 
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(in super::super) struct FreshnessProof {
+pub(in super::super::super) struct FreshnessProof {
     pub challenge: [u8; 32],
     pub lease_sha256: [u8; 32],
     pub status_sha256: [u8; 32],
 }
 
-pub(in super::super) struct OwnedRecord {
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub(in super::super::super) struct OwnedRecord {
     pub payload: Vec<u8>,
     pub signature: Vec<u8>,
 }
 
 impl OwnedRecord {
-    fn borrow(&self) -> SignedRecord<'_> {
+    pub(in super::super::super) fn borrow(&self) -> SignedRecord<'_> {
         SignedRecord {
             payload: &self.payload,
             signature: &self.signature,
@@ -91,32 +92,34 @@ impl OwnedRecord {
     }
 }
 
-pub(in super::super) struct StatusResponse {
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub(in super::super::super) struct StatusResponse {
     pub status: OwnedRecord,
     pub proof: OwnedRecord,
 }
 
-pub(in super::super) struct StatusUnavailable;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super::super) struct StatusUnavailable;
 
-pub(in super::super) trait StatusSource {
+pub(in super::super::super) trait StatusSource {
     /// The independent authority signs a fresh proof for the exact lease and its latest status.
     /// The source must honor the request deadline and bound both records before returning.
     fn query(&mut self, request: &StatusRequest<'_>) -> Result<StatusResponse, StatusUnavailable>;
 }
 
-pub(in super::super) enum Enrollment {
+pub(in super::super::super) enum Enrollment {
     Existing,
     IndependentlyApproved,
 }
 
 #[derive(Debug)]
-pub(in super::super) struct Grant {
+pub(in super::super::super) struct Grant {
     policy: VerifiedPolicy,
     decision: Decision,
 }
 
 #[derive(Debug)]
-pub(in super::super) enum State {
+pub(in super::super::super) enum State {
     Unregistered,
     AwaitingVerification,
     Active(Grant),
@@ -127,18 +130,117 @@ pub(in super::super) enum State {
     Stopped,
 }
 
-pub(in super::super) struct Observation<'a> {
+pub(in super::super::super) struct Observation<'a> {
     pub scope: &'a LeaseScope,
     pub clock: ClockSample,
 }
 
-pub(in super::super) struct PolicyLifecycle<'a> {
+pub(in super::super::super) struct PolicyLifecycle<'a> {
     issuer: &'a PolicyIssuer,
     scope: LeaseScope,
     review_expires: u64,
     clock_anchor: Option<ClockSample>,
     last_clock: Option<ClockSample>,
     state: State,
+}
+
+/// Owned variant of `PolicyLifecycle` for long-lived production session owners.
+/// Holds `PolicyIssuer` by value (48-byte Copy) without leaking memory or
+/// relying on `'static` lifetimes.
+pub(in super::super::super) struct OwnedPolicyLifecycle {
+    issuer: PolicyIssuer,
+    scope: LeaseScope,
+    review_expires: u64,
+    clock_anchor: Option<ClockSample>,
+    last_clock: Option<ClockSample>,
+    state: State,
+}
+
+impl OwnedPolicyLifecycle {
+    pub fn new(
+        issuer: PolicyIssuer,
+        scope: LeaseScope,
+        review_expires: u64,
+        enrollment: Enrollment,
+    ) -> Self {
+        Self {
+            issuer,
+            scope,
+            review_expires,
+            clock_anchor: None,
+            last_clock: None,
+            state: match enrollment {
+                Enrollment::Existing => State::AwaitingVerification,
+                Enrollment::IndependentlyApproved => State::Unregistered,
+            },
+        }
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn active_at(&self, now: ClockSample) -> bool {
+        matches!(&self.state, State::Active(grant) if grant.policy.check_time(now).is_ok())
+            && self.last_clock.is_none_or(|last| {
+                now.unix_seconds >= last.unix_seconds && now.monotonic >= last.monotonic
+            })
+    }
+
+    pub fn current_deadline(&self) -> Option<(u64, Instant)> {
+        match &self.state {
+            State::Active(grant) => Some((grant.policy.expires, grant.policy.deadline())),
+            _ => None,
+        }
+    }
+
+    pub fn refresh<'scope>(
+        &mut self,
+        lease: SignedRecord<'_>,
+        history: &impl PolicyHistory,
+        source: &mut impl StatusSource,
+        observe: impl FnMut() -> Observation<'scope>,
+    ) {
+        let mut borrowed = PolicyLifecycle {
+            issuer: &self.issuer,
+            scope: self.scope.clone(),
+            review_expires: self.review_expires,
+            clock_anchor: self.clock_anchor,
+            last_clock: self.last_clock,
+            state: std::mem::replace(&mut self.state, State::AwaitingVerification),
+        };
+        borrowed.refresh(lease, history, source, observe);
+        self.clock_anchor = borrowed.clock_anchor;
+        self.last_clock = borrowed.last_clock;
+        self.state = borrowed.state;
+    }
+
+    pub fn check_current<'scope>(
+        &mut self,
+        history: &impl PolicyHistory,
+        observe: impl FnMut() -> Observation<'scope>,
+    ) -> Option<(&VerifiedPolicy, ClockSample)> {
+        let mut borrowed = PolicyLifecycle {
+            issuer: &self.issuer,
+            scope: self.scope.clone(),
+            review_expires: self.review_expires,
+            clock_anchor: self.clock_anchor,
+            last_clock: self.last_clock,
+            state: std::mem::replace(&mut self.state, State::AwaitingVerification),
+        };
+        let _ = borrowed.check_current(history, observe);
+        self.clock_anchor = borrowed.clock_anchor;
+        self.last_clock = borrowed.last_clock;
+        self.state = borrowed.state;
+        match (&self.state, self.last_clock) {
+            (State::Active(grant), Some(now)) => Some((&grant.policy, now)),
+            _ => None,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.state = State::Stopped;
+    }
 }
 
 impl<'a> PolicyLifecycle<'a> {

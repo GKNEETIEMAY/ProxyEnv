@@ -200,12 +200,42 @@ impl RelayClose {
     }
 }
 
+/// Lock-free revocation handle for independent hard-deadline watchdogs.
+#[derive(Clone)]
+pub(crate) struct RelayRevoker {
+    session: Arc<Session>,
+    worker_thread: Option<thread::Thread>,
+}
+
+impl RelayRevoker {
+    pub(crate) fn revoke(&self) {
+        self.session.revoke();
+        if let Some(worker) = &self.worker_thread {
+            worker.unpark();
+        }
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.session.revoked.load(Ordering::Acquire)
+    }
+}
+
+type ReceiptReceiver = Mutex<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>;
+
+struct VerificationGate {
+    unlocked: AtomicBool,
+    max_bytes: usize,
+    sender: Mutex<std::sync::mpsc::Sender<(Vec<u8>, bool)>>,
+}
+
 pub(crate) struct AuthenticatedRelay {
     port: u16,
     upstream: ProxyEndpoint,
     session_id: String,
     session: Arc<Session>,
     ai_route: Arc<Mutex<Option<AiRoute>>>,
+    verification_gate: Option<Arc<VerificationGate>>,
+    receipt_rx: Option<ReceiptReceiver>,
     worker: Option<JoinHandle<()>>,
     worker_failed: bool,
 }
@@ -215,10 +245,45 @@ impl AuthenticatedRelay {
         Self::start_with_ai_route(upstream, mode, None)
     }
 
+    /// Starts a general-proxy relay with its upstream ingress strictly gated
+    /// behind verification: before `unlock_verified_general_proxy()` is called,
+    /// accepted sockets are routed ONLY to the bounded verification receipt
+    /// collector and NEVER contact the local upstream proxy.
+    #[cfg(windows)]
+    pub(super) fn start_verification_gated(
+        upstream: ProxyEndpoint,
+        protocol: ProxyProtocol,
+        max_receipt_bytes: usize,
+    ) -> BridgeResult<Self> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(VerificationGate {
+            unlocked: AtomicBool::new(false),
+            max_bytes: max_receipt_bytes.clamp(1, 512),
+            sender: Mutex::new(tx),
+        });
+        Self::start_inner(
+            upstream,
+            RelayMode::General(protocol),
+            None,
+            Some(gate),
+            Some(rx),
+        )
+    }
+
     pub(super) fn start_with_ai_route(
         upstream: ProxyEndpoint,
         mode: RelayMode,
         ai_route: Option<AiRoute>,
+    ) -> BridgeResult<Self> {
+        Self::start_inner(upstream, mode, ai_route, None, None)
+    }
+
+    fn start_inner(
+        upstream: ProxyEndpoint,
+        mode: RelayMode,
+        ai_route: Option<AiRoute>,
+        verification_gate: Option<Arc<VerificationGate>>,
+        receipt_rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>,
     ) -> BridgeResult<Self> {
         let upstream_ip = upstream
             .host
@@ -237,23 +302,59 @@ impl AuthenticatedRelay {
             .set_nonblocking(true)
             .map_err(|_| "relayUnavailable")?;
         let session = Arc::new(Session::new()?);
+        if verification_gate.is_some() {
+            session.set_enabled(false);
+        }
         let mut session_id = [0u8; 16];
         getrandom::fill(&mut session_id).map_err(|_| "stateUnavailable")?;
         let worker_session = Arc::clone(&session);
         let ai_route = Arc::new(Mutex::new(ai_route));
         let worker_route = Arc::clone(&ai_route);
+        let worker_gate = verification_gate.clone();
         let route_upstream = upstream.clone();
         let worker = thread::Builder::new()
             .name("proxyenv-authenticated-relay".into())
             .spawn(move || {
                 while !worker_session.revoked.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((downstream, _)) => {
+                        Ok((mut downstream, _)) => {
                             // Windows inherits the listener's nonblocking mode.
                             // Protocol handlers and tunnel copies use blocking IO.
                             if downstream.set_nonblocking(false).is_err() {
                                 let _ = downstream.shutdown(Shutdown::Both);
                                 continue;
+                            }
+                            if let Some(gate) = worker_gate.as_ref() {
+                                if !gate.unlocked.load(Ordering::Acquire) {
+                                    let _ =
+                                        downstream.set_read_timeout(Some(Duration::from_secs(3)));
+                                    let max = gate.max_bytes;
+                                    let mut data = Vec::with_capacity(max + 1);
+                                    let mut buf = [0u8; 256];
+                                    let mut eof = false;
+                                    loop {
+                                        match downstream.read(&mut buf) {
+                                            Ok(0) => {
+                                                eof = true;
+                                                break;
+                                            }
+                                            Ok(n) => {
+                                                let take =
+                                                    n.min((max + 1).saturating_sub(data.len()));
+                                                data.extend_from_slice(&buf[..take]);
+                                                if data.len() > max {
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    let _ = downstream.shutdown(Shutdown::Both);
+                                    if let Ok(sender) = gate.sender.lock() {
+                                        let _ = sender.send((data, eof));
+                                    }
+                                    continue;
+                                }
                             }
                             // Pause also closes clients waiting in an HTTP/SOCKS handshake.
                             let (abort, registration) = AbortHandle::new_pair();
@@ -291,9 +392,59 @@ impl AuthenticatedRelay {
             session_id: hex::encode(session_id),
             session,
             ai_route,
+            verification_gate,
+            receipt_rx: receipt_rx.map(Mutex::new),
             worker: Some(worker),
             worker_failed: false,
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn recv_verification_receipt(
+        &self,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<(Vec<u8>, bool)> {
+        let rx = self
+            .receipt_rx
+            .as_ref()
+            .ok_or("windowsForwardReceiptInvalid")?;
+        let guard = rx.lock().map_err(|_| "windowsForwardReceiptInvalid")?;
+        loop {
+            if super::is_stopping() || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err("operationCancelled".into());
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("windowsForwardReceiptInvalid".into());
+            };
+            match guard.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(receipt) => return Ok(receipt),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("windowsForwardReceiptInvalid".into());
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn unlock_verified_general_proxy(&self) -> BridgeResult<()> {
+        if self.session.revoked.load(Ordering::Acquire) {
+            return Err("windowsForwardVerificationClosed".into());
+        }
+        if let Some(gate) = self.verification_gate.as_ref() {
+            gate.unlocked.store(true, Ordering::Release);
+        }
+        self.session.set_enabled(true);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn revocation_handle(&self) -> RelayRevoker {
+        RelayRevoker {
+            session: Arc::clone(&self.session),
+            worker_thread: self.worker.as_ref().map(|handle| handle.thread().clone()),
+        }
     }
 
     pub(super) fn port(&self) -> u16 {

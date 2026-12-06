@@ -8,7 +8,19 @@ use std::{
     ops::RangeInclusive,
 };
 
-mod safety;
+#[cfg(windows)]
+mod authority;
+#[cfg(windows)]
+mod handshake;
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) mod remote_terminal;
+pub(in crate::features::remote_bridge) mod safety;
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) mod transport;
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) use authority::run_authority_cli;
+#[cfg(all(windows, test))]
+mod tests_production;
 #[cfg(all(windows, test))]
 pub(in crate::features::remote_bridge) use safety::capture_ssh_probe;
 #[cfg(windows)]

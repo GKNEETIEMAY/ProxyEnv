@@ -90,11 +90,12 @@ impl Cache {
     pub(super) fn publish(&self, state: &Store) {
         let mut snapshot = Snapshot::project(
             &state.summary,
-            state.child.is_some(),
+            state.has_active_transport(),
             state.profile_syncing.is_some()
                 || state.pending.is_some()
                 || state.extension_pending.is_some()
-                || state.reconnect.is_some(),
+                || state.reconnect.is_some()
+                || state.child.is_none(),
         );
         snapshot.attention_generation = (state.summary.reconnect_state
             == reconnect::State::AttentionRequired)
@@ -140,11 +141,12 @@ fn live_can_change(source: &super::StateStore, busy: bool) -> bool {
     };
     Snapshot::project(
         &state.summary,
-        state.child.is_some(),
+        state.has_active_transport(),
         busy || state.profile_syncing.is_some()
             || state.pending.is_some()
             || state.extension_pending.is_some()
-            || state.reconnect.is_some(),
+            || state.reconnect.is_some()
+            || state.child.is_none(),
     )
     .can_change
 }

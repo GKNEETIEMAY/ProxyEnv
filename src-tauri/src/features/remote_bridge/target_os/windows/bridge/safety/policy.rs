@@ -3,14 +3,15 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{de::DeserializeOwned, Deserialize};
 use std::time::{Duration, Instant};
 
-pub(super) mod lifecycle;
+pub(in super::super) mod lifecycle;
 
-pub(super) const LEASE_DOMAIN: &[u8] = b"RouteSpan/windows-forward-lease/v1\0";
-pub(super) const STATUS_DOMAIN: &[u8] = b"RouteSpan/windows-forward-status/v1\0";
-const MAX_PAYLOAD: usize = 4096;
-const MAX_LEASE_SECONDS: u64 = 300;
-const MAX_STATUS_SECONDS: u64 = 60;
+pub(in super::super) const LEASE_DOMAIN: &[u8] = b"RouteSpan/windows-forward-lease/v1\0";
+pub(in super::super) const STATUS_DOMAIN: &[u8] = b"RouteSpan/windows-forward-status/v1\0";
+pub(in super::super) const MAX_PAYLOAD: usize = 4096;
+pub(in super::super) const MAX_LEASE_SECONDS: u64 = 300;
+pub(in super::super) const MAX_STATUS_SECONDS: u64 = 60;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct PolicyIssuer {
     pub key: [u8; 32],
     pub revision: u64,
@@ -18,23 +19,22 @@ pub(in super::super) struct PolicyIssuer {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct SignedRecord<'a> {
+pub(in super::super) struct SignedRecord<'a> {
     pub payload: &'a [u8],
     pub signature: &'a [u8],
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ReviewScope {
+pub(in super::super) struct ReviewScope {
     pub review: String,
     pub revision: u64,
     pub deployment: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct LeaseScope {
+pub(in super::super) struct LeaseScope {
     pub review: ReviewScope,
     pub host: String,
     pub account: String,
@@ -45,10 +45,9 @@ pub(super) struct LeaseScope {
     pub remote_port: u16,
 }
 
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Lease {
+pub(in super::super) struct Lease {
     pub scope: LeaseScope,
     pub gateway_ports: String,
     pub issued: u64,
@@ -57,10 +56,9 @@ pub(super) struct Lease {
     pub minimum_status_sequence: u64,
 }
 
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Status {
+pub(in super::super) struct Status {
     pub review: ReviewScope,
     pub sequence: u64,
     pub issued: u64,
@@ -69,7 +67,7 @@ pub(super) struct Status {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ClockSample {
+pub(in super::super) struct ClockSample {
     pub unix_seconds: u64,
     pub monotonic: Instant,
 }
@@ -82,7 +80,7 @@ pub(super) struct PolicyEvidence<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct VerifiedPolicy {
+pub(in super::super) struct VerifiedPolicy {
     checked_at: ClockSample,
     expires: u64,
     deadline: Instant,

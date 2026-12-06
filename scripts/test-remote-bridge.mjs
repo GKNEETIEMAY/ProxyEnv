@@ -1677,7 +1677,7 @@ test("SSH polling does not steal selection from other authentication text", asyn
 
 test("bridge construction keeps disabled loading actions and omits detached busy text",()=>{
   const page=readFileSync("src/features/remote-bridge/components/RemoteBridgePage.vue","utf8");
-  assert.match(page,/const live = computed\(\(\) => props\.summary\.targetPlatform !== "windows" && !establishingBridge\.value/);
+  assert.match(page,/const live = computed\(\(\) => \{\s*const windowsLive = props\.summary\.targetPlatform === "windows"\s*&& props\.summary\.windowsBridge\?\.approvalState === "approved"\s*&& props\.summary\.windowsBridge\?\.transport === "connected";\s*return \(props\.summary\.targetPlatform !== "windows" \|\| windowsLive\)\s*&& !establishingBridge\.value/);
   assert.match(page,/:disabled="busy \|\| establishingBridge \|\| !canStartConnection"/);
   assert.match(page,/establishingBridge \? copy\.rbEstablishingBridge : copy\.rbConnect/);
   assert.match(page,/v-if="authInteractionVisible \|\| authSurfaceVisible"/);

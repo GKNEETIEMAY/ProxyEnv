@@ -26,11 +26,13 @@ use std::{
 use {ai::AiSession, managed::ManagedPhase};
 
 const CLOSE_BUDGET: Duration = Duration::from_millis(PROCESS_WAIT_MS as u64);
-pub(in super::super) const COORDINATED_EXIT_BUDGET: Duration = Duration::from_secs(3);
-pub(in super::super) const EXIT_FALLBACK_BUDGET: Duration = Duration::from_millis(200);
+pub(in crate::features::remote_bridge) const COORDINATED_EXIT_BUDGET: Duration =
+    Duration::from_secs(3);
+pub(in crate::features::remote_bridge) const EXIT_FALLBACK_BUDGET: Duration =
+    Duration::from_millis(200);
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(in super::super) enum End {
+pub(in crate::features::remote_bridge) enum End {
     Cancelled,
     ApplicationExit,
     Expired,
@@ -55,8 +57,8 @@ impl StartFailure {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(in super::super) enum Completion {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::features::remote_bridge) enum Completion {
     Complete,
     Partial,
     TimedOut,

@@ -4,14 +4,14 @@ use sha2::{Digest, Sha256};
 const HOST_ALIAS: &str = "routespan-forward";
 const ED25519_PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
 
-pub(super) struct HostTrustEvidence<'a> {
+pub(in super::super) struct HostTrustEvidence<'a> {
     pub reviewed_public_blob: &'a [u8],
     pub known_hosts: Option<&'a str>,
     pub revoked_blobs: Option<&'a [&'a [u8]]>,
 }
 
 #[derive(Clone)]
-pub(super) struct FrozenProfile {
+pub(in super::super) struct FrozenProfile {
     pub config_path: String,
     pub config: String,
     pub known_hosts: String,
@@ -19,7 +19,7 @@ pub(super) struct FrozenProfile {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FrozenFiles<'a> {
+pub(in super::super) struct FrozenFiles<'a> {
     pub config: &'a [u8],
     pub known_hosts: &'a [u8],
     pub revoked_hosts: &'a [u8],
@@ -51,9 +51,9 @@ fn safe_profile_directory(directory: &str) -> bool {
             && !(stem.len() == 4
                 && (stem.starts_with("COM") || stem.starts_with("LPT"))
                 && stem.as_bytes()[3].is_ascii_digit())
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b" ._-".contains(&byte))
+            && part.chars().all(|ch| {
+                (!ch.is_control() && ch.is_alphanumeric()) || matches!(ch, ' ' | '.' | '_' | '-')
+            })
     })
 }
 

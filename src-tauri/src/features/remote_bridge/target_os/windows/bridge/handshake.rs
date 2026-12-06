@@ -1,0 +1,414 @@
+//! Controlled Windows OpenSSH handshake verification and trust-equivalence
+//! boundary (C03).
+//!
+//! Responsibilities:
+//! - Prove that freezing to a single owner-approved Ed25519 host key preserves
+//!   the user's and organization's stricter OpenSSH trust constraints
+//!   (StrictHostKeyChecking, HostKeyAlgorithms, user/global known_hosts,
+//!   RevokedHostKeys, CA/KRL fail-closed rejection).
+//! - Enforce the supported first-version production authentication boundary
+//!   (validated local non-symlink IdentityFile for publickey auth; never
+//!   password fallback, never agent forwarding, never writing secrets to disk).
+//! - Parse local system OpenSSH client `-v` stderr diagnostics (never remote
+//!   stdout or echo) to confirm exact approved host-key match and publickey
+//!   authentication before minting `ssh::VerifiedHostIdentity`.
+
+use super::{
+    authority::EnrolledHost,
+    safety::{
+        frozen::{FrozenProfile, HostTrustEvidence},
+        frozen_resources::FrozenResources,
+    },
+};
+use crate::features::remote_bridge::{
+    base64_bytes,
+    ssh::{BoundTarget, HandshakePurpose, VerifiedHostIdentity},
+    target_os::windows::allows_direct_probe,
+    BridgeResult,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+const MAX_KNOWN_HOSTS_READ_BYTES: u64 = 512 * 1024;
+const MAX_VERBOSE_STDERR_BYTES: usize = 32 * 1024;
+
+/// Computes OpenSSH's exact `SHA256:<unpadded-base64>` host key fingerprint
+/// for a binary wire-format public key blob.
+pub(super) fn openssh_sha256_fingerprint(public_blob: &[u8]) -> String {
+    let digest = Sha256::digest(public_blob);
+    let encoded = base64_bytes(&digest);
+    format!("SHA256:{}", encoded.trim_end_matches('='))
+}
+
+/// Verifies that freezing to the owner-approved Ed25519 host key does not
+/// weaken the user's/organization's raw effective OpenSSH trust configuration.
+/// Rejects unsupported CA, KRL, HostKeyAlias, conflicting known_hosts keys,
+/// revoked keys, or HostKeyAlgorithms policies that exclude `ssh-ed25519`.
+pub(super) fn verify_host_trust_equivalence(
+    effective_ssh_config: &str,
+    host: &str,
+    port: u16,
+    approved_public_blob: &[u8],
+    approved_sha256: [u8; 32],
+) -> BridgeResult<()> {
+    if <[u8; 32]>::from(Sha256::digest(approved_public_blob)) != approved_sha256 {
+        return Err("hostKey".into());
+    }
+    if !allows_direct_probe(effective_ssh_config) {
+        return Err("sshConfigUnsafe".into());
+    }
+
+    let mut user_known_hosts: Vec<String> = Vec::new();
+    let mut global_known_hosts: Vec<String> = Vec::new();
+    let mut revoked_files: Vec<String> = Vec::new();
+
+    for line in effective_ssh_config.lines() {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "localforward" | "remoteforward" | "dynamicforward" | "stdioforward" => {
+                return Err("sshConfigUnsafe".into());
+            }
+            "tunnel" if !matches!(value.to_ascii_lowercase().as_str(), "no" | "false") => {
+                return Err("sshConfigUnsafe".into());
+            }
+            "hostkeyalias"
+                if !value.is_empty()
+                    && !value.eq_ignore_ascii_case("none")
+                    && !value.eq_ignore_ascii_case(host) =>
+            {
+                return Err("sshConfigUnsafe".into());
+            }
+            "hostkeyalgorithms" => {
+                // Respect stricter org/user algorithm policies: if ssh-ed25519 is
+                // not allowed by effective HostKeyAlgorithms, fail closed.
+                let allows_ed25519 = value
+                    .split(',')
+                    .map(|alg| alg.trim().to_ascii_lowercase())
+                    .any(|alg| alg == "ssh-ed25519");
+                if !value.is_empty() && !allows_ed25519 {
+                    return Err("sshConfigUnsafe".into());
+                }
+            }
+            "userknownhostsfile" => {
+                for entry in value.split_whitespace() {
+                    if !entry.eq_ignore_ascii_case("none") {
+                        user_known_hosts.push(entry.trim_matches('"').to_owned());
+                    }
+                }
+            }
+            "globalknownhostsfile" => {
+                for entry in value.split_whitespace() {
+                    if !entry.eq_ignore_ascii_case("none") {
+                        global_known_hosts.push(entry.trim_matches('"').to_owned());
+                    }
+                }
+            }
+            "revokedhostkeys" if !value.is_empty() && !value.eq_ignore_ascii_case("none") => {
+                revoked_files.push(value.trim_matches('"').to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let approved_b64 = base64_bytes(approved_public_blob);
+    for raw_path in &revoked_files {
+        let Some(path) = expand_ssh_path(raw_path) else {
+            return Err("sshConfigUnsafe".into());
+        };
+        if path.exists() {
+            let text = read_bounded_text(&path).map_err(|_| "sshConfigUnsafe")?;
+            if text.contains(&approved_b64) {
+                return Err("hostKeyChanged".into());
+            }
+            // Any configured KRL / RevokedHostKeys file cannot be proved equivalent
+            // inside a single-key frozen known_hosts file.
+            return Err("sshConfigUnsafe".into());
+        }
+    }
+
+    let host_label = if port == 22 {
+        host.to_ascii_lowercase()
+    } else {
+        format!("[{}]:{}", host.to_ascii_lowercase(), port)
+    };
+    for raw_path in user_known_hosts.iter().chain(&global_known_hosts) {
+        let Some(path) = expand_ssh_path(raw_path) else {
+            continue;
+        };
+        if !path.exists() {
+            continue;
+        }
+        let text = read_bounded_text(&path).map_err(|_| "sshConfigUnsafe")?;
+        check_known_hosts_file_equivalence(&text, &host_label, &approved_b64)?;
+    }
+
+    Ok(())
+}
+
+fn check_known_hosts_file_equivalence(
+    text: &str,
+    host_label: &str,
+    approved_ed25519_b64: &str,
+) -> BridgeResult<()> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let (marker, patterns, key_type, key_data) = if first.starts_with('@') {
+            let Some(patterns) = parts.next() else {
+                continue;
+            };
+            let Some(key_type) = parts.next() else {
+                continue;
+            };
+            let Some(key_data) = parts.next() else {
+                continue;
+            };
+            (Some(first), patterns, key_type, key_data)
+        } else {
+            let Some(key_type) = parts.next() else {
+                continue;
+            };
+            let Some(key_data) = parts.next() else {
+                continue;
+            };
+            (None, first, key_type, key_data)
+        };
+
+        let host_matches = patterns.split(',').any(|pattern| {
+            let pattern = pattern.trim().to_ascii_lowercase();
+            pattern == host_label || pattern == "*"
+        });
+        if !host_matches {
+            continue;
+        }
+        if let Some(marker) = marker {
+            if marker.eq_ignore_ascii_case("@revoked") {
+                if key_data == approved_ed25519_b64 {
+                    return Err("hostKeyChanged".into());
+                }
+                return Err("sshConfigUnsafe".into());
+            }
+            if marker.eq_ignore_ascii_case("@cert-authority") {
+                // CA trust constraints cannot be proved equivalent in a single-key frozen file.
+                return Err("sshConfigUnsafe".into());
+            }
+            continue;
+        }
+        // Existing known_hosts record for this exact host/port with a DIFFERENT
+        // ssh-ed25519 key means host key mismatch/change -> block!
+        if key_type == "ssh-ed25519" && key_data != approved_ed25519_b64 {
+            return Err("hostKeyChanged".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validates that the target has a safe, non-symlink local `IdentityFile`
+/// suitable for frozen non-interactive `publickey` authentication.
+/// Password-only or agent-only paths are explicitly rejected in v0.3.0 C.
+pub(super) fn verify_production_identity_file(target: &BoundTarget) -> BridgeResult<PathBuf> {
+    let raw = target.identity_file().ok_or("windowsAuthUnsupported")?;
+    let path = PathBuf::from(raw);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| "identityFileInvalid")?;
+    if !path.is_absolute() || !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("identityFileInvalid".into());
+    }
+    let text = path.to_string_lossy();
+    if text.contains('\n') || text.contains('\r') || text.contains('"') || text.contains('\0') {
+        return Err("identityFileInvalid".into());
+    }
+    Ok(path)
+}
+
+/// Builds a frozen OpenSSH profile for the enrolled Windows target, attaching
+/// ONLY the single validated `IdentityFile` while keeping every strict host-key
+/// and hardening directive locked down.
+pub(super) fn build_production_frozen_profile(
+    enrolled: &EnrolledHost,
+    directory: &Path,
+    identity_file: &Path,
+) -> BridgeResult<FrozenProfile> {
+    let dir_str = directory
+        .to_str()
+        .ok_or("sshConfigUnsafe")?
+        .replace('\\', "/");
+    let known_hosts = format!("{}\n", enrolled.known_hosts_line()?);
+    let revoked_refs: Vec<&[u8]> = enrolled
+        .revoked_host_blobs
+        .iter()
+        .map(Vec::as_slice)
+        .collect();
+    let mut profile = FrozenProfile::build(
+        (&enrolled.host, &enrolled.account, enrolled.ssh_port),
+        enrolled.host_key_sha256,
+        HostTrustEvidence {
+            reviewed_public_blob: &enrolled.host_public_blob,
+            known_hosts: Some(&known_hosts),
+            revoked_blobs: Some(&revoked_refs),
+        },
+        &dir_str,
+    )?;
+    let identity_str = identity_file
+        .to_str()
+        .ok_or("identityFileInvalid")?
+        .replace('\\', "/");
+    if !profile.config.contains("\nIdentityFile none\n") {
+        return Err("sshConfigUnsafe".into());
+    }
+    profile.config = profile.config.replacen(
+        "\nIdentityFile none\n",
+        &format!("\nIdentityFile \"{identity_str}\"\n"),
+        1,
+    );
+    Ok(profile)
+}
+
+/// Parses **local OpenSSH client `-v` stderr** (never remote stdout) to confirm:
+/// 1. No host-key change, revocation, interactive prompt, or auth failure.
+/// 2. Server host key matches the exact approved Ed25519 SHA256 fingerprint.
+/// 3. OpenSSH verified the host matches the frozen single-entry known_hosts.
+/// 4. Public-key authentication completed locally.
+pub(super) fn verify_openssh_verbose_handshake_stderr(
+    stderr: &str,
+    host: &str,
+    expected_fingerprint: &str,
+) -> BridgeResult<()> {
+    if stderr.len() > MAX_VERBOSE_STDERR_BYTES {
+        return Err("hostKey".into());
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("remote host identification has changed")
+        || (lower.contains("offending") && lower.contains("known_hosts"))
+        || (lower.contains("revoked")
+            && (lower.contains("host key")
+                || lower.contains("certificate")
+                || lower.contains("key")))
+    {
+        return Err("hostKeyChanged".into());
+    }
+    if lower.contains("host key verification failed")
+        || lower.contains("are you sure you want to continue connecting")
+    {
+        return Err("hostKey".into());
+    }
+    if lower.contains("permission denied") || lower.contains("authentication failed") {
+        return Err("sshAuth".into());
+    }
+
+    let expected_server_key = format!("server host key: ssh-ed25519 {}", expected_fingerprint);
+    let expected_host_match = format!(
+        "host '{}' is known and matches the ed25519 host key.",
+        host.to_ascii_lowercase()
+    );
+    let expected_auth_prefix = format!("authenticated to {} (", host.to_ascii_lowercase());
+
+    let mut saw_server_key = false;
+    let mut saw_known_match = false;
+    let mut saw_publickey_auth = false;
+
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        // Only accept local OpenSSH debug1 lines emitted by the trusted client.
+        if !line.starts_with("debug1:") {
+            continue;
+        }
+        let body = line["debug1:".len()..].trim();
+        let body_lower = body.to_ascii_lowercase();
+        if body_lower.starts_with("server host key:") {
+            if body.eq_ignore_ascii_case(&expected_server_key) {
+                saw_server_key = true;
+            } else {
+                // Any mismatched host key immediately fails closed.
+                return Err("hostKeyChanged".into());
+            }
+        } else if body_lower == expected_host_match {
+            saw_known_match = true;
+        } else if body_lower.starts_with(&expected_auth_prefix)
+            && body_lower.contains("using \"publickey\"")
+        {
+            saw_publickey_auth = true;
+        }
+    }
+
+    if !saw_server_key || !saw_known_match {
+        return Err("hostKey".into());
+    }
+    if !saw_publickey_auth {
+        return Err("sshAuth".into());
+    }
+    Ok(())
+}
+
+/// Complete controlled handshake verification and private issuance of
+/// `ssh::VerifiedHostIdentity`. Validates frozen files on disk BEFORE minting.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_and_issue_host_identity<'a>(
+    target: &'a BoundTarget,
+    enrolled: &EnrolledHost,
+    effective_ssh_config: &str,
+    frozen_resources: &mut FrozenResources,
+    stderr_transcript: &str,
+    generation: u64,
+    purpose: HandshakePurpose,
+    process_id: u32,
+    expires_at: Instant,
+) -> BridgeResult<VerifiedHostIdentity<'a>> {
+    verify_host_trust_equivalence(
+        effective_ssh_config,
+        &enrolled.host,
+        enrolled.ssh_port,
+        &enrolled.host_public_blob,
+        enrolled.host_key_sha256,
+    )?;
+    frozen_resources.validate().map_err(|_| "sshConfigUnsafe")?;
+    let expected_fp = openssh_sha256_fingerprint(&enrolled.host_public_blob);
+    verify_openssh_verbose_handshake_stderr(stderr_transcript, &enrolled.host, &expected_fp)?;
+    VerifiedHostIdentity::issue_from_verified_handshake(
+        target,
+        generation,
+        enrolled.host_key_sha256,
+        purpose,
+        process_id,
+        expires_at,
+    )
+}
+
+fn expand_ssh_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(suffix) = raw
+        .strip_prefix("~/")
+        .or_else(|| raw.strip_prefix("~\\"))
+        .or_else(|| raw.strip_prefix("%d/"))
+        .or_else(|| raw.strip_prefix("%d\\"))
+    {
+        Some(dirs::home_dir()?.join(suffix))
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+fn read_bounded_text(path: &Path) -> std::io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_KNOWN_HOSTS_READ_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "known_hosts file invalid or oversized",
+        ));
+    }
+    fs::read_to_string(path)
+}

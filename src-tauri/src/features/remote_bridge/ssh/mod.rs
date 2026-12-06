@@ -1391,22 +1391,73 @@ pub(super) struct BoundTarget {
     user: String,
     port: u16,
     host_key_policy: HostKeyPolicy,
+    identity_file: Option<String>,
 }
 
-// The production constructor belongs to the SSH host-verification boundary.
-// M3.1 does not yet have an authenticated transport that can issue this value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum HandshakePurpose {
+    Forward,
+    ListenerProbe,
+    ManagedTerminal,
+}
+
+/// Proof of an actual controlled OpenSSH handshake bound to the exact target,
+/// generation, approved Ed25519 host key, operation purpose, owned process PID,
+/// and expiry deadline. Only the trusted SSH handshake boundary (or tests) may
+/// construct this value.
 pub(super) struct VerifiedHostIdentity<'a> {
     binding: &'a BoundTarget,
     generation: u64,
     key_sha256: [u8; 32],
+    purpose: HandshakePurpose,
+    process_id: u32,
+    expires_at: Instant,
 }
 
 impl<'a> VerifiedHostIdentity<'a> {
     pub(super) fn key_for(&self, target: &BoundTarget, generation: u64) -> BridgeResult<[u8; 32]> {
-        if self.binding.fingerprint != target.fingerprint || self.generation != generation {
+        if self.binding.fingerprint != target.fingerprint
+            || self.generation != generation
+            || Instant::now() >= self.expires_at
+        {
             return Err("hostKey".into());
         }
         Ok(self.key_sha256)
+    }
+
+    pub(super) fn key_for_purpose(
+        &self,
+        target: &BoundTarget,
+        generation: u64,
+        purpose: HandshakePurpose,
+    ) -> BridgeResult<[u8; 32]> {
+        if self.purpose != purpose || self.process_id == 0 {
+            return Err("hostKey".into());
+        }
+        self.key_for(target, generation)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn issue_from_verified_handshake(
+        binding: &'a BoundTarget,
+        generation: u64,
+        key_sha256: [u8; 32],
+        purpose: HandshakePurpose,
+        process_id: u32,
+        expires_at: Instant,
+    ) -> BridgeResult<Self> {
+        if process_id == 0 || Instant::now() >= expires_at {
+            return Err("hostKey".into());
+        }
+        Ok(Self {
+            binding,
+            generation,
+            key_sha256,
+            purpose,
+            process_id,
+            expires_at,
+        })
     }
 
     #[cfg(test)]
@@ -1415,6 +1466,9 @@ impl<'a> VerifiedHostIdentity<'a> {
             binding,
             generation,
             key_sha256,
+            purpose: HandshakePurpose::Forward,
+            process_id: 1,
+            expires_at: Instant::now() + Duration::from_secs(300),
         }
     }
 }
@@ -1448,8 +1502,53 @@ impl BoundTarget {
         Ok(&self.fingerprint)
     }
 
+    pub(super) fn capture_with_effective(
+        id: &str,
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<(Self, String)> {
+        if is_cancelled(cancelled) {
+            return Err("operationCancelled".into());
+        }
+        let resolved = resolve(id)?;
+        let effective = effective_resolved_target_before_cancellable(
+            &resolved,
+            Instant::now() + Duration::from_secs(12),
+            cancelled,
+        )?;
+        let target = Self::from_effective(resolved, &effective)?;
+        Ok((target, effective))
+    }
+
+    pub(super) fn identity_file(&self) -> Option<&str> {
+        self.identity_file.as_deref()
+    }
+
+    pub(super) fn config_fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub(super) fn public_target(&self) -> &RemoteTarget {
+        &self.target.public
+    }
+
     pub(super) fn endpoint_identity(&self) -> (&str, &str, u16) {
         (&self.host, &self.user, self.port)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_effective_for_test(
+        public: RemoteTarget,
+        effective: &str,
+    ) -> BridgeResult<Self> {
+        let resolved = ResolvedTarget {
+            config_path: PathBuf::from(&public.config_path),
+            connection: Connection::Config {
+                alias: public.ssh_alias.clone().unwrap_or_else(|| "fixture".into()),
+                config: Some(PathBuf::from(&public.config_path)),
+            },
+            public,
+        };
+        Self::from_effective(resolved, effective)
     }
 
     #[cfg(test)]
@@ -1490,6 +1589,7 @@ impl BoundTarget {
             user: metadata.user.ok_or("sshConfigUnsafe")?,
             port: metadata.port.ok_or("sshConfigUnsafe")?,
             host_key_policy: metadata.raw_host_key_policy.interactive_execution_policy(),
+            identity_file: metadata.identity_file,
         })
     }
 
@@ -1720,7 +1820,17 @@ fn probe_with_login_cancellable_and_id(
                 fingerprint.as_deref(),
                 (platform != TargetPlatform::Unknown).then_some(platform),
             );
-            Ok(TargetPlatformProbe::new(id, platform, windows_probe))
+            if platform == TargetPlatform::Windows {
+                let view =
+                    super::target_os::windows_bridge::transport::inspect_target_windows_view(&id);
+                Ok(TargetPlatformProbe::with_windows_view(
+                    id,
+                    windows_probe,
+                    view,
+                ))
+            } else {
+                Ok(TargetPlatformProbe::new(id, platform, windows_probe))
+            }
         }
         Err(code) => {
             record_platform_observation(&id, obs_seq, None, None);

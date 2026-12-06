@@ -1,18 +1,18 @@
-mod frozen;
+pub(super) mod frozen;
 #[cfg(windows)]
-mod frozen_resources;
+pub(super) mod frozen_resources;
 #[cfg(windows)]
-mod local_files;
+pub(super) mod local_files;
 #[cfg(windows)]
-mod owned_process;
+pub(super) mod owned_process;
 #[cfg(all(windows, test))]
 pub(in crate::features::remote_bridge) use owned_process::capture_ssh_probe;
 #[cfg(windows)]
 pub(in crate::features::remote_bridge) use owned_process::capture_ssh_probe_cancellable;
-mod policy;
+pub(super) mod policy;
 #[cfg(windows)]
-mod policy_storage;
-mod runtime;
+pub(super) mod policy_storage;
+pub(in crate::features::remote_bridge) mod runtime;
 
 #[cfg(test)]
 mod tests;
@@ -31,7 +31,7 @@ pub(super) use policy::PolicyIssuer;
 
 const VERIFY_TIME: Duration = Duration::from_secs(15);
 const MAX_LISTENER_REPORT: usize = 4096;
-const FRAME_PREFIX: &[u8] = b"ROUTESPAN-FORWARD/1\0";
+pub(super) const FRAME_PREFIX: &[u8] = b"ROUTESPAN-FORWARD/1\0";
 
 struct Preparation<'a> {
     current: WindowsBridgeInput<'a>,
@@ -41,14 +41,14 @@ struct Preparation<'a> {
     policy: Option<PolicyEvidence<'a>>,
 }
 
-struct PreparedForward {
-    scope: LeaseScope,
-    upstream: ProxyEndpoint,
-    proxy_revision: u64,
-    ingress_port: u16,
-    profile: FrozenProfile,
-    args: [String; 7],
-    policy: VerifiedPolicy,
+pub(super) struct PreparedForward {
+    pub(super) scope: LeaseScope,
+    pub(super) upstream: ProxyEndpoint,
+    pub(super) proxy_revision: u64,
+    pub(super) ingress_port: u16,
+    pub(super) profile: FrozenProfile,
+    pub(super) args: [String; 7],
+    pub(super) policy: VerifiedPolicy,
 }
 
 fn plan_lease_scope(plan: &WindowsBridgePlan<'_>, issuer: &PolicyIssuer) -> LeaseScope {
@@ -96,7 +96,7 @@ impl PreparedForward {
         Ok(Self::from_checked(plan, &forward, scope, profile, policy))
     }
 
-    fn from_checked(
+    pub(super) fn from_checked(
         plan: &WindowsBridgePlan<'_>,
         forward: &[String; 2],
         scope: LeaseScope,
@@ -115,7 +115,28 @@ impl PreparedForward {
         }
     }
 
-    fn check_launch(
+    pub(super) fn from_owned_checked(
+        scope: LeaseScope,
+        upstream: ProxyEndpoint,
+        proxy_revision: u64,
+        ingress_port: u16,
+        forward: &[String; 2],
+        profile: FrozenProfile,
+        policy: VerifiedPolicy,
+    ) -> Self {
+        let args = profile.forward_args(forward);
+        Self {
+            scope,
+            upstream,
+            proxy_revision,
+            ingress_port,
+            profile,
+            args,
+            policy,
+        }
+    }
+
+    pub(super) fn check_launch(
         &self,
         files: FrozenFiles<'_>,
         args: &[String],
@@ -129,7 +150,7 @@ impl PreparedForward {
         Ok(())
     }
 
-    fn check_current(&self, current: &Self, now: ClockSample) -> BridgeResult<()> {
+    pub(super) fn check_current(&self, current: &Self, now: ClockSample) -> BridgeResult<()> {
         self.policy.check_time(now)?;
         current.policy.check_time(now)?;
         if self.scope != current.scope
@@ -144,17 +165,16 @@ impl PreparedForward {
     }
 }
 
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ListenerReport {
-    version: u8,
-    nonce: String,
-    generation: u64,
-    port: u16,
-    ipv4_complete: bool,
-    ipv6_complete: bool,
-    addresses: Vec<IpAddr>,
+pub(super) struct ListenerReport {
+    pub(super) version: u8,
+    pub(super) nonce: String,
+    pub(super) generation: u64,
+    pub(super) port: u16,
+    pub(super) ipv4_complete: bool,
+    pub(super) ipv6_complete: bool,
+    pub(super) addresses: Vec<IpAddr>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -167,7 +187,7 @@ enum Phase {
 
 // R is the pending attempt's owned resources. It stays here until every check
 // passes; failure or cancellation drops it and permanently closes this attempt.
-struct Verification<R> {
+pub(super) struct Verification<R> {
     prepared: PreparedForward,
     resources: Option<R>,
     listener_nonce: [u8; 16],
@@ -177,7 +197,7 @@ struct Verification<R> {
 }
 
 impl<R> Verification<R> {
-    fn new(
+    pub(super) fn new(
         prepared: PreparedForward,
         files: FrozenFiles<'_>,
         args: &[String],
@@ -204,19 +224,23 @@ impl<R> Verification<R> {
         })
     }
 
-    fn check_time(&self, now: ClockSample) -> BridgeResult<()> {
+    pub(super) fn listener_nonce_hex(&self) -> String {
+        hex::encode(self.listener_nonce)
+    }
+
+    pub(super) fn check_time(&self, now: ClockSample) -> BridgeResult<()> {
         if now.monotonic >= self.deadline || self.phase == Phase::Closed {
             return Err("windowsForwardVerificationClosed".into());
         }
         self.prepared.policy.check_time(now)
     }
 
-    fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) {
         self.phase = Phase::Closed;
         drop(self.resources.take());
     }
 
-    fn listener_report(&mut self, bytes: &[u8], now: ClockSample) -> BridgeResult<()> {
+    pub(super) fn listener_report(&mut self, bytes: &[u8], now: ClockSample) -> BridgeResult<()> {
         let check = || -> BridgeResult<()> {
             self.check_time(now)?;
             if self.phase != Phase::Listening || bytes.len() > MAX_LISTENER_REPORT {
@@ -244,7 +268,7 @@ impl<R> Verification<R> {
         result
     }
 
-    fn expected_receipt(&self) -> Vec<u8> {
+    pub(super) fn expected_receipt(&self) -> Vec<u8> {
         [
             FRAME_PREFIX,
             &self.prepared.scope.generation.to_be_bytes(),
@@ -255,7 +279,12 @@ impl<R> Verification<R> {
         .concat()
     }
 
-    fn receipt(&mut self, bytes: &[u8], eof: bool, now: ClockSample) -> BridgeResult<()> {
+    pub(super) fn receipt(
+        &mut self,
+        bytes: &[u8],
+        eof: bool,
+        now: ClockSample,
+    ) -> BridgeResult<()> {
         let checked = self.check_time(now).and_then(|()| {
             if self.phase == Phase::AwaitingReceipt && eof && bytes == self.expected_receipt() {
                 Ok(())
@@ -271,7 +300,7 @@ impl<R> Verification<R> {
         checked
     }
 
-    fn finish(
+    pub(super) fn finish(
         mut self,
         current: &PreparedForward,
         files: FrozenFiles<'_>,

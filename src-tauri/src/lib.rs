@@ -19,6 +19,11 @@ pub fn try_run_ssh_askpass() -> bool {
     features::remote_bridge::credential_cache::try_run_askpass()
 }
 
+#[cfg(windows)]
+pub fn run_windows_authority_cli(args: &[String]) -> Result<(), String> {
+    features::remote_bridge::run_windows_authority_cli(args)
+}
+
 pub fn run() {
     let exit_ready = Arc::new(AtomicBool::new(false));
     tauri::Builder::default()
@@ -86,6 +91,9 @@ pub fn run() {
             commands::remote_bridge::remote_bridge_check,
             commands::remote_bridge::remote_bridge_probe_target_os,
             commands::remote_bridge::remote_bridge_cancel_probe,
+            commands::remote_bridge::remote_bridge_windows_status,
+            commands::remote_bridge::remote_bridge_launch_windows_terminal,
+            commands::remote_bridge::remote_bridge_close_windows_terminal,
             commands::remote_bridge::remote_bridge_check_network,
             commands::remote_bridge::ssh_auth_begin,
             commands::remote_bridge::ssh_auth_state,

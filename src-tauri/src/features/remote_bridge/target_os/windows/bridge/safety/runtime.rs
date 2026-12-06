@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 #[cfg(windows)]
-pub(super) mod local;
+pub(in crate::features::remote_bridge) mod local;
 
 #[derive(Clone)]
 pub(super) struct Task(Arc<()>);

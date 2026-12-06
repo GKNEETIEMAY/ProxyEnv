@@ -22,20 +22,20 @@ struct OwnedFile {
 }
 
 #[derive(Debug)]
-pub(super) struct PendingCleanup {
-    pub(super) name: &'static str,
+pub(in super::super) struct PendingCleanup {
+    pub(in super::super) name: &'static str,
     pub(super) id: Option<FileId>,
-    pub(super) error: io::Error,
+    pub(in super::super) error: io::Error,
 }
 
 #[derive(Debug)]
-pub(super) struct CreationError {
+pub(in super::super) struct CreationError {
     pub(super) error: io::Error,
     pub(super) pending: Vec<PendingCleanup>,
     pub(super) released_any: bool,
 }
 
-pub(super) struct FrozenResources {
+pub(in super::super) struct FrozenResources {
     directory: Option<PrivateDirectory>,
     profile: FrozenProfile,
     files: Vec<OwnedFile>,
@@ -43,7 +43,10 @@ pub(super) struct FrozenResources {
 }
 
 impl FrozenResources {
-    pub(super) fn create(path: &Path, profile: FrozenProfile) -> Result<Self, CreationError> {
+    pub(in super::super) fn create(
+        path: &Path,
+        profile: FrozenProfile,
+    ) -> Result<Self, CreationError> {
         Self::create_with_cleanup_deadline(path, profile, || None)
     }
 
@@ -160,12 +163,12 @@ impl FrozenResources {
         Ok(())
     }
 
-    pub(super) fn checked_profile(&mut self) -> io::Result<&FrozenProfile> {
+    pub(in super::super) fn checked_profile(&mut self) -> io::Result<&FrozenProfile> {
         self.validate()?;
         Ok(&self.profile)
     }
 
-    pub(super) fn validate(&mut self) -> io::Result<()> {
+    pub(in super::super) fn validate(&mut self) -> io::Result<()> {
         let directory = self.directory.as_ref().ok_or(io::ErrorKind::NotFound)?;
         if directory.validate(&directory.directory, true)? != directory.id
             || self.files.len() != FILES.len()
@@ -215,14 +218,17 @@ impl FrozenResources {
     }
 
     #[must_use]
-    pub(super) fn retire_until(mut self, deadline: Instant) -> (Vec<PendingCleanup>, bool) {
+    pub(in super::super) fn retire_until(
+        mut self,
+        deadline: Instant,
+    ) -> (Vec<PendingCleanup>, bool) {
         let (mut pending, released_any) = self.close_until(deadline);
         self.push_unremoved_directory(&mut pending);
         (pending, released_any)
     }
 
     #[must_use]
-    pub(super) fn retire_unclosed(mut self, kind: io::ErrorKind) -> Vec<PendingCleanup> {
+    pub(in super::super) fn retire_unclosed(mut self, kind: io::ErrorKind) -> Vec<PendingCleanup> {
         self.cleanup_deadline = Some(Instant::now());
         let mut pending: Vec<_> = self
             .files

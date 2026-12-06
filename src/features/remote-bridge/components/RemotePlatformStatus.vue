@@ -23,12 +23,28 @@ const transport = computed(() => ({
   notPrepared: props.copy.rbStates.disconnected,
   preparing: props.copy.rbAuthBuildingBridge,
   awaitingAuthorization: props.copy.rbPlatformAwaitAuthorization,
+  verifyingListener: props.copy.rbPlatformVerifyingListener,
+  connected: props.copy.rbStates.connected,
+  authorizationExpired: props.copy.rbPlatformAuthExpired,
+  revoked: props.copy.rbPlatformAuthRevoked,
   unavailable: props.copy.rbStates.unavailable,
   closing: props.copy.rbPlatformClosing,
   disconnected: props.copy.rbStates.disconnected,
   closedAbnormally: props.copy.rbAuthBridgeFailed,
   cleanupIncomplete: props.copy.rbPlatformCleanupIncomplete,
 })[props.windowsBridge?.transport ?? "unavailable"]);
+const windowsReason = computed(() => {
+  if (props.windowsBridge?.transport === "revoked" || props.windowsBridge?.approvalState === "revoked") {
+    return props.copy.rbWindowsRevokedHint;
+  }
+  if (props.windowsBridge?.transport === "authorizationExpired" || props.windowsBridge?.approvalState === "expired") {
+    return props.copy.rbWindowsExpiredHint;
+  }
+  if (props.windowsBridge?.approvalState === "approved") {
+    return props.copy.rbWindowsApprovedHint;
+  }
+  return props.copy.rbWindowsBridgeUnavailable;
+});
 const terminal = computed(() => ({
   unprepared: props.copy.rbOverviewNotEnabled,
   awaitingEnvironment: props.copy.rbPlatformAwaitEnvironment,
@@ -68,7 +84,7 @@ const ai = computed(() => ({
         <div><dt>{{ copy.rbAiCapability }}</dt><dd>{{ ai }}</dd></div>
         <div><dt>CC Switch</dt><dd>{{ ccServiceLabel(copy, ccDetection) }}</dd></div>
       </dl>
-      <p id="remote-windows-reason">{{ copy.rbWindowsBridgeUnavailable }}</p>
+      <p id="remote-windows-reason">{{ windowsReason }}</p>
     </div>
   </section>
 </template>

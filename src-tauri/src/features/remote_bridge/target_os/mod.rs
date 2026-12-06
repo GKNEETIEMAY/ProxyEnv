@@ -38,6 +38,10 @@ impl TargetPlatformProbe {
             transport: WindowsTransportState::Unavailable,
             terminal: WindowsTerminalState::Unavailable,
             ai: WindowsAiState::Unavailable,
+            approval_state: None,
+            remote_port: None,
+            supported_shells: None,
+            active_shell: None,
         });
         Self {
             target_id,
@@ -46,14 +50,45 @@ impl TargetPlatformProbe {
             windows_bridge,
         }
     }
+
+    #[cfg(windows)]
+    pub(super) fn with_windows_view(
+        target_id: String,
+        windows_probe: windows::WindowsTargetProbe,
+        windows_bridge: WindowsBridgeView,
+    ) -> Self {
+        Self {
+            target_id,
+            platform: TargetPlatform::Windows,
+            windows_probe,
+            windows_bridge: Some(windows_bridge),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowsApprovalState {
+    Unreviewed,
+    Approved,
+    Expired,
+    Revoked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowsBridgeView {
     pub transport: WindowsTransportState,
     pub terminal: WindowsTerminalState,
     pub ai: WindowsAiState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_state: Option<WindowsApprovalState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_shells: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_shell: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -63,6 +98,10 @@ pub enum WindowsTransportState {
     NotPrepared,
     Preparing,
     AwaitingAuthorization,
+    VerifyingListener,
+    Connected,
+    AuthorizationExpired,
+    Revoked,
     Unavailable,
     Closing,
     Disconnected,
@@ -70,10 +109,11 @@ pub enum WindowsTransportState {
     CleanupIncomplete,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub enum WindowsTerminalState {
+    #[default]
     Unprepared,
     AwaitingEnvironment,
     Prepared,

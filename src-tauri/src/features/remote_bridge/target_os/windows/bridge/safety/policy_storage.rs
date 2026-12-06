@@ -44,13 +44,13 @@ struct Snapshot {
     entries: Vec<Entry>,
 }
 
-pub(super) struct PolicyStorage {
+pub(in super::super) struct PolicyStorage {
     directory: PrivateDirectory,
 }
 
 impl PolicyStorage {
     /// Initializes a newly created directory. Reopening an existing store never initializes it.
-    pub(super) fn initialize(path: &Path) -> HistoryResult<Self> {
+    pub(in super::super) fn initialize(path: &Path) -> HistoryResult<Self> {
         let storage = Self::directory(path, true)?;
         let _lock = storage.lock(true)?;
         storage.save(
@@ -63,7 +63,7 @@ impl PolicyStorage {
         Ok(storage)
     }
 
-    pub(super) fn open(path: &Path) -> HistoryResult<Self> {
+    pub(in super::super) fn open(path: &Path) -> HistoryResult<Self> {
         Self::directory(path, false)
     }
 

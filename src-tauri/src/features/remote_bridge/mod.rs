@@ -58,6 +58,11 @@ use cc_service::{cc_route_healthy, cc_route_ports};
 pub use cc_service::{detect_cc, discover_cc, CcDetection, CcDetectionState};
 mod target_os;
 pub use target_os::{TargetPlatform, TargetPlatformProbe, WindowsBridgeView};
+
+#[cfg(windows)]
+pub fn run_windows_authority_cli(args: &[String]) -> Result<(), String> {
+    target_os::windows_bridge::run_authority_cli(args)
+}
 #[path = "tooling/tool_adapter.rs"]
 pub mod tool_adapter;
 #[path = "tooling/tool_discovery.rs"]
@@ -341,6 +346,9 @@ struct Store {
     environment_write: Option<String>,
     summary: Summary,
     child: Option<Box<dyn ssh::ManagedSsh>>,
+    #[cfg(windows)]
+    windows_session: Option<target_os::windows_bridge::transport::WindowsSessionOwner>,
+    connect_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     additional_tunnels: Vec<Box<dyn ssh::ManagedSsh>>,
     paused_proxy: Option<Endpoint>,
     bound_proxy_client_identity: Option<String>,
@@ -382,6 +390,9 @@ impl Default for Store {
             environment_write: None,
             summary: Summary::default(),
             child: None,
+            #[cfg(windows)]
+            windows_session: None,
+            connect_cancel: None,
             additional_tunnels: Vec::new(),
             paused_proxy: None,
             bound_proxy_client_identity: None,
@@ -409,6 +420,22 @@ impl Default for Store {
             profile_syncing: None,
             profile_sync_ticket: 0,
             connect_started_at: None,
+        }
+    }
+}
+
+impl Store {
+    pub(super) fn has_active_transport(&self) -> bool {
+        if self.child.is_some() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            self.windows_session.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 }
@@ -461,6 +488,9 @@ impl StateStore {
         if let Some(retry) = state.reconnect.as_mut() {
             retry.cancel_in_flight();
         }
+        if let Some(cancel) = state.connect_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         let terminal = Store {
             connection_generation: state.connection_generation.wrapping_add(1),
             ..Store::default()
@@ -507,9 +537,21 @@ pub(crate) fn update_activity() -> BridgeResult<crate::desktop::updates::Activit
         || state.profile_syncing.is_some()
         || state.summary.post_connect_status == PostConnectStatus::Preparing
         || state.summary.status == Status::Connecting
+        || state.connect_cancel.is_some()
         || state.reconnect.is_some()
     {
         return Err("updateBusy".into());
+    }
+    #[cfg(windows)]
+    if let Some(session) = state.windows_session.as_mut() {
+        let running = session.is_active();
+        if !running {
+            return Err("updateStateChanged".into());
+        }
+        return Ok(crate::desktop::updates::Activity {
+            generation: state.connection_generation,
+            connected: true,
+        });
     }
     let connected = match state.child.as_mut() {
         Some(child) => child.is_running().map_err(|_| "stateUnavailable")?,
@@ -579,12 +621,13 @@ fn store_uses_local_proxy(state: &Store) -> bool {
     state.summary.proxy.is_some()
         || state.paused_proxy.is_some()
         || state.interactive_connect.is_some()
+        || state.connect_cancel.is_some()
         || state.summary.status == Status::Connecting
         || (state
             .last_request
             .as_ref()
             .is_some_and(|request| request.proxy_port.is_some())
-            && (state.child.is_some()
+            && (state.has_active_transport()
                 || state.reconnect.is_some()
                 || state.connect_started_at.is_some()))
 }
@@ -817,6 +860,92 @@ fn refresh(state: &mut Store) {
             invalidate_tool_verification(&mut state.summary);
         }
         observe_user_proxy_setting(&mut state.summary);
+    }
+    #[cfg(windows)]
+    if state.windows_session.is_some() {
+        let current_obs = active::observation().ok();
+        let current_ctx = current_obs
+            .as_ref()
+            .filter(|obs| obs.is_current())
+            .map(|obs| &obs.context);
+        let bound_proxy_ok = state.summary.proxy.as_ref().is_none_or(|bound| {
+            listening(&bound.local)
+                && current_ctx.is_some_and(|ctx| {
+                    ctx.available
+                        && ctx.revision == state.summary.active_proxy_revision.unwrap_or(u64::MAX)
+                        && ctx.candidate.as_ref().is_some_and(|candidate| {
+                            active::endpoint(candidate) == bound.local
+                                && state
+                                    .bound_proxy_client_identity
+                                    .as_deref()
+                                    .filter(|id| !id.is_empty())
+                                    .is_none_or(|expected| {
+                                        candidate.client_identity.as_deref() == Some(expected)
+                                    })
+                        })
+                })
+        });
+        let session_running = state.windows_session.as_mut().is_some_and(|session| {
+            session.set_relay_enabled(bound_proxy_ok);
+            session.poll_health()
+        });
+        if !session_running {
+            let mut retired = state.windows_session.take().unwrap();
+            let reason = retired
+                .invalidated_reason()
+                .unwrap_or(target_os::windows_bridge::safety::runtime::local::End::ProcessExited);
+            let (report, leftover_relay) = retired.close(
+                reason,
+                Instant::now() + target_os::windows_bridge::transport::NORMAL_CLOSE_BUDGET,
+            );
+            if let Some(relay) = leftover_relay {
+                state.retiring_relays.push(relay);
+            }
+            let view = retired.view();
+            state.summary.windows_bridge = Some(view);
+            state.summary.status = match reason {
+                target_os::windows_bridge::safety::runtime::local::End::Revoked
+                | target_os::windows_bridge::safety::runtime::local::End::Expired => {
+                    Status::Unavailable
+                }
+                _ => Status::Error,
+            };
+            state.summary.error = Some(
+                if !report.is_complete() {
+                    "windowsCleanupIncomplete"
+                } else {
+                    match reason {
+                        target_os::windows_bridge::safety::runtime::local::End::Revoked => {
+                            "windowsAuthRevoked"
+                        }
+                        target_os::windows_bridge::safety::runtime::local::End::Expired => {
+                            "windowsAuthExpired"
+                        }
+                        _ => "windowsTransportLost",
+                    }
+                }
+                .into(),
+            );
+            state.proxy_status = Status::Disconnected;
+            state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| Status::Disconnected);
+            state.reachable = false;
+            state.events.push(
+                EventComponent::Ssh,
+                EventAction::TransportLost,
+                EventOutcome::Warning,
+                state.summary.error.as_deref().map(ErrorCategory::from_code),
+                None,
+            );
+        } else if let Some(session) = state.windows_session.as_ref() {
+            state.summary.windows_bridge = Some(session.view());
+            state.proxy_status = if bound_proxy_ok {
+                Status::Connected
+            } else {
+                observed_status(&state.summary, current_ctx, false)
+            };
+            state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| state.proxy_status);
+            state.summary.status = state.proxy_status;
+        }
     }
 }
 
@@ -1268,6 +1397,13 @@ fn observe_user_proxy_setting(snapshot: &mut Summary) {
 
 fn exposed_state_summary(state: &Store) -> Summary {
     let mut snapshot = exposed_summary(&state.summary);
+    #[cfg(windows)]
+    if let Some(session) = state.windows_session.as_ref() {
+        snapshot.target_platform = Some(TargetPlatform::Windows);
+        snapshot.windows_bridge = Some(session.view());
+        snapshot.session_environment_command = None;
+        return snapshot;
+    }
     snapshot.target_platform = state.child.as_ref().map(|_| TargetPlatform::Linux);
     observe_user_proxy_setting(&mut snapshot);
     // Read-only projection: displaying or copying an already-ready command
@@ -1771,6 +1907,80 @@ pub fn probe_target_os(
 
 pub fn cancel_probe(target_id: Option<String>, probe_id: Option<String>) {
     ssh::cancel_probes(target_id.as_deref(), probe_id.as_deref());
+}
+
+pub fn windows_target_status(target_id: String) -> BridgeResult<WindowsBridgeView> {
+    #[cfg(windows)]
+    {
+        if let Ok(state) = lock() {
+            if let Some(session) = state.windows_session.as_ref() {
+                if state
+                    .summary
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.id == target_id)
+                {
+                    return Ok(session.view());
+                }
+            }
+        }
+        Ok(target_os::windows_bridge::transport::inspect_target_windows_view(&target_id))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_id;
+        Err("targetUnsupported".into())
+    }
+}
+
+pub fn launch_windows_managed_terminal(
+    shell: String,
+    working_dir: Option<String>,
+) -> BridgeResult<Summary> {
+    #[cfg(windows)]
+    {
+        let _operation = crate::desktop::updates::bridge_operation()?;
+        let parsed_shell =
+            target_os::windows_bridge::remote_terminal::RemoteWindowsShell::parse(&shell)
+                .ok_or("windowsTerminalShellUnsupported")?;
+        if let Some(dir) = working_dir.as_deref() {
+            target_os::windows_bridge::remote_terminal::validate_remote_working_directory(dir)?;
+        }
+        let mut state = lock()?;
+        refresh(&mut state);
+        let session = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
+        session.launch_managed_terminal(parsed_shell, working_dir.as_deref())?;
+        state.summary.windows_bridge = Some(session.view());
+        Ok(exposed_state_summary(&state))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (shell, working_dir);
+        Err("targetUnsupported".into())
+    }
+}
+
+pub fn close_windows_managed_terminal() -> BridgeResult<Summary> {
+    #[cfg(windows)]
+    {
+        let _operation = crate::desktop::updates::bridge_operation()?;
+        let mut state = lock()?;
+        let session = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
+        let complete = session.close_managed_terminal(
+            Instant::now() + target_os::windows_bridge::transport::NORMAL_CLOSE_BUDGET,
+        );
+        state.summary.windows_bridge = Some(session.view());
+        if !complete {
+            let code = "windowsCleanupIncomplete".to_owned();
+            state.summary.error = Some(code.clone());
+            return Err(code);
+        }
+        Ok(exposed_state_summary(&state))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("targetUnsupported".into())
+    }
 }
 pub fn check_remote_network(target_id: String) -> BridgeResult<RemoteNetworkObservation> {
     check_remote_network_for_generation(target_id, None)
@@ -2452,7 +2662,7 @@ pub(super) fn prepare_interactive_connect(
     let started = Instant::now();
     {
         let mut state = lock()?;
-        if state.child.is_some() {
+        if state.has_active_transport() || state.connect_cancel.is_some() {
             return Err("alreadyConnected".into());
         }
         require_drained_relays(&mut state)?;
@@ -2483,7 +2693,7 @@ pub(super) fn mark_interactive_connecting(id: &str) -> BridgeResult<()> {
     if is_stopping() {
         return Err("bridgeUnavailable".into());
     }
-    if state.child.is_some() {
+    if state.has_active_transport() || state.connect_cancel.is_some() {
         return Err("alreadyConnected".into());
     }
     reconnect::cancel(&mut state);
@@ -2623,51 +2833,173 @@ pub(super) fn complete_interactive_connect(
     Ok(snapshot)
 }
 
+#[allow(clippy::large_enum_variant)]
+enum ConnectAttemptOutcome {
+    Linux {
+        summary: Box<Summary>,
+        fingerprint: String,
+        bound_proxy_client_identity: Option<String>,
+        child: ssh::OwnedChild,
+        proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
+        ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
+        auth: SshAuthState,
+    },
+    #[cfg(windows)]
+    Windows {
+        summary: Box<Summary>,
+        fingerprint: String,
+        bound_proxy_client_identity: Option<String>,
+        staged: Box<target_os::windows_bridge::transport::StagedWindowsSession>,
+    },
+}
+
+fn check_connect_still_active(
+    generation: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> BridgeResult<()> {
+    if is_stopping() || cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("operationCancelled".into());
+    }
+    let state = lock()?;
+    if state.connection_generation != generation {
+        return Err("operationCancelled".into());
+    }
+    Ok(())
+}
+
 pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
     if !confirmed {
         return Err("confirmationRequired".into());
     }
+    let _operation = crate::desktop::updates::bridge_operation()?;
     if request.proxy_port.is_some() {
         active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
     }
-    let mut state = lock()?;
-    if state.child.is_some() {
-        return Err("alreadyConnected".into());
-    }
-    reconnect::cancel(&mut state);
-    require_drained_relays(&mut state)?;
-    state.disabled_tools.clear();
-    state.pending = None;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let connect_started = Instant::now();
-    state.events.clear();
-    state.events.push(
-        EventComponent::Ssh,
-        EventAction::Connect,
-        EventOutcome::Started,
-        None,
-        None,
-    );
-    let result = (|| {
+    // Claim the connection slot under a short Store lock, then release Store
+    // BEFORE running any slow SSH/authority/network I/O so disconnect, cancel,
+    // tray/status reads, and shutdown never block on Store lock.
+    let generation = {
+        let mut state = lock()?;
+        if is_stopping() {
+            return Err("bridgeUnavailable".into());
+        }
+        if state.has_active_transport()
+            || state.connect_cancel.is_some()
+            || state.interactive_connect.is_some()
+        {
+            return Err("alreadyConnected".into());
+        }
+        reconnect::cancel(&mut state);
+        require_drained_relays(&mut state)?;
+        state.disabled_tools.clear();
+        state.pending = None;
         state.extension_pending = None;
-        let fingerprint = ssh::fingerprint(&request.target_id)?;
-        let (mut next, bound_proxy_client_identity) = preview_with_binding(&request)?;
+        state.connect_cancel = Some(std::sync::Arc::clone(&cancel));
+        state.connect_started_at = Some(connect_started);
         state.summary.status = Status::Connecting;
+        state.summary.error = None;
+        state.events.clear();
+        state.events.push(
+            EventComponent::Ssh,
+            EventAction::Connect,
+            EventOutcome::Started,
+            None,
+            None,
+        );
+        state.connection_generation
+    };
+
+    let attempt: BridgeResult<ConnectAttemptOutcome> = (|| {
+        check_connect_still_active(generation, &cancel)?;
+        let fingerprint = ssh::fingerprint_cancellable(&request.target_id, Some(&cancel))?;
+        let (mut next, bound_proxy_client_identity) = preview_with_binding(&request)?;
+        check_connect_still_active(generation, &cancel)?;
+
+        let verified_linux = match ssh::VerifiedLinuxTarget::verify(
+            &request.target_id,
+            &fingerprint,
+            Some(std::sync::Arc::clone(&cancel)),
+        ) {
+            Ok(verified) => Some(verified),
+            #[cfg(windows)]
+            Err(code) if code == "windowsBridgeUnavailable" || code == "remoteUnsupported" => {
+                let probe = ssh::probe_with_login_cancellable(
+                    request.target_id.clone(),
+                    None,
+                    Some(std::sync::Arc::clone(&cancel)),
+                )?;
+                if probe.platform == TargetPlatform::Windows {
+                    if request.cc_port.is_some() {
+                        return Err("windowsAiUnsupported".into());
+                    }
+                    let remote_port = request.proxy_port.ok_or("noCapability")?;
+                    let staged =
+                        target_os::windows_bridge::transport::establish_windows_network_bridge(
+                            &request.target_id,
+                            generation,
+                            remote_port,
+                            request.expected_revision,
+                            &probe.windows_probe,
+                            Some(cancel.as_ref()),
+                        )?;
+                    check_connect_still_active(generation, &cancel)?;
+                    if ssh::fingerprint_cancellable(&request.target_id, Some(&cancel))?
+                        != staged.target_fingerprint()
+                    {
+                        return Err("sshConfigChanged".into());
+                    }
+                    verify_bound_proxy_context(
+                        request.expected_revision,
+                        Some(staged.bound_proxy_endpoint()),
+                        staged.bound_proxy_client_identity(),
+                    )?;
+                    let (_, rechecked_identity) = preview_with_binding(&request)?;
+                    if rechecked_identity != bound_proxy_client_identity {
+                        return Err("activeChanged".into());
+                    }
+                    next.target_platform = Some(TargetPlatform::Windows);
+                    next.status = Status::Connected;
+                    next.proxy_status = Some(Status::Connected);
+                    next.cc_status = None;
+                    next.post_connect_status = PostConnectStatus::Ready;
+                    next.session_environment_state = RuntimeState::Ready;
+                    next.vscode_state = RuntimeState::Ready;
+                    next.codex_state = RuntimeState::Ready;
+                    next.claude_state = RuntimeState::Ready;
+                    next.skills_state = RuntimeState::Ready;
+                    next.timings
+                        .push(timing("coreBridge.total", connect_started, true));
+                    let fp = staged.target_fingerprint().to_owned();
+                    return Ok(ConnectAttemptOutcome::Windows {
+                        summary: Box::new(next),
+                        fingerprint: fp,
+                        bound_proxy_client_identity,
+                        staged: Box::new(staged),
+                    });
+                }
+                return Err(code);
+            }
+            Err(code) => return Err(code),
+        };
+
+        let verified_target = verified_linux.ok_or("remoteUnsupported")?;
         let ports: Vec<_> = next
             .proxy
             .iter()
             .chain(&next.cc)
             .map(|endpoint| endpoint.remote_port)
             .collect();
-        let verified_target =
-            ssh::VerifiedLinuxTarget::verify(&request.target_id, &fingerprint, None)?;
-        verified_target.check_ports(&ports, None)?;
+        verified_target.check_ports(&ports, Some(&cancel))?;
         let (proxy_relay, ai_relay) = relays_for(&next)?;
         let endpoints = forwarding_endpoints(&next, proxy_relay.as_ref(), ai_relay.as_ref())?;
         let forward_started = Instant::now();
-        let mut child = verified_target.spawn_tunnel(&endpoints, None)?;
+        let mut child = verified_target.spawn_tunnel(&endpoints, Some(&cancel))?;
         let mut verified = false;
         for _ in 0..3 {
             std::thread::sleep(Duration::from_millis(400));
+            check_connect_still_active(generation, &cancel)?;
             if child
                 .child
                 .try_wait()
@@ -2676,7 +3008,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
             {
                 return Err("forwardDenied".into());
             }
-            match verified_target.verify_ports(&ports, None) {
+            match verified_target.verify_ports(&ports, Some(&cancel)) {
                 Ok(_) => {
                     verified = true;
                     break;
@@ -2688,7 +3020,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         if !verified {
             return Err("forwardDenied".into());
         }
-        if ssh::fingerprint(&request.target_id)? != fingerprint {
+        if ssh::fingerprint_cancellable(&request.target_id, Some(&cancel))? != fingerprint {
             return Err("sshConfigChanged".into());
         }
         // Recheck captured revision, endpoint, and bound client identity after the SSH handshake.
@@ -2711,25 +3043,113 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         next.timings
             .push(timing("coreBridge.total", connect_started, true));
         prepare_post_connect(&mut next);
-        state.bound_proxy_client_identity = bound_proxy_client_identity;
-        state.summary = next;
-        state.last_request = Some(request.clone());
-        state.proxy_status = Status::Connected;
-        state.cc_status = Status::Connected;
-        state.child = Some(Box::new(child));
-        state.proxy_relay = proxy_relay;
-        state.ai_relay = ai_relay;
-        state.ssh_auth = SshAuthState {
+        let auth = SshAuthState {
             mode: SshAuthMode::NonInteractive,
             method: ssh::non_interactive_auth_method(&request.target_id),
             authenticated: true,
             password_stored: false,
         };
-        state.summary.ssh_auth = state.ssh_auth;
-        state.reachable = true;
-        state.target_fingerprint = Some(fingerprint);
-        Ok(exposed_state_summary(&state))
+        Ok(ConnectAttemptOutcome::Linux {
+            summary: Box::new(next),
+            fingerprint,
+            bound_proxy_client_identity,
+            child,
+            proxy_relay,
+            ai_relay,
+            auth,
+        })
     })();
+
+    let mut state = lock()?;
+    let still_current = state.connection_generation == generation
+        && !is_stopping()
+        && !cancel.load(std::sync::atomic::Ordering::Acquire)
+        && state
+            .connect_cancel
+            .as_ref()
+            .is_some_and(|active| std::sync::Arc::ptr_eq(active, &cancel));
+    if state
+        .connect_cancel
+        .as_ref()
+        .is_some_and(|active| std::sync::Arc::ptr_eq(active, &cancel))
+    {
+        state.connect_cancel = None;
+        state.connect_started_at = None;
+    }
+    if !still_current {
+        // Disconnect or shutdown invalidated this attempt while I/O was in flight.
+        // Dropping `attempt` closes any staged child/relays/frozen resources.
+        drop(attempt);
+        return Err("operationCancelled".into());
+    }
+
+    let mut run_linux_post_connect = false;
+    let result: BridgeResult<Summary> = match attempt {
+        Ok(ConnectAttemptOutcome::Linux {
+            summary,
+            fingerprint,
+            bound_proxy_client_identity,
+            child,
+            proxy_relay,
+            ai_relay,
+            auth,
+        }) => {
+            if let Err(code) = require_drained_relays(&mut state) {
+                Err(code)
+            } else {
+                state.bound_proxy_client_identity = bound_proxy_client_identity;
+                state.summary = *summary;
+                state.last_request = Some(request.clone());
+                state.proxy_status = Status::Connected;
+                state.cc_status = Status::Connected;
+                state.child = Some(Box::new(child));
+                state.proxy_relay = proxy_relay;
+                state.ai_relay = ai_relay;
+                state.ssh_auth = auth;
+                state.summary.ssh_auth = auth;
+                state.reachable = true;
+                state.target_fingerprint = Some(fingerprint);
+                run_linux_post_connect = true;
+                Ok(exposed_state_summary(&state))
+            }
+        }
+        #[cfg(windows)]
+        Ok(ConnectAttemptOutcome::Windows {
+            mut summary,
+            fingerprint,
+            bound_proxy_client_identity,
+            staged,
+        }) => {
+            if let Err(code) = require_drained_relays(&mut state) {
+                Err(code)
+            } else {
+                match staged.activate() {
+                    Ok(owner) => {
+                        summary.windows_bridge = Some(owner.view());
+                        state.bound_proxy_client_identity = bound_proxy_client_identity;
+                        state.summary = *summary;
+                        state.last_request = Some(request.clone());
+                        state.proxy_status = Status::Connected;
+                        state.cc_status = Status::Disconnected;
+                        state.windows_session = Some(owner);
+                        state.ssh_auth = SshAuthState {
+                            mode: SshAuthMode::NonInteractive,
+                            method: SshAuthMethod::IdentityFile,
+                            authenticated: true,
+                            password_stored: false,
+                        };
+                        state.summary.ssh_auth = state.ssh_auth;
+                        state.reachable = true;
+                        state.target_fingerprint = Some(fingerprint);
+                        Ok(exposed_state_summary(&state))
+                    }
+                    Err(code) => Err(code),
+                }
+            }
+        }
+        Err(code) => Err(code),
+    };
+
     if let Err(code) = &result {
         state.summary.status = Status::Error;
         state.summary.error = Some(code.clone());
@@ -2743,7 +3163,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
     );
     let generation = state.connection_generation;
     drop(state);
-    if result.is_ok() {
+    if run_linux_post_connect {
         start_post_connect(generation);
     }
     result
@@ -2758,11 +3178,34 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     if let Some(retry) = state.reconnect.as_mut() {
         retry.cancel_in_flight();
     }
+    if let Some(cancel) = state.connect_cancel.take() {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
     state.interactive_connect = None;
     state.connect_started_at = None;
     state.last_request = None;
     state.reconnect = None;
     state.summary.reconnect_state = reconnect::State::Idle;
+    #[cfg(windows)]
+    let windows_cleanup_error = if let Some(mut session) = state.windows_session.take() {
+        let (report, leftover_relay) = session.close(
+            target_os::windows_bridge::safety::runtime::local::End::Cancelled,
+            Instant::now() + target_os::windows_bridge::transport::NORMAL_CLOSE_BUDGET,
+        );
+        if let Some(relay) = leftover_relay {
+            state.retiring_relays.push(relay);
+        }
+        state.summary.windows_bridge = Some(session.view());
+        if !report.is_complete() {
+            Some("windowsCleanupIncomplete".to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let windows_cleanup_error: Option<String> = None;
     let target_id = state
         .summary
         .target
@@ -2811,8 +3254,9 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     state.summary.diagnostics.general_proxy_egress.reset();
     state.summary.diagnostics.server_direct.reset();
     state.summary.diagnostics.server_internet = None;
-    state.summary.error =
-        vscode_restore_error.or_else(|| relay_cleanup.relay_error().map(String::from));
+    state.summary.error = windows_cleanup_error
+        .or(vscode_restore_error)
+        .or_else(|| relay_cleanup.relay_error().map(String::from));
     let cleanup_error = state.summary.error.as_deref().map(ErrorCategory::from_code);
     state.events.push(
         EventComponent::Ssh,
@@ -2927,6 +3371,21 @@ fn begin_shutdown(deadline: Option<Instant>) -> Option<std::sync::mpsc::Receiver
     std::thread::spawn(move || {
         let drained = deadline.is_none_or(crate::desktop::updates::wait_for_bridge_operations);
         let mut retired = store().retire_for_shutdown();
+        #[cfg(windows)]
+        let windows_incomplete = if let Some(mut session) = retired.windows_session.take() {
+            let (report, leftover_relay) = session.close(
+                target_os::windows_bridge::safety::runtime::local::End::ApplicationExit,
+                relay_deadline,
+            );
+            if let Some(relay) = leftover_relay {
+                retired.retiring_relays.push(relay);
+            }
+            !report.is_complete()
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let windows_incomplete = false;
         let relay_outcome = close_bridge_relays(&mut retired, relay_deadline);
         drop(retired);
         ssh_auth::shutdown();
@@ -2935,7 +3394,7 @@ fn begin_shutdown(deadline: Option<Instant>) -> Option<std::sync::mpsc::Receiver
         }
         let outcome = if relay_outcome == ShutdownOutcome::Failed {
             ShutdownOutcome::Failed
-        } else if !drained {
+        } else if !drained || windows_incomplete {
             ShutdownOutcome::TimedOut
         } else {
             relay_outcome

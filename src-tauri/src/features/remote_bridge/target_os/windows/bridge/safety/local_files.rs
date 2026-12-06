@@ -48,6 +48,10 @@ fn wide(value: &OsStr) -> Vec<u16> {
 
 pub(super) struct LocalBuffer(pub HLOCAL);
 
+// SAFETY: `LocalBuffer` uniquely owns an immutable Win32 `LocalAlloc` security
+// descriptor buffer and releases it via `LocalFree` on drop.
+unsafe impl Send for LocalBuffer {}
+
 impl Drop for LocalBuffer {
     fn drop(&mut self) {
         // SAFETY: the allocation was returned by a Win32 API transferring LocalFree ownership.
@@ -282,7 +286,7 @@ fn pin_ancestors(parent: &Path) -> io::Result<Vec<File>> {
     Ok(handles)
 }
 
-pub(super) struct PrivateDirectory {
+pub(in super::super) struct PrivateDirectory {
     // These handles prevent ancestor rename and deletion while this instance uses paths.
     _ancestors: Vec<File>,
     pub(super) directory: File,
@@ -292,7 +296,7 @@ pub(super) struct PrivateDirectory {
 }
 
 impl PrivateDirectory {
-    pub(super) fn new(path: &Path, create: bool, access: u32) -> io::Result<Self> {
+    pub(in super::super) fn new(path: &Path, create: bool, access: u32) -> io::Result<Self> {
         Self::open_tracked(path, create, access, &mut false)
     }
 

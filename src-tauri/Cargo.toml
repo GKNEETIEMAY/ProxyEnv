@@ -5,6 +5,15 @@ description = "A local-first bridge for remote AI development"
 authors = ["ProxyEnv contributors"]
 edition = "2021"
 license = "MIT"
+default-run = "proxyenv"
+
+[[bin]]
+name = "proxyenv"
+path = "src/main.rs"
+
+[[bin]]
+name = "routespan-win-authority"
+path = "src/bin/routespan_win_authority.rs"
 
 [lib]
 name = "proxyenv_lib"

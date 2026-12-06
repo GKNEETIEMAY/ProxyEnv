@@ -26,7 +26,7 @@ use windows::{
 #[path = "owned_process/shell_fixture.rs"]
 pub(super) mod shell_fixture;
 
-pub(super) const PROCESS_WAIT_MS: u32 = 5000;
+pub(in super::super) const PROCESS_WAIT_MS: u32 = 5000;
 
 // CRT argv quoting for ssh.exe. The remote command remains one argument.
 fn ssh_command_line(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> io::Result<Vec<u16>> {
@@ -243,10 +243,10 @@ impl Drop for InheritedPipes<'_> {
     }
 }
 
-pub(super) struct ParentPipes {
-    pub(super) input: PipeWriter,
-    pub(super) output: PipeReader,
-    pub(super) error: PipeReader,
+pub(in super::super) struct ParentPipes {
+    pub(in super::super) input: PipeWriter,
+    pub(in super::super) output: PipeReader,
+    pub(in super::super) error: PipeReader,
 }
 
 struct Child {
@@ -256,15 +256,15 @@ struct Child {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CloseReport {
-    pub(super) process_exited: bool,
-    pub(super) job_empty: bool,
-    pub(super) forced: bool,
-    pub(super) termination_error: Option<i32>,
-    pub(super) timed_out: bool,
+pub(in crate::features::remote_bridge) struct CloseReport {
+    pub(in super::super) process_exited: bool,
+    pub(in super::super) job_empty: bool,
+    pub(in super::super) forced: bool,
+    pub(in super::super) termination_error: Option<i32>,
+    pub(in super::super) timed_out: bool,
 }
 
-pub(super) struct OwnedProcess {
+pub(in super::super) struct OwnedProcess {
     child: Option<Child>,
     pipes: Option<ParentPipes>,
     closed: Option<CloseReport>,
@@ -400,12 +400,44 @@ impl OwnedProcess {
     }
 
     #[cfg(test)]
+    pub(in super::super) fn spawn_for_test(
+        exe: &std::path::Path,
+        args: &[String],
+    ) -> io::Result<Self> {
+        let mut line =
+            ssh_command_line(std::iter::once(exe.as_os_str()).chain(args.iter().map(OsStr::new)))?;
+        Self::spawn_in_job(exe.as_os_str(), &mut line, None, None)
+    }
+
+    #[cfg(test)]
     pub(super) fn invalid_fixture() -> io::Result<Self> {
         let path = std::env::current_dir()?.join("<invalid-fixture-image>.exe");
         Self::spawn_suspended(path.as_os_str(), &mut [0], None)
     }
 
-    pub(super) fn resume(&mut self) -> io::Result<()> {
+    pub(in super::super) fn spawn_system_ssh(args: &[String]) -> io::Result<Self> {
+        let exe = crate::features::remote_bridge::ssh::system_ssh_path()
+            .map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
+        let mut line =
+            ssh_command_line(std::iter::once(exe.as_os_str()).chain(args.iter().map(OsStr::new)))?;
+        let cmd = std::process::Command::new(&exe);
+        let environment = target_windows::process_environment::ProcessEnvironment::for_ssh(&cmd)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Self::spawn_in_job(exe.as_os_str(), &mut line, None, Some(environment.block()))
+    }
+
+    pub(in super::super) fn pid(&self) -> Option<u32> {
+        let child = self.child.as_ref()?;
+        // SAFETY: the handle is uniquely owned by this OwnedProcess.
+        let pid = unsafe { GetProcessId(raw(&child.process)) };
+        (pid != 0).then_some(pid)
+    }
+
+    pub(in super::super) fn take_pipes(&mut self) -> Option<ParentPipes> {
+        self.pipes.take()
+    }
+
+    pub(in super::super) fn resume(&mut self) -> io::Result<()> {
         let primary = self
             .child
             .as_mut()
@@ -418,7 +450,7 @@ impl OwnedProcess {
         Ok(())
     }
 
-    pub(super) fn is_running(&self) -> io::Result<bool> {
+    pub(in super::super) fn is_running(&self) -> io::Result<bool> {
         let child = self.child.as_ref().ok_or(io::ErrorKind::NotFound)?;
         // SAFETY: the process handle belongs to this owner and remains live for the wait.
         match unsafe { WaitForSingleObject(raw(&child.process), 0) } {
@@ -453,7 +485,7 @@ impl OwnedProcess {
         self.close_until(Instant::now() + Duration::from_millis(u64::from(PROCESS_WAIT_MS)))
     }
 
-    pub(super) fn close_until(&mut self, deadline: Instant) -> CloseReport {
+    pub(in super::super) fn close_until(&mut self, deadline: Instant) -> CloseReport {
         if let Some(report) = self.closed {
             return report;
         }

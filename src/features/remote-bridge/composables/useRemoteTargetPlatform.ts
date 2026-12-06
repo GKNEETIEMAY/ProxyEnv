@@ -2,6 +2,16 @@ import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
 import { bridgeErrorCode } from "../../../shared/i18n/remote-bridge";
 import type { BridgeSummary, RemoteTarget, TargetPlatformProbe } from "../state";
 
+let globalProbeSequence = 0;
+
+function createUniqueProbeId(targetId: string): string {
+  const seq = ++globalProbeSequence;
+  const entropy = typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `probe-${seq}-${entropy}-${targetId}`;
+}
+
 export function useRemoteTargetPlatform(
   target: Readonly<Ref<RemoteTarget | undefined>>,
   summary: () => BridgeSummary,
@@ -12,7 +22,6 @@ export function useRemoteTargetPlatform(
   const pending = ref(false);
   const probeError = ref<unknown>();
   let revision = 0;
-  let probeCounter = 0;
   let pendingTargetId: string | null = null;
   let pendingProbeId: string | null = null;
 
@@ -51,7 +60,7 @@ export function useRemoteTargetPlatform(
     const id = target.value?.id;
     if (!id || pending.value || !target.value?.available) return;
     const ticket = ++revision;
-    const probeId = `probe-${++probeCounter}-${id}`;
+    const probeId = createUniqueProbeId(id);
     pending.value = true;
     pendingTargetId = id;
     pendingProbeId = probeId;
