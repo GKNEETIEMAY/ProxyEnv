@@ -45,6 +45,7 @@
 | M4 / M5-Ready | [CC Switch 与 AI 集成](V0.3.0_M4_CC_SWITCH_AI_INTEGRATION_REVIEW.md) · [Windows 桌面生产接线决策](V0.3.0_WINDOWS_DESKTOP_PRODUCTION_DECISION.md) · [M5-Ready 生产集成审查](V0.3.0_M5_READINESS_REVIEW.md) · [M5 人工验收手册](V0.3.0_M5_MANUAL_ACCEPTANCE.md) |
 | 工作包 A | [本地代理历史缺陷整改验收报告](V0.3.0_LOCAL_PROXY_REMEDIATION_REVIEW.md) |
 | 工作包 B | [远程连接、认证与状态缺陷整改验收报告](V0.3.0_REMOTE_CONNECTION_REMEDIATION_REVIEW.md) |
+| 工作包 C | [Windows 生产网络桥接与 C 增补验收报告](V0.3.0_WINDOWS_PRODUCTION_BRIDGE_REVIEW.md) · [Windows 所有者独立授权部署手册](V0.3.0_WINDOWS_OWNER_DEPLOYMENT.md) · [Linux 实机桥接回归排查记录](V0.3.0_LINUX_BRIDGE_REGRESSION_REVIEW.md) |
 
 ## v0.2.2 本机环境
 
