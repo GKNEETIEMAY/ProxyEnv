@@ -491,9 +491,36 @@ pub fn refresh_and_verify() -> Result<ActiveProxyContext> {
     verified_snapshot()
 }
 
-/// Runs a live proxy discovery outside the Store lock and returns both the verified
-/// active context and the freshly observed candidate list.
-pub fn refresh_and_verify_with_candidates() -> Result<(ActiveProxyContext, Vec<ProxyCandidate>)> {
+/// Expectation tuple for atomic Phase-4 remote upstream migration CAS against
+/// `ActiveProxyStore` (C-F06). Lock order is strictly:
+/// `remote_bridge::Store` -> `ActiveProxyStore` -> `Session::connections`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationSelectionExpectation {
+    pub candidate_id: String,
+    pub expected_revision: u64,
+    pub expected_scan_seq: u64,
+    pub expected_endpoint: ProxyEndpoint,
+    pub expected_client_identity: Option<String>,
+    pub expected_instance_id: Option<String>,
+}
+
+/// Authoritative snapshot returned by `commit_migration_selection` so remote
+/// migration binds strictly to the finalized `ActiveProxyStore` candidate
+/// rather than an earlier Phase-2 clone (C-F06).
+#[derive(Debug, Clone)]
+pub struct MigrationSelectionCommit {
+    pub context: ActiveProxyContext,
+    pub candidate: ProxyCandidate,
+    pub previous_candidate: Option<ProxyCandidate>,
+    pub previous_source: SelectionSource,
+    pub mutated: bool,
+}
+
+/// Runs a live proxy discovery outside the Store lock and returns the verified
+/// active context, freshly observed candidates, and `applied_scan_seq` captured
+/// under the same Store lock snapshot for C-F06 Phase-4 CAS validation.
+pub fn refresh_and_verify_with_candidates_and_seq(
+) -> Result<(ActiveProxyContext, Vec<ProxyCandidate>, u64)> {
     refresh_store()?;
     with_snapshot(|store| {
         if store.observation_freshness != ObservationFreshness::Current {
@@ -501,40 +528,170 @@ pub fn refresh_and_verify_with_candidates() -> Result<(ActiveProxyContext, Vec<P
                 "active proxy observation is stale or last scan failed".into(),
             ));
         }
-        Ok((store.context.clone(), store.candidates.clone()))
+        Ok((
+            store.context.clone(),
+            store.candidates.clone(),
+            store.applied_scan_seq,
+        ))
     })
 }
 
-/// Selects a verified candidate in `ActiveProxyStore` memory without modifying
-/// any local OS environment variables (DR04: remote Relay migration is decoupled
-/// from local environment configuration).
-pub fn select_candidate_in_memory(
+fn find_migration_candidate_in_store(
+    store: &ActiveProxyStore,
     candidate_id: &str,
-    expected_revision: u64,
-) -> Result<ActiveProxyContext> {
-    with_snapshot(|store| {
-        if store.observation_freshness != ObservationFreshness::Current {
-            return Err(ProxyEnvError::Detection(
-                "active proxy observation is stale or last scan failed".into(),
-            ));
-        }
-        if store.context.revision != expected_revision {
-            return Err(ProxyEnvError::ActiveProxyChanged);
-        }
-        if store.context.selected_candidate_id.as_deref() == Some(candidate_id)
-            && store.context.available
-        {
-            return Ok(store.context.clone());
-        }
-        let candidate = store
-            .candidates
-            .iter()
-            .find(|candidate| candidate.id == candidate_id && usable(candidate))
-            .cloned()
-            .ok_or(ProxyEnvError::ActiveProxyMissing)?;
-        store.select(candidate, SelectionSource::User);
-        Ok(store.context.clone())
+) -> Option<ProxyCandidate> {
+    store
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == candidate_id && usable(candidate))
+        .or_else(|| {
+            store
+                .context
+                .available_candidate()
+                .filter(|candidate| candidate.id == candidate_id && usable(candidate))
+        })
+        .or_else(|| {
+            store
+                .context
+                .recovery_candidate
+                .as_ref()
+                .filter(|candidate| candidate.id == candidate_id && usable(candidate))
+        })
+        .cloned()
+}
+
+fn candidate_matches_expectation(
+    candidate: &ProxyCandidate,
+    expectation: &MigrationSelectionExpectation,
+) -> bool {
+    usable(candidate)
+        && candidate.id == expectation.candidate_id
+        && endpoint(candidate) == expectation.expected_endpoint
+        && candidate.client_identity == expectation.expected_client_identity
+        && candidate.instance_id == expectation.expected_instance_id
+}
+
+fn commit_migration_selection_in(
+    store: &mut ActiveProxyStore,
+    expectation: &MigrationSelectionExpectation,
+) -> Result<MigrationSelectionCommit> {
+    if store.observation_freshness != ObservationFreshness::Current {
+        return Err(ProxyEnvError::Detection(
+            "active proxy observation is stale or last scan failed".into(),
+        ));
+    }
+    if store.context.revision != expectation.expected_revision
+        || store.applied_scan_seq != expectation.expected_scan_seq
+    {
+        return Err(ProxyEnvError::ActiveProxyChanged);
+    }
+    let matched = find_migration_candidate_in_store(store, &expectation.candidate_id)
+        .ok_or(ProxyEnvError::ActiveProxyMissing)?;
+    if !candidate_matches_expectation(&matched, expectation) {
+        return Err(ProxyEnvError::ActiveProxyChanged);
+    }
+    let previous_candidate = store.context.candidate.clone();
+    let previous_source = store.context.selection_source;
+    if store.context.selected_candidate_id.as_deref() == Some(expectation.candidate_id.as_str())
+        && store.context.available
+        && store
+            .context
+            .candidate
+            .as_ref()
+            .is_some_and(|current| same_identity(current, &matched))
+    {
+        return Ok(MigrationSelectionCommit {
+            context: store.context.clone(),
+            candidate: matched,
+            previous_candidate,
+            previous_source,
+            mutated: false,
+        });
+    }
+    store.select(matched.clone(), SelectionSource::User);
+    Ok(MigrationSelectionCommit {
+        context: store.context.clone(),
+        candidate: matched,
+        previous_candidate,
+        previous_source,
+        mutated: true,
     })
+}
+
+fn rollback_migration_selection_in(
+    store: &mut ActiveProxyStore,
+    committed_revision: u64,
+    previous_candidate: Option<ProxyCandidate>,
+    previous_source: SelectionSource,
+) -> bool {
+    if store.context.revision != committed_revision {
+        return false;
+    }
+    store.selection_epoch += 1;
+    let next_revision = store.context.revision + 1;
+    match previous_candidate {
+        Some(prev) => {
+            let live = store
+                .candidates
+                .iter()
+                .find(|candidate| same_identity(&prev, candidate) && usable(candidate))
+                .cloned();
+            let (candidate, available) = match live {
+                Some(current) => (current, true),
+                None => (prev, false),
+            };
+            store.context = ActiveProxyContext {
+                selected_candidate_id: Some(candidate.id.clone()),
+                available,
+                candidate: Some(candidate),
+                selection_source: previous_source,
+                revision: next_revision,
+                recovery_candidate: None,
+                recovery_reason: None,
+            };
+        }
+        None => {
+            store.context = ActiveProxyContext {
+                selected_candidate_id: None,
+                available: false,
+                candidate: None,
+                selection_source: previous_source,
+                revision: next_revision,
+                recovery_candidate: None,
+                recovery_reason: None,
+            };
+        }
+    }
+    true
+}
+
+/// Atomically verifies `expected_revision`, `expected_scan_seq`, live endpoint,
+/// client identity, and instance ID under `ActiveProxyStore` lock and selects
+/// the candidate in memory without modifying local OS environment variables
+/// (DR04 + C-F06).
+pub fn commit_migration_selection(
+    expectation: &MigrationSelectionExpectation,
+) -> Result<MigrationSelectionCommit> {
+    with_snapshot(|store| commit_migration_selection_in(store, expectation))
+}
+
+/// Conditional version-checked compensation if `commit_route_migration` fails
+/// after `commit_migration_selection` succeeded. Only rolls back if no newer
+/// user selection or scan advanced `revision` (C-F06).
+pub fn rollback_migration_selection_if_current(
+    committed_revision: u64,
+    previous_candidate: Option<ProxyCandidate>,
+    previous_source: SelectionSource,
+) -> bool {
+    with_snapshot(|store| {
+        Ok(rollback_migration_selection_in(
+            store,
+            committed_revision,
+            previous_candidate,
+            previous_source,
+        ))
+    })
+    .unwrap_or(false)
 }
 
 pub fn snapshot_status(selected: &[ProxyVariable]) -> Result<ProxyEnvironmentStatus> {
@@ -1483,5 +1640,139 @@ mod tests {
                 "stale older scan failure must not overwrite newer Current observation"
             );
         }
+    }
+
+    /// C-F06 (R20/R21/R22/R23): Migration CAS verifies revision, applied_scan_seq,
+    /// endpoint, client_identity, and instance_id atomically and supports
+    /// version-checked conditional compensation without overwriting newer user edits.
+    #[test]
+    fn c_f06_active_proxy_store_migration_cas_and_conditional_rollback() {
+        let mut store = ActiveProxyStore::default();
+        let clash = known_client(100);
+        let mut v2ray = candidate(10809, 200);
+        v2ray.id = "127.0.0.1:10809:200:Mixed".into();
+        v2ray.client_identity = Some("client:v2rayn".into());
+        v2ray.instance_id = Some("200:5000".into());
+
+        let (epoch, seq, _) = store.begin_scan();
+        assert!(store.apply_scan_if_current(
+            epoch,
+            seq,
+            vec![clash.clone(), v2ray.clone()],
+            None,
+            false
+        ));
+        store.select(clash.clone(), SelectionSource::User);
+        let rev_before = store.context.revision;
+        let (epoch2, seq2, _) = store.begin_scan();
+        assert!(store.apply_scan_if_current(
+            epoch2,
+            seq2,
+            vec![clash.clone(), v2ray.clone()],
+            None,
+            true
+        ));
+
+        let good_exp = MigrationSelectionExpectation {
+            candidate_id: v2ray.id.clone(),
+            expected_revision: rev_before,
+            expected_scan_seq: seq2,
+            expected_endpoint: endpoint(&v2ray),
+            expected_client_identity: v2ray.client_identity.clone(),
+            expected_instance_id: v2ray.instance_id.clone(),
+        };
+
+        // 1. Wrong revision, wrong scan_seq, wrong identity, wrong instance_id, wrong endpoint MUST reject!
+        let mut bad_rev = good_exp.clone();
+        bad_rev.expected_revision = rev_before + 99;
+        assert!(matches!(
+            commit_migration_selection_in(&mut store, &bad_rev),
+            Err(ProxyEnvError::ActiveProxyChanged)
+        ));
+
+        let mut bad_seq = good_exp.clone();
+        bad_seq.expected_scan_seq = seq2 - 1;
+        assert!(matches!(
+            commit_migration_selection_in(&mut store, &bad_seq),
+            Err(ProxyEnvError::ActiveProxyChanged)
+        ));
+
+        let mut bad_id = good_exp.clone();
+        bad_id.expected_client_identity = Some("client:other".into());
+        assert!(matches!(
+            commit_migration_selection_in(&mut store, &bad_id),
+            Err(ProxyEnvError::ActiveProxyChanged)
+        ));
+
+        let mut bad_inst = good_exp.clone();
+        bad_inst.expected_instance_id = Some("999:9999".into());
+        assert!(matches!(
+            commit_migration_selection_in(&mut store, &bad_inst),
+            Err(ProxyEnvError::ActiveProxyChanged)
+        ));
+
+        let mut bad_ep = good_exp.clone();
+        bad_ep.expected_endpoint.port = 10810;
+        assert!(matches!(
+            commit_migration_selection_in(&mut store, &bad_ep),
+            Err(ProxyEnvError::ActiveProxyChanged)
+        ));
+        assert_eq!(
+            store.context.selected_candidate_id.as_deref(),
+            Some(clash.id.as_str())
+        );
+
+        // 2. Valid expectation commits cleanly & conditional rollback restores Clash when revision matches!
+        let committed = commit_migration_selection_in(&mut store, &good_exp).expect("CAS commit");
+        assert!(committed.mutated);
+        assert_eq!(committed.candidate.id, v2ray.id);
+        assert_eq!(
+            store.context.selected_candidate_id.as_deref(),
+            Some(v2ray.id.as_str())
+        );
+        assert!(rollback_migration_selection_in(
+            &mut store,
+            committed.context.revision,
+            committed.previous_candidate.clone(),
+            committed.previous_source,
+        ));
+        assert_eq!(
+            store.context.selected_candidate_id.as_deref(),
+            Some(clash.id.as_str())
+        );
+        assert!(store.context.available);
+
+        // 3. Conditional rollback REFUSES to overwrite a newer explicit user selection!
+        let rev_after_rb = store.context.revision;
+        let (epoch3, seq3, _) = store.begin_scan();
+        assert!(store.apply_scan_if_current(
+            epoch3,
+            seq3,
+            vec![clash.clone(), v2ray.clone()],
+            None,
+            true
+        ));
+        let exp2 = MigrationSelectionExpectation {
+            expected_revision: rev_after_rb,
+            expected_scan_seq: seq3,
+            ..good_exp
+        };
+        let committed2 = commit_migration_selection_in(&mut store, &exp2).expect("second commit");
+        // Simulate a newer user selection arriving before compensation runs:
+        let newer = candidate(19000, 300);
+        store.select(newer.clone(), SelectionSource::User);
+        assert!(
+            !rollback_migration_selection_in(
+                &mut store,
+                committed2.context.revision,
+                committed2.previous_candidate,
+                committed2.previous_source,
+            ),
+            "stale rollback must never overwrite a newer user selection"
+        );
+        assert_eq!(
+            store.context.selected_candidate_id.as_deref(),
+            Some(newer.id.as_str())
+        );
     }
 }

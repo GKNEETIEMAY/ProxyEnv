@@ -20,7 +20,8 @@ pub(super) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 pub(super) const SESSION_HEADER: &str = "x-proxyenv-session";
 
 pub(super) use super::route_state::{
-    protocols_compatible_for_hot_migration, RelayMode, RouteBinding, RouteDrainReport,
+    protocols_compatible_for_hot_migration, RelayGateState, RelayMode, RouteBinding,
+    RouteDrainReport,
 };
 
 // Only the active AI relay can issue this route. It is not an arbitrary
@@ -56,6 +57,7 @@ impl AiRoute {
 
 struct SessionConnections {
     binding: RouteBinding,
+    gate_state: RelayGateState,
     entries: HashMap<u64, TrackedConnection>,
 }
 
@@ -88,11 +90,19 @@ impl Registration {
             .connections
             .lock()
             .map_err(|_| "relayUnavailable")?;
-        if !self.session.available() || state.binding.route_generation != self.route_generation {
+        if !self.session.available()
+            || !state.gate_state.allows_traffic()
+            || state.binding.route_generation != self.route_generation
+        {
+            let _ = upstream.shutdown(Shutdown::Both);
             return Err("relayUnauthorized");
         }
-        let connection = state.entries.get_mut(&self.id).ok_or("relayUnavailable")?;
+        let connection = state.entries.get_mut(&self.id).ok_or_else(|| {
+            let _ = upstream.shutdown(Shutdown::Both);
+            "relayUnavailable"
+        })?;
         if connection.route_generation != self.route_generation || connection.request.is_aborted() {
+            let _ = upstream.shutdown(Shutdown::Both);
             return Err("relayUnauthorized");
         }
         connection.upstream = Some(socket);
@@ -106,17 +116,28 @@ impl Drop for Registration {
     }
 }
 
+fn abort_all_tracked(entries: &HashMap<u64, TrackedConnection>) {
+    for connection in entries.values() {
+        connection.request.abort();
+        let _ = connection.downstream.shutdown(Shutdown::Both);
+        if let Some(upstream) = &connection.upstream {
+            let _ = upstream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 impl Session {
-    fn new(initial_binding: RouteBinding) -> BridgeResult<Self> {
+    fn new(initial_binding: RouteBinding, initial_gate: RelayGateState) -> BridgeResult<Self> {
         let mut secret = Zeroizing::new([0u8; 32]);
         getrandom::fill(secret.as_mut()).map_err(|_| "stateUnavailable")?;
         Ok(Self {
             secret,
-            revoked: AtomicBool::new(false),
-            enabled: AtomicBool::new(true),
+            revoked: AtomicBool::new(initial_gate == RelayGateState::Revoked),
+            enabled: AtomicBool::new(initial_gate.allows_traffic()),
             next_connection: AtomicU64::new(1),
             connections: Mutex::new(SessionConnections {
                 binding: initial_binding,
+                gate_state: initial_gate,
                 entries: HashMap::new(),
             }),
         })
@@ -148,8 +169,9 @@ impl Session {
             .map(|(registration, _)| registration)
     }
 
-    /// Atomically checks availability, snapshots the current indivisible
-    /// `RouteBinding`, and registers the connection under that `route_generation`.
+    /// Atomically checks availability + authoritative `RelayGateState`, snapshots
+    /// the current indivisible `RouteBinding`, and registers the connection under
+    /// that `route_generation`.
     fn track_for_current_route(
         self: &Arc<Self>,
         downstream: &TcpStream,
@@ -158,7 +180,7 @@ impl Session {
         let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
         let cloned = downstream.try_clone().map_err(|_| "relayUnavailable")?;
         let mut state = self.connections.lock().map_err(|_| "relayUnavailable")?;
-        if !self.available() {
+        if !self.available() || !state.gate_state.allows_traffic() {
             return Err("relayUnauthorized");
         }
         let binding = state.binding.clone();
@@ -188,30 +210,119 @@ impl Session {
         }
     }
 
+    fn gate_state(&self) -> RelayGateState {
+        if self.revoked.load(Ordering::Acquire) {
+            return RelayGateState::Revoked;
+        }
+        self.connections
+            .lock()
+            .map_or(RelayGateState::Revoked, |state| state.gate_state)
+    }
+
     fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
-        self.set_enabled(false);
+        self.enabled.store(false, Ordering::Release);
+        if let Ok(mut state) = self.connections.lock() {
+            state.gate_state = RelayGateState::Revoked;
+            abort_all_tracked(&state.entries);
+        }
     }
 
     fn available(&self) -> bool {
         !self.revoked.load(Ordering::Acquire) && self.enabled.load(Ordering::Acquire)
     }
 
+    /// Unlocks a verification-gated Windows general proxy ONLY from
+    /// `VerificationPending -> Active` while unrevoked (C-F07).
+    #[cfg(windows)]
+    fn unlock_verified_general_proxy(&self) -> BridgeResult<()> {
+        let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
+        if self.revoked.load(Ordering::Acquire)
+            || state.gate_state != RelayGateState::VerificationPending
+        {
+            return Err("windowsForwardVerificationClosed".into());
+        }
+        state.gate_state = RelayGateState::Active;
+        self.enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Strictly enforces the authoritative `RelayGateState` machine (C-F07):
+    /// - `set_enabled(true)` ONLY transitions `Paused -> Active` when unrevoked.
+    ///   It NEVER reopens `VerificationPending`, `Migrating`, `CleanupIncomplete`,
+    ///   or `Revoked`.
+    /// - `set_enabled(false)` transitions `Active -> Paused` (keeping stricter
+    ///   closed states intact) and aborts all tracked sockets.
     fn set_enabled(&self, enabled: bool) {
-        if let Ok(state) = self.connections.lock() {
-            self.enabled.store(
-                enabled && !self.revoked.load(Ordering::Acquire),
-                Ordering::Release,
-            );
-            if enabled {
+        if let Ok(mut state) = self.connections.lock() {
+            if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
+                state.gate_state = RelayGateState::Revoked;
+                self.enabled.store(false, Ordering::Release);
+                abort_all_tracked(&state.entries);
                 return;
             }
-            for connection in state.entries.values() {
-                connection.request.abort();
-                let _ = connection.downstream.shutdown(Shutdown::Both);
-                if let Some(upstream) = &connection.upstream {
-                    let _ = upstream.shutdown(Shutdown::Both);
+            if enabled {
+                if state.gate_state == RelayGateState::Paused {
+                    state.gate_state = RelayGateState::Active;
+                    self.enabled.store(true, Ordering::Release);
                 }
+                return;
+            }
+            if state.gate_state == RelayGateState::Active {
+                state.gate_state = RelayGateState::Paused;
+            }
+            self.enabled.store(false, Ordering::Release);
+            abort_all_tracked(&state.entries);
+        }
+    }
+
+    /// Transitions `CleanupIncomplete -> Paused` ONLY once every tracked
+    /// connection has exited (`entries.is_empty()`) and the session is still
+    /// unrevoked (C-F07). Does NOT auto-enable traffic; caller must still
+    /// re-verify live proxy / authorization before resuming or migrating.
+    fn recheck_cleanup_drained(&self) -> bool {
+        let Ok(mut state) = self.connections.lock() else {
+            return false;
+        };
+        if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
+            state.gate_state = RelayGateState::Revoked;
+            self.enabled.store(false, Ordering::Release);
+            return false;
+        }
+        if state.gate_state.is_cleanup_incomplete() && state.entries.is_empty() {
+            state.gate_state = RelayGateState::Paused;
+            self.enabled.store(false, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    /// Aborts an in-flight migration and pauses the relay, or keeps/enters
+    /// `CleanupIncomplete` if any tracked connection is still alive (C-F07).
+    fn abort_route_migration_and_pause(&self) {
+        if let Ok(mut state) = self.connections.lock() {
+            self.enabled.store(false, Ordering::Release);
+            if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
+                state.gate_state = RelayGateState::Revoked;
+                abort_all_tracked(&state.entries);
+                return;
+            }
+            abort_all_tracked(&state.entries);
+            match state.gate_state {
+                RelayGateState::Migrating { staged_generation } => {
+                    if state.entries.is_empty() {
+                        state.gate_state = RelayGateState::Paused;
+                    } else {
+                        state.gate_state = RelayGateState::CleanupIncomplete { staged_generation };
+                    }
+                }
+                RelayGateState::CleanupIncomplete { .. } => {}
+                RelayGateState::Active => {
+                    state.gate_state = RelayGateState::Paused;
+                }
+                RelayGateState::VerificationPending
+                | RelayGateState::Paused
+                | RelayGateState::Revoked => {}
             }
         }
     }
@@ -222,15 +333,30 @@ impl Session {
         }
         let (staged_generation, closed_count) = {
             let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
-            if self.revoked.load(Ordering::Acquire) {
+            if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
                 return Err("relayUnavailable".into());
             }
             if !matches!(state.binding.mode, RelayMode::General(_)) {
                 return Err("invalidRequest".into());
             }
+            match state.gate_state {
+                RelayGateState::Active | RelayGateState::Paused => {}
+                RelayGateState::CleanupIncomplete { .. } => {
+                    if !state.entries.is_empty() {
+                        abort_all_tracked(&state.entries);
+                        return Err("relayCleanupPending".into());
+                    }
+                }
+                RelayGateState::Migrating { .. } => return Err("migrationInProgress".into()),
+                RelayGateState::VerificationPending => {
+                    return Err("windowsForwardVerificationClosed".into());
+                }
+                RelayGateState::Revoked => return Err("relayUnavailable".into()),
+            }
             self.enabled.store(false, Ordering::Release);
             state.binding.route_generation = state.binding.route_generation.wrapping_add(1);
             let staged_generation = state.binding.route_generation;
+            state.gate_state = RelayGateState::Migrating { staged_generation };
             let mut closed_count = 0usize;
             for connection in state.entries.values() {
                 if connection.route_generation < staged_generation {
@@ -245,30 +371,36 @@ impl Session {
             (staged_generation, closed_count)
         };
         loop {
-            let pending_connections = {
-                let state = self.connections.lock().map_err(|_| "stateUnavailable")?;
-                state
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            {
+                let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
+                let pending_connections = state
                     .entries
                     .values()
                     .filter(|entry| entry.route_generation < staged_generation)
-                    .count()
-            };
-            if pending_connections == 0 {
-                return Ok(RouteDrainReport {
-                    staged_generation,
-                    closed_count,
-                    pending_connections: 0,
-                    timed_out: false,
-                });
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(RouteDrainReport {
-                    staged_generation,
-                    closed_count,
-                    pending_connections,
-                    timed_out: true,
-                });
+                    .count();
+                if pending_connections == 0 {
+                    return Ok(RouteDrainReport {
+                        staged_generation,
+                        closed_count,
+                        pending_connections: 0,
+                        timed_out: false,
+                    });
+                }
+                if remaining.is_zero() {
+                    if !self.revoked.load(Ordering::Acquire)
+                        && state.gate_state != RelayGateState::Revoked
+                    {
+                        state.gate_state = RelayGateState::CleanupIncomplete { staged_generation };
+                    }
+                    self.enabled.store(false, Ordering::Release);
+                    return Ok(RouteDrainReport {
+                        staged_generation,
+                        closed_count,
+                        pending_connections,
+                        timed_out: true,
+                    });
+                }
             }
             thread::sleep(remaining.min(Duration::from_millis(5)));
         }
@@ -293,14 +425,19 @@ impl Session {
             return Err("relayUnavailable".into());
         }
         let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
-        if self.revoked.load(Ordering::Acquire) {
+        if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
             return Err("relayUnavailable".into());
         }
-        if state.binding.route_generation != expected_staged_generation {
-            return Err("activeChanged".into());
-        }
-        if !state.entries.is_empty() {
+        if !state.entries.is_empty() || state.gate_state.is_cleanup_incomplete() {
             return Err("relayCleanupPending".into());
+        }
+        if state.binding.route_generation != expected_staged_generation
+            || state.gate_state
+                != (RelayGateState::Migrating {
+                    staged_generation: expected_staged_generation,
+                })
+        {
+            return Err("activeChanged".into());
         }
         let next_binding = RouteBinding {
             route_generation: expected_staged_generation.wrapping_add(1),
@@ -310,6 +447,7 @@ impl Session {
             active_proxy_revision,
         };
         state.binding = next_binding.clone();
+        state.gate_state = RelayGateState::Active;
         self.enabled.store(true, Ordering::Release);
         Ok(next_binding)
     }
@@ -352,7 +490,11 @@ impl RouteMigrationHandle {
     }
 
     pub(crate) fn abort_route_migration_and_pause(&self) {
-        self.session.set_enabled(false);
+        self.session.abort_route_migration_and_pause();
+    }
+
+    pub(crate) fn gate_state(&self) -> RelayGateState {
+        self.session.gate_state()
     }
 }
 
@@ -464,10 +606,12 @@ impl AuthenticatedRelay {
             proxy_identity: None,
             active_proxy_revision: 0,
         };
-        let session = Arc::new(Session::new(initial_binding)?);
-        if verification_gate.is_some() {
-            session.set_enabled(false);
-        }
+        let initial_gate = if verification_gate.is_some() {
+            RelayGateState::VerificationPending
+        } else {
+            RelayGateState::Active
+        };
+        let session = Arc::new(Session::new(initial_binding, initial_gate)?);
         let mut session_id = [0u8; 16];
         getrandom::fill(&mut session_id).map_err(|_| "stateUnavailable")?;
         let worker_session = Arc::clone(&session);
@@ -595,13 +739,10 @@ impl AuthenticatedRelay {
 
     #[cfg(windows)]
     pub(super) fn unlock_verified_general_proxy(&self) -> BridgeResult<()> {
-        if self.session.revoked.load(Ordering::Acquire) {
-            return Err("windowsForwardVerificationClosed".into());
-        }
+        self.session.unlock_verified_general_proxy()?;
         if let Some(gate) = self.verification_gate.as_ref() {
             gate.unlocked.store(true, Ordering::Release);
         }
-        self.session.set_enabled(true);
         Ok(())
     }
 
@@ -635,6 +776,14 @@ impl AuthenticatedRelay {
 
     pub(super) fn set_enabled(&self, enabled: bool) {
         self.session.set_enabled(enabled);
+    }
+
+    pub(super) fn gate_state(&self) -> RelayGateState {
+        self.session.gate_state()
+    }
+
+    pub(super) fn recheck_cleanup_drained(&self) -> bool {
+        self.session.recheck_cleanup_drained()
     }
 
     /// Stage 1 of controlled dynamic upstream migration (DR02 + DR06):
@@ -679,7 +828,7 @@ impl AuthenticatedRelay {
 
     #[cfg(test)]
     pub(super) fn abort_route_migration_and_pause(&self) {
-        self.session.set_enabled(false);
+        self.session.abort_route_migration_and_pause();
     }
 
     #[cfg(test)]
@@ -701,6 +850,21 @@ impl AuthenticatedRelay {
     pub(super) fn set_ai_route(&self, route: Option<AiRoute>) {
         if let Ok(mut current) = self.ai_route.lock() {
             *current = route;
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::features::remote_bridge) fn hold_test_connection(&self) -> TestConnectionGuard {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind test pair");
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).expect("connect test pair");
+        let (downstream, _) = listener.accept().expect("accept test pair");
+        let registration = self
+            .session
+            .track(&downstream, AbortHandle::new_pair().0)
+            .expect("track test connection");
+        TestConnectionGuard {
+            _registration: registration,
+            _peer,
         }
     }
 
@@ -745,6 +909,12 @@ impl AuthenticatedRelay {
             thread::sleep(remaining.min(Duration::from_millis(2)));
         }
     }
+}
+
+#[cfg(test)]
+pub(in crate::features::remote_bridge) struct TestConnectionGuard {
+    _registration: Registration,
+    _peer: TcpStream,
 }
 
 impl Drop for AuthenticatedRelay {
@@ -1108,17 +1278,20 @@ mod tests {
         let (downstream, mut client) = pair();
         let (upstream, mut server) = pair();
         let session = Arc::new(
-            Session::new(RouteBinding {
-                route_generation: 1,
-                upstream: ProxyEndpoint {
-                    host: "127.0.0.1".into(),
-                    port: 7897,
-                    protocol: ProxyProtocol::Http,
+            Session::new(
+                RouteBinding {
+                    route_generation: 1,
+                    upstream: ProxyEndpoint {
+                        host: "127.0.0.1".into(),
+                        port: 7897,
+                        protocol: ProxyProtocol::Http,
+                    },
+                    mode: RelayMode::General(ProxyProtocol::Http),
+                    proxy_identity: None,
+                    active_proxy_revision: 1,
                 },
-                mode: RelayMode::General(ProxyProtocol::Http),
-                proxy_identity: None,
-                active_proxy_revision: 1,
-            })
+                RelayGateState::Active,
+            )
             .unwrap(),
         );
         let owned = session
@@ -2470,5 +2643,129 @@ mod tests {
         );
         assert!(exchange(stable_port, &bad_ai_req).starts_with("HTTP/1.1 401"));
         assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    }
+
+    /// C-F07 (R24/R25/R26/R27/R28): Authoritative `RelayGateState` state machine
+    /// blocks reopening `VerificationPending`, `CleanupIncomplete`, `Migrating`,
+    /// and `Revoked` via `set_enabled(true)`, rejects late old-gen `attach_upstream`,
+    /// recovers cleanly ONLY once tracked entries drain, and never revives `Revoked`.
+    #[test]
+    fn c_f07_relay_gate_state_machine_enforces_cleanup_verification_and_revocation() {
+        let (upstream_a, hits_a) = spawn_tagged_http_upstream("CF07-A");
+        let (upstream_b, hits_b) = spawn_tagged_http_upstream("CF07-B");
+
+        // 1. VerificationPending relay: set_enabled(true) MUST NOT unlock or touch upstream!
+        #[cfg(windows)]
+        {
+            let gated = AuthenticatedRelay::start_verification_gated(
+                upstream_a.clone(),
+                ProxyProtocol::Http,
+                128,
+            )
+            .unwrap();
+            assert_eq!(gated.gate_state(), RelayGateState::VerificationPending);
+            assert!(!gated.is_enabled());
+            gated.set_enabled(true);
+            assert_eq!(
+                gated.gate_state(),
+                RelayGateState::VerificationPending,
+                "set_enabled(true) must never bypass VerificationPending"
+            );
+            assert!(!gated.is_enabled());
+            assert_eq!(
+                gated
+                    .begin_route_migration(Instant::now() + Duration::from_secs(1))
+                    .unwrap_err(),
+                "windowsForwardVerificationClosed"
+            );
+            assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+            gated.unlock_verified_general_proxy().unwrap();
+            assert_eq!(gated.gate_state(), RelayGateState::Active);
+            assert!(gated.is_enabled());
+        }
+
+        // 2. Active -> drain timeout -> CleanupIncomplete: set_enabled(true) NEVER reopens!
+        let relay =
+            AuthenticatedRelay::start(upstream_a.clone(), RelayMode::General(ProxyProtocol::Http))
+                .unwrap();
+        let port = relay.port();
+        assert_eq!(relay.gate_state(), RelayGateState::Active);
+        assert!(exchange(
+            port,
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        )
+        .ends_with("upstream=CF07-A"));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        let held = relay.hold_test_connection();
+        let timed_out = relay.begin_route_migration(Instant::now()).unwrap();
+        assert!(timed_out.timed_out);
+        assert_eq!(timed_out.pending_connections, 1);
+        assert!(relay.gate_state().is_cleanup_incomplete());
+        assert!(!relay.is_enabled());
+
+        // Repeated set_enabled(true) / recheck while held MUST stay CleanupIncomplete with ZERO upstream hits!
+        for _ in 0..5 {
+            relay.set_enabled(true);
+            assert!(relay.gate_state().is_cleanup_incomplete());
+            assert!(!relay.is_enabled());
+            assert!(!relay.recheck_cleanup_drained());
+        }
+        assert_eq!(
+            relay
+                .begin_route_migration(Instant::now() + Duration::from_secs(1))
+                .unwrap_err(),
+            "relayCleanupPending"
+        );
+        // Attempt real TCP request during CleanupIncomplete -> immediately closed, ZERO upstream traffic!
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let _ = client
+                .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n");
+            let mut buf = [0u8; 16];
+            assert_connection_closed(client.read(&mut buf));
+        }
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        // 3. Drop held connection -> recheck transitions CleanupIncomplete -> Paused (still NOT Active!)
+        drop(held);
+        assert!(relay.recheck_cleanup_drained());
+        assert_eq!(relay.gate_state(), RelayGateState::Paused);
+        assert!(!relay.is_enabled());
+
+        // Now a fresh authorized migration succeeds and routes strictly to B!
+        let drained = relay
+            .begin_route_migration(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(drained.complete());
+        relay
+            .commit_route_migration(drained.staged_generation, upstream_b.clone(), None, 5)
+            .unwrap();
+        assert_eq!(relay.gate_state(), RelayGateState::Active);
+        assert!(exchange(
+            port,
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        )
+        .ends_with("upstream=CF07-B"));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // 4. Revoked is permanently terminal!
+        relay.revoke();
+        assert!(relay.gate_state().is_revoked());
+        relay.set_enabled(true);
+        assert!(relay.gate_state().is_revoked());
+        assert!(!relay.is_enabled());
+        assert!(!relay.recheck_cleanup_drained());
+        assert_eq!(
+            relay
+                .begin_route_migration(Instant::now() + Duration::from_secs(1))
+                .unwrap_err(),
+            "relayUnavailable"
+        );
     }
 }

@@ -1666,11 +1666,66 @@ fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed
     assert_eq!(hits_a.load(Ordering::SeqCst), 1);
     assert_eq!(hits_b.load(Ordering::SeqCst), 1);
 
+    // 3b. C-F07 (R24/R25/R27): Windows CleanupIncomplete MUST NEVER be reopened by
+    //     set_relay_enabled(true) or refresh() until tracked connections actually drain!
+    {
+        let held = owner.hold_test_relay_connection();
+        let handle2 = owner.migration_handle().expect("handle before timeout");
+        let timed_out = handle2
+            .begin_route_migration(Instant::now())
+            .expect("drain timeout report");
+        assert!(timed_out.timed_out);
+        assert_eq!(timed_out.pending_connections, 1);
+        assert!(owner.relay_gate_state().is_cleanup_incomplete());
+        handle2.abort_route_migration_and_pause();
+        assert!(owner.relay_gate_state().is_cleanup_incomplete());
+
+        // Repeated set_relay_enabled(true) / recheck MUST stay closed with ZERO upstream hits!
+        let hits_b_before = hits_b.load(Ordering::SeqCst);
+        for _ in 0..4 {
+            owner.set_relay_enabled(true);
+            assert!(owner.relay_gate_state().is_cleanup_incomplete());
+            assert!(!owner.recheck_relay_cleanup_drained());
+        }
+        {
+            let mut blocked = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_ingress)).unwrap();
+            blocked
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let _ = blocked
+                .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n");
+            let mut buf = [0u8; 32];
+            assert_eq!(blocked.read(&mut buf).unwrap_or(0), 0);
+        }
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            hits_b_before,
+            "Windows CleanupIncomplete must block all upstream traffic"
+        );
+
+        // Once old connection drains, recheck transitions CleanupIncomplete -> Paused (not Active)
+        drop(held);
+        assert!(owner.recheck_relay_cleanup_drained());
+        assert_eq!(
+            owner.relay_gate_state(),
+            crate::features::remote_bridge::authenticated_relay::RelayGateState::Paused
+        );
+        // Verified resume re-enables cleanly
+        owner.set_relay_enabled(true);
+        assert_eq!(
+            owner.relay_gate_state(),
+            crate::features::remote_bridge::authenticated_relay::RelayGateState::Active
+        );
+    }
+
     // 4. After revocation/close, migration MUST fail closed and NEVER reopen!
     let (close_report, leftover) =
         owner.close(End::Revoked, Instant::now() + Duration::from_secs(3));
     assert!(close_report.is_complete(), "{close_report:?}");
     assert!(leftover.is_none());
+    owner.set_relay_enabled(true);
+    assert!(!owner.recheck_relay_cleanup_drained());
+    assert!(owner.relay_gate_state().is_revoked());
     assert!(owner.migration_handle().is_err());
     assert!(owner
         .commit_relay_migration(binding.route_generation + 1, upstream_a, None, 16)

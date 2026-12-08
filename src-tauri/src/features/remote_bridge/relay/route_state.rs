@@ -1,7 +1,42 @@
-//! Shared dynamic Relay route state, protocol hot-migration compatibility rules,
-//! indivisible route bindings, and drain reports (DR01–DR06).
+//! Shared dynamic Relay route state, authoritative admission gate state machine,
+//! protocol hot-migration compatibility rules, indivisible route bindings, and
+//! drain reports (DR01–DR06, C-F07).
 
 use crate::features::proxy::{ProxyEndpoint, ProxyProtocol};
+
+/// Single authoritative ingress gate state enforced inside `Session::connections`
+/// for BOTH Linux and Windows relays (C-F07).
+///
+/// Invariants:
+/// - `set_enabled(true)` ONLY transitions `Paused -> Active`. It can NEVER reopen
+///   `VerificationPending`, `Migrating`, `CleanupIncomplete`, or `Revoked`.
+/// - `Revoked` is permanently terminal.
+/// - `CleanupIncomplete` stays closed until `entries.is_empty()` is verified and
+///   an explicit `recheck_cleanup_drained()` transitions it to `Paused`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::features::remote_bridge) enum RelayGateState {
+    VerificationPending,
+    Active,
+    Migrating { staged_generation: u64 },
+    Paused,
+    CleanupIncomplete { staged_generation: u64 },
+    Revoked,
+}
+
+impl RelayGateState {
+    pub(in crate::features::remote_bridge) fn allows_traffic(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub(in crate::features::remote_bridge) fn is_cleanup_incomplete(self) -> bool {
+        matches!(self, Self::CleanupIncomplete { .. })
+    }
+
+    #[cfg(test)]
+    pub(in crate::features::remote_bridge) fn is_revoked(self) -> bool {
+        matches!(self, Self::Revoked)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::features::remote_bridge) enum RelayMode {

@@ -49,7 +49,8 @@ use crate::features::{
     proxy::{active, plan as proxy_plan, ProxyEndpoint},
     remote_bridge::{
         authenticated_relay::{
-            AuthenticatedRelay, RelayClose, RelayRevoker, RouteBinding, RouteMigrationHandle,
+            AuthenticatedRelay, RelayClose, RelayGateState, RelayRevoker, RouteBinding,
+            RouteMigrationHandle,
         },
         ssh::{self, BoundTarget, HandshakePurpose},
         target_os::{
@@ -492,6 +493,34 @@ impl WindowsSessionOwner {
         if let Some(relay) = self.relay.as_ref() {
             relay.set_enabled(enabled && !self.invalidated.load(Ordering::Acquire));
         }
+    }
+
+    pub(in crate::features::remote_bridge) fn relay_gate_state(&self) -> RelayGateState {
+        if self.invalidated.load(Ordering::Acquire) || self.revoker.is_revoked() {
+            return RelayGateState::Revoked;
+        }
+        self.relay
+            .as_ref()
+            .map_or(RelayGateState::Revoked, AuthenticatedRelay::gate_state)
+    }
+
+    pub(in crate::features::remote_bridge) fn recheck_relay_cleanup_drained(&self) -> bool {
+        if self.invalidated.load(Ordering::Acquire) || self.revoker.is_revoked() {
+            return false;
+        }
+        self.relay
+            .as_ref()
+            .is_some_and(AuthenticatedRelay::recheck_cleanup_drained)
+    }
+
+    #[cfg(test)]
+    pub(in crate::features::remote_bridge) fn hold_test_relay_connection(
+        &self,
+    ) -> crate::features::remote_bridge::authenticated_relay::TestConnectionGuard {
+        self.relay
+            .as_ref()
+            .expect("active relay")
+            .hold_test_connection()
     }
 
     pub(in crate::features::remote_bridge) fn current_route_generation(&self) -> u64 {

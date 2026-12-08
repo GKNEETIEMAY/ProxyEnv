@@ -1677,6 +1677,19 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
         assert_eq!(mig.revision, 11);
     }
 
+    let make_commit = |ctx: &active::ActiveProxyContext,
+                       cand: &ProxyCandidate,
+                       mutated: bool|
+     -> active::MigrationSelectionCommit {
+        active::MigrationSelectionCommit {
+            context: ctx.clone(),
+            candidate: cand.clone(),
+            previous_candidate: None,
+            previous_source: active::SelectionSource::User,
+            mutated,
+        }
+    };
+
     // Confirmed flag is mandatory
     assert_eq!(
         migrate_network_upstream_with(
@@ -1687,7 +1700,8 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
             Duration::from_secs(2),
             || unreachable!(),
             |_| unreachable!(),
-            |_, _| unreachable!(),
+            |_| unreachable!(),
+            |_, _, _| unreachable!(),
             |_| unreachable!(),
         )
         .unwrap_err(),
@@ -1711,9 +1725,10 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
             999,
             true,
             Duration::from_secs(2),
-            || Ok((v2ray_ctx.clone(), vec![v2ray_cand.clone()])),
+            || Ok((v2ray_ctx.clone(), vec![v2ray_cand.clone()], 1)),
             |_| unreachable!(),
-            |_, _| unreachable!(),
+            |_| unreachable!(),
+            |_, _, _| unreachable!(),
             |_| Ok("fp-linux-01".into()),
         )
         .unwrap_err(),
@@ -1735,9 +1750,10 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
             11,
             true,
             Duration::from_secs(2),
-            || Ok((v2ray_ctx.clone(), vec![socks_cand.clone()])),
+            || Ok((v2ray_ctx.clone(), vec![socks_cand.clone()], 1)),
             |_| unreachable!(),
-            |_, _| unreachable!(),
+            |_| unreachable!(),
+            |_, _, _| unreachable!(),
             |_| Ok("fp-linux-01".into()),
         )
         .unwrap_err(),
@@ -1759,7 +1775,7 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
             11,
             true,
             Duration::from_secs(2),
-            || Ok((v2ray_ctx.clone(), vec![fake_mixed.clone()])),
+            || Ok((v2ray_ctx.clone(), vec![fake_mixed.clone()], 1)),
             |_| {
                 Ok(ProxyEndpointInspection {
                     listening: true,
@@ -1767,7 +1783,8 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
                     protocol_matches: false,
                 })
             },
-            |_, _| unreachable!(),
+            |_| unreachable!(),
+            |_, _, _| unreachable!(),
             |_| Ok("fp-linux-01".into()),
         )
         .unwrap_err(),
@@ -1787,7 +1804,8 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
             Duration::from_secs(2),
             || unreachable!(),
             |_| unreachable!(),
-            |_, _| unreachable!(),
+            |_| unreachable!(),
+            |_, _, _| unreachable!(),
             |_| unreachable!(),
         )
         .unwrap_err(),
@@ -1804,7 +1822,7 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
         11,
         true,
         Duration::from_secs(2),
-        || Ok((v2ray_ctx.clone(), vec![v2ray_cand.clone()])),
+        || Ok((v2ray_ctx.clone(), vec![v2ray_cand.clone()], 2)),
         |_| {
             Ok(ProxyEndpointInspection {
                 listening: true,
@@ -1812,7 +1830,12 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
                 protocol_matches: true,
             })
         },
-        |_, _| Ok(v2ray_ctx.clone()),
+        |exp| {
+            assert_eq!(exp.expected_scan_seq, 2);
+            assert_eq!(exp.expected_endpoint.port, port_b);
+            Ok(make_commit(&v2ray_ctx, &v2ray_cand, true))
+        },
+        |_, _, _| unreachable!(),
         |_| Ok("fp-linux-01".into()),
     )
     .expect("Clash Verge -> v2rayN hot switch succeeds");
@@ -1870,7 +1893,7 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
         12,
         true,
         Duration::from_secs(2),
-        || Ok((v2ray_p2_ctx.clone(), vec![v2ray_port2.clone()])),
+        || Ok((v2ray_p2_ctx.clone(), vec![v2ray_port2.clone()], 3)),
         |_| {
             Ok(ProxyEndpointInspection {
                 listening: true,
@@ -1878,7 +1901,8 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
                 protocol_matches: true,
             })
         },
-        |_, _| Ok(v2ray_p2_ctx.clone()),
+        |_| Ok(make_commit(&v2ray_p2_ctx, &v2ray_port2, true)),
+        |_, _, _| unreachable!(),
         |_| Ok("fp-linux-01".into()),
     )
     .expect("same-client port migration succeeds");
@@ -1887,7 +1911,115 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
     assert!(http_get_through(stable_relay_port).ends_with("tag=v2rayn-port2"));
     assert_eq!(hits_c.load(Ordering::SeqCst), 1);
 
-    // DR-T14: Generation change (disconnect/switch device) mid-migration cancels stale attempt
+    // C-F06 (R21): Candidate replaced between Phase 2 & Phase 4 triggers activeChanged + rollback!
+    let rollback_called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rollback_ref = Arc::clone(&rollback_called);
+    let mut drifted_cand = v2ray_cand.clone();
+    drifted_cand.client_identity = Some("client:imposter:9999".into());
+    assert_eq!(
+        migrate_network_upstream_with(
+            &isolated,
+            "cand-v2rayn".into(),
+            12,
+            true,
+            Duration::from_secs(2),
+            || Ok((v2ray_p2_ctx.clone(), vec![v2ray_cand.clone()], 4)),
+            |_| {
+                Ok(ProxyEndpointInspection {
+                    listening: true,
+                    detected_protocol: ProxyProtocol::Http,
+                    protocol_matches: true,
+                })
+            },
+            |_| Ok(make_commit(&v2ray_ctx, &drifted_cand, true)),
+            move |rev, _, _| {
+                assert_eq!(rev, 11);
+                rollback_ref.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| Ok("fp-linux-01".into()),
+        )
+        .unwrap_err(),
+        "activeChanged"
+    );
+    assert_eq!(
+        rollback_called.load(Ordering::SeqCst),
+        1,
+        "drifted Phase-4 candidate must roll back ActiveProxyStore mutation"
+    );
+
+    // C-F07 (R24/R25/R27): Linux refresh/reconcile MUST NEVER reopen CleanupIncomplete!
+    {
+        // Re-enable paused relay after the drifted-candidate abort, then force drain timeout.
+        isolated
+            .lock()
+            .unwrap()
+            .proxy_relay
+            .as_ref()
+            .unwrap()
+            .set_enabled(true);
+        let held_guard = isolated
+            .lock()
+            .unwrap()
+            .proxy_relay
+            .as_ref()
+            .unwrap()
+            .hold_test_connection();
+        assert_eq!(
+            migrate_network_upstream_with(
+                &isolated,
+                "cand-v2rayn".into(),
+                12,
+                true,
+                Duration::ZERO,
+                || Ok((v2ray_p2_ctx.clone(), vec![v2ray_cand.clone()], 5)),
+                |_| {
+                    Ok(ProxyEndpointInspection {
+                        listening: true,
+                        detected_protocol: ProxyProtocol::Http,
+                        protocol_matches: true,
+                    })
+                },
+                |_| panic!("must NEVER mutate ActiveProxyStore when drain fails"),
+                |_, _, _| unreachable!(),
+                |_| Ok("fp-linux-01".into()),
+            )
+            .unwrap_err(),
+            "relayCleanupPending"
+        );
+        // Repeated reconcile_proxy_relay_state with matching live proxy MUST stay CleanupIncomplete!
+        {
+            let mut state = isolated.lock().unwrap();
+            let current_obs = active::ProxyObservation {
+                context: v2ray_p2_ctx.clone(),
+                freshness: active::ObservationFreshness::Current,
+            };
+            for _ in 0..3 {
+                reconcile_proxy_relay_state(&mut state, Some(&current_obs), true);
+                assert_eq!(
+                    state.network_migration_state,
+                    NetworkMigrationState::CleanupIncomplete
+                );
+                assert_eq!(state.proxy_status, Status::Unavailable);
+                assert!(!state.proxy_relay.as_ref().unwrap().is_enabled());
+            }
+        }
+        // Drop held connection -> next reconcile transitions CleanupIncomplete -> Paused -> Idle!
+        drop(held_guard);
+        {
+            let mut state = isolated.lock().unwrap();
+            let current_obs = active::ProxyObservation {
+                context: v2ray_p2_ctx.clone(),
+                freshness: active::ObservationFreshness::Current,
+            };
+            reconcile_proxy_relay_state(&mut state, Some(&current_obs), true);
+            assert_eq!(state.network_migration_state, NetworkMigrationState::Idle);
+            assert_eq!(state.proxy_status, Status::Connected);
+            assert!(state.proxy_relay.as_ref().unwrap().is_enabled());
+        }
+    }
+
+    // DR-T14 + C-F06 (R20): Generation change (disconnect/switch device) mid-migration
+    // cancels stale attempt and MUST NEVER call commit_selection on ActiveProxyStore!
     assert_eq!(
         migrate_network_upstream_with(
             &isolated,
@@ -1898,7 +2030,7 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
             || {
                 // Simulate disconnect / generation bump while discovery runs outside Store lock!
                 isolated.lock().unwrap().connection_generation += 1;
-                Ok((v2ray_p2_ctx.clone(), vec![v2ray_cand.clone()]))
+                Ok((v2ray_p2_ctx.clone(), vec![v2ray_cand.clone()], 6))
             },
             |_| {
                 Ok(ProxyEndpointInspection {
@@ -1907,7 +2039,8 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
                     protocol_matches: true,
                 })
             },
-            |_, _| Ok(v2ray_ctx.clone()),
+            |_| panic!("C-F06: must NEVER mutate ActiveProxyStore after mid-migration disconnect"),
+            |_, _, _| unreachable!(),
             |_| Ok("fp-linux-01".into()),
         )
         .unwrap_err(),
@@ -1934,7 +2067,8 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
             Duration::from_secs(2),
             || unreachable!(),
             |_| unreachable!(),
-            |_, _| unreachable!(),
+            |_| unreachable!(),
+            |_, _, _| unreachable!(),
             |_| unreachable!(),
         )
         .unwrap_err(),

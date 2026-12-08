@@ -785,9 +785,39 @@ fn reconcile_proxy_relay_state(
 
     if state.migration_in_flight.is_some() {
         state.summary.network_migration_state = Some(NetworkMigrationState::Switching);
-    } else if state.network_migration_state == NetworkMigrationState::CleanupIncomplete {
-        state.summary.network_migration_state = Some(NetworkMigrationState::CleanupIncomplete);
     } else if state.summary.proxy.is_some() {
+        // C-F07: Relay's authoritative RelayGateState is the single source of truth;
+        // refresh() must NEVER reopen CleanupIncomplete, Migrating, VerificationPending,
+        // or Revoked. Only when entries have genuinely drained may CleanupIncomplete
+        // transition back to Paused for fresh proxy re-verification.
+        if let Some(relay) = state.proxy_relay.as_ref() {
+            let mut gate = relay.gate_state();
+            if gate.is_cleanup_incomplete() && relay.recheck_cleanup_drained() {
+                gate = relay.gate_state();
+            }
+            if gate.is_cleanup_incomplete() {
+                state.network_migration_state = NetworkMigrationState::CleanupIncomplete;
+                state.summary.network_migration_state =
+                    Some(NetworkMigrationState::CleanupIncomplete);
+                state.proxy_status = Status::Unavailable;
+                return;
+            }
+            if matches!(
+                gate,
+                authenticated_relay::RelayGateState::Migrating { .. }
+                    | authenticated_relay::RelayGateState::VerificationPending
+                    | authenticated_relay::RelayGateState::Revoked
+            ) {
+                state.network_migration_state = NetworkMigrationState::Paused;
+                state.summary.network_migration_state = Some(NetworkMigrationState::Paused);
+                state.proxy_status = Status::Unavailable;
+                return;
+            }
+        } else if state.network_migration_state == NetworkMigrationState::CleanupIncomplete {
+            state.summary.network_migration_state = Some(NetworkMigrationState::CleanupIncomplete);
+            state.proxy_status = Status::Unavailable;
+            return;
+        }
         let lane_active = state.proxy_status == Status::Connected && state.paused_proxy.is_none();
         state.network_migration_state = if lane_active {
             NetworkMigrationState::Idle
@@ -799,6 +829,7 @@ fn reconcile_proxy_relay_state(
             relay.set_enabled(lane_active);
         }
     } else {
+        state.network_migration_state = NetworkMigrationState::Idle;
         state.summary.network_migration_state = None;
     }
 }
@@ -954,12 +985,28 @@ fn refresh(state: &mut Store) {
                 })
         });
         let migration_active = state.migration_in_flight.is_some();
-        let session_running = state.windows_session.as_mut().is_some_and(|session| {
+        let (session_running, relay_gate) = if let Some(session) = state.windows_session.as_mut() {
+            let mut gate = session.relay_gate_state();
             if !migration_active {
-                session.set_relay_enabled(bound_proxy_ok);
+                if gate.is_cleanup_incomplete() && session.recheck_relay_cleanup_drained() {
+                    gate = session.relay_gate_state();
+                }
+                // C-F07: Windows refresh() shares the exact same RelayGateState
+                // gate as Linux and NEVER reopens CleanupIncomplete, Migrating,
+                // VerificationPending, or Revoked.
+                if matches!(
+                    gate,
+                    authenticated_relay::RelayGateState::Active
+                        | authenticated_relay::RelayGateState::Paused
+                ) {
+                    session.set_relay_enabled(bound_proxy_ok);
+                    gate = session.relay_gate_state();
+                }
             }
-            session.poll_health()
-        });
+            (session.poll_health(), gate)
+        } else {
+            (false, authenticated_relay::RelayGateState::Revoked)
+        };
         if !session_running {
             let mut retired = state.windows_session.take().unwrap();
             let reason = retired
@@ -1019,18 +1066,23 @@ fn refresh(state: &mut Store) {
                     ),
                     _ => None,
                 };
-            state.proxy_status = if bound_proxy_ok {
+            let cleanup_incomplete = relay_gate.is_cleanup_incomplete();
+            let effective_proxy_ok = bound_proxy_ok && relay_gate.allows_traffic();
+            state.proxy_status = if effective_proxy_ok {
                 Status::Connected
+            } else if cleanup_incomplete {
+                Status::Unavailable
             } else {
                 observed_status(&state.summary, current_ctx, false)
             };
             if migration_active {
                 state.summary.network_migration_state = Some(NetworkMigrationState::Switching);
-            } else if state.network_migration_state == NetworkMigrationState::CleanupIncomplete {
+            } else if cleanup_incomplete {
+                state.network_migration_state = NetworkMigrationState::CleanupIncomplete;
                 state.summary.network_migration_state =
                     Some(NetworkMigrationState::CleanupIncomplete);
             } else {
-                state.network_migration_state = if bound_proxy_ok {
+                state.network_migration_state = if effective_proxy_ok {
                     NetworkMigrationState::Idle
                 } else {
                     NetworkMigrationState::Paused
