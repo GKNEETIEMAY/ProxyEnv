@@ -1732,3 +1732,320 @@ fn c_f00_frozen_profile_supports_ci_83_short_spaces_unicode_and_rejects_unsafe_p
         );
     }
 }
+
+/// C-F04 (R14/R15): Authority persistence uses Win32 FileRenameInfoEx atomic
+/// replace inside `PrivateDirectory`, survives write/sync/rename/lock faults
+/// without deleting prior valid state, cleans orphan `.stage` files on reopen,
+/// and fails closed on any state corruption without reinitializing empty state.
+#[test]
+fn c_f04_atomic_state_replace_fault_injection_and_corruption_fail_closed() {
+    use super::safety::local_files::AtomicFault;
+    use windows::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::FILE_SHARE_MODE};
+
+    let root = TempDirGuard::new("cf04-atomic");
+    let state_dir = root.path().join("authority");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+    let (engine, _pub_key) = AuthorityEngine::init_new(state_dir.clone()).expect("init authority");
+    let payload = make_enrollment_payload(
+        "rev-cf04-01",
+        "10.0.0.44",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        "127.0.0.1:47944".parse().unwrap(),
+        now - 10,
+        now + 3600,
+    );
+    engine.enroll(payload).expect("initial enroll");
+    let valid_before = fs::read(state_dir.join("authority-state.json")).unwrap();
+
+    // 1. Inject write, sync, and rename faults: prior valid state MUST stay untouched!
+    engine.with_private_dir(|pdir| {
+        for fault in [
+            AtomicFault::BeforeWrite,
+            AtomicFault::BeforeSync,
+            AtomicFault::BeforeRename,
+        ] {
+            assert!(
+                pdir.write_atomic_with_fault("authority-state.json", b"corrupt-new", true, fault)
+                    .is_err(),
+                "injected fault {fault:?} must fail"
+            );
+            assert_eq!(
+                fs::read(state_dir.join("authority-state.json")).unwrap(),
+                valid_before,
+                "prior valid state must stay intact after {fault:?}"
+            );
+        }
+    });
+
+    // 2. Exclusive reader lock blocking FileRenameInfoEx leaves original state intact.
+    let blocker = engine.with_private_dir(|pdir| {
+        pdir.open_file(
+            "authority-state.json",
+            GENERIC_READ.0,
+            FILE_SHARE_MODE(0),
+            false,
+        )
+        .expect("open exclusive blocker")
+    });
+    assert!(
+        engine.revoke("rev-cf04-01").is_err(),
+        "revoke must fail when atomic replace is blocked"
+    );
+    drop(blocker);
+    assert_eq!(
+        fs::read(state_dir.join("authority-state.json")).unwrap(),
+        valid_before,
+        "failed revoke must not corrupt or delete prior state"
+    );
+
+    // 3. Successful revoke atomically persists sequence=2 & revoked=true,
+    //    and reopening cleans any orphan `.stage` file while preserving revocation.
+    let seq = engine.revoke("rev-cf04-01").expect("revoke succeeds");
+    assert_eq!(seq, 2);
+    let revoked_bytes = fs::read(state_dir.join("authority-state.json")).unwrap();
+    let orphan_stage = engine.with_private_dir(|pdir| {
+        pdir.open_file(
+            "orphan-crash.stage",
+            GENERIC_READ.0 | windows::Win32::Foundation::GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            true,
+        )
+        .expect("create orphan stage")
+    });
+    drop(orphan_stage);
+    drop(engine);
+
+    let reopened = AuthorityEngine::open(state_dir.clone()).expect("reopen cleans orphan stage");
+    assert!(
+        !state_dir.join("orphan-crash.stage").exists(),
+        "orphan stage file must be cleaned on exclusive reopen"
+    );
+    assert_eq!(
+        fs::read(state_dir.join("authority-state.json")).unwrap(),
+        revoked_bytes
+    );
+    drop(reopened);
+
+    // 4. Corrupted or invalid schema state MUST fail closed (never reinitialize empty state).
+    for bad in [
+        b"{truncated".as_slice(),
+        br#"{"version":2,"reviews":[]}"#.as_slice(),
+    ] {
+        fs::write(state_dir.join("authority-state.json"), bad).unwrap();
+        assert_eq!(
+            AuthorityEngine::open(state_dir.clone()).err().as_deref(),
+            Some("stateUnavailable")
+        );
+    }
+}
+
+/// C-F02 (R06/R07/R08/R34): Real OS cross-process `serve` + separate `revoke`
+/// CLI process via owner-only local admin IPC: revocation takes effect in the
+/// live running `serve` process immediately WITHOUT restart, concurrent second
+/// `serve` is rejected, restart preserves revocation, and unknown CLI flags fail.
+#[test]
+fn c_f02_real_cross_process_serve_and_separate_revoke_cli_without_restart() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    const CHILD_CLI_ENV: &str = "ROUTESPAN_TEST_AUTHORITY_CLI_ARGS";
+    if let Ok(raw_args) = std::env::var(CHILD_CLI_ENV) {
+        let cli_args: Vec<String> = serde_json::from_str(&raw_args).expect("parse child cli args");
+        match run_authority_cli(&cli_args) {
+            Ok(()) => std::process::exit(0),
+            Err(code) => {
+                eprintln!("{code}");
+                std::process::exit(42);
+            }
+        }
+    }
+
+    // Verify strict CLI flag validation rejects unknown/legacy flags explicitly (R34).
+    assert_eq!(
+        run_authority_cli(&[
+            "serve".into(),
+            "--state-dir".into(),
+            "C:/unused".into(),
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+        ])
+        .unwrap_err(),
+        "unknownFlag:--listen"
+    );
+
+    let root = TempDirGuard::new("cf02-xproc");
+    let state_dir = root.path().join("authority");
+    let input_path = root.path().join("enroll.json");
+    let output_path = root.path().join("bundle.json");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+
+    run_authority_cli(&[
+        "init-key".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+    ])
+    .expect("init-key");
+
+    let payload = make_enrollment_payload(
+        "rev-xproc-01",
+        "10.0.0.51",
+        "xprocuser",
+        2222,
+        &blob,
+        sha,
+        "127.0.0.1:47951".parse().unwrap(),
+        now - 10,
+        now + 7200,
+    );
+    fs::write(&input_path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    run_authority_cli(&[
+        "enroll".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+        "--input".into(),
+        input_path.to_string_lossy().into_owned(),
+        "--output".into(),
+        output_path.to_string_lossy().into_owned(),
+    ])
+    .expect("enroll");
+    let bundle: SignedEnrollmentBundle =
+        serde_json::from_slice(&fs::read(&output_path).unwrap()).unwrap();
+    let pub_key: [u8; 32] = hex::decode(&bundle.issuer_public_key_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    let test_name =
+        "features::remote_bridge::target_os::windows_bridge::tests_production::c_f02_real_cross_process_serve_and_separate_revoke_cli_without_restart";
+    let spawn_cli = |args: &[String]| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env(CHILD_CLI_ENV, serde_json::to_string(args).unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.spawn().expect("spawn isolated authority CLI child")
+    };
+
+    // 1. Start real separate OS `serve` process.
+    let mut serve_child = spawn_cli(&[
+        "serve".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+        "--bind".into(),
+        "127.0.0.1:0".into(),
+    ]);
+    let mut stdout_reader = BufReader::new(serve_child.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let serve_addr: SocketAddr = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for serve child readiness"
+        );
+        ready_line.clear();
+        let n = stdout_reader.read_line(&mut ready_line).unwrap();
+        assert!(n > 0, "serve child exited prematurely");
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(ready_line.trim()) {
+            if let Some(addr) = json.get("listening").and_then(|v| v.as_str()) {
+                break addr.parse().expect("valid listening addr");
+            }
+        }
+    };
+
+    // 2. A second concurrent `serve` process on the same state_dir MUST be rejected!
+    let second_serve = spawn_cli(&[
+        "serve".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+        "--bind".into(),
+        "127.0.0.1:0".into(),
+    ])
+    .wait_with_output()
+    .expect("wait second serve");
+    assert!(!second_serve.status.success());
+    assert!(
+        String::from_utf8_lossy(&second_serve.stderr).contains("windowsAuthorityAlreadyRunning"),
+        "second serve stderr: {}",
+        String::from_utf8_lossy(&second_serve.stderr)
+    );
+
+    // 3. Execute `revoke` from a SEPARATE OS process while `serve` stays running!
+    let revoke_out = spawn_cli(&[
+        "revoke".into(),
+        "--state-dir".into(),
+        state_dir.to_string_lossy().into_owned(),
+        "--review-id".into(),
+        "rev-xproc-01".into(),
+    ])
+    .wait_with_output()
+    .expect("wait separate revoke cli");
+    assert!(
+        revoke_out.status.success(),
+        "separate revoke CLI failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+    let revoke_stdout = String::from_utf8_lossy(&revoke_out.stdout);
+    let revoke_json: serde_json::Value = revoke_stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line.trim()).ok())
+        .expect("revoke json output");
+    assert_eq!(revoke_json["revoked"], true);
+    assert_eq!(revoke_json["persisted"], true);
+    assert_eq!(revoke_json["liveServerUpdated"], true);
+    assert_eq!(revoke_json["sequence"], 2);
+
+    // 4. Query the SAME UNRESTARTED `serve` process -> MUST immediately return revoked=true, seq=2!
+    let mut client = AuthorityClient::new(serve_addr, pub_key);
+    let rev_key = HistoryKey {
+        issuer_key: pub_key,
+        review: ReviewScope {
+            review: "rev-xproc-01".into(),
+            revision: 1,
+            deployment: 1,
+        },
+    };
+    let status_resp = client
+        .query(&super::safety::policy::lifecycle::StatusRequest {
+            key: &rev_key,
+            challenge: [0x33; 32],
+            lease_sha256: [0x44; 32],
+            deadline: Instant::now() + Duration::from_secs(3),
+        })
+        .expect("query live unrestarted serve after cross-process revoke");
+    let status: super::safety::policy::Status =
+        serde_json::from_slice(&status_resp.status.payload).unwrap();
+    assert!(
+        status.revoked,
+        "live serve process must observe cross-process revoke without restart"
+    );
+    assert_eq!(status.sequence, 2);
+
+    // 5. Stop serve child and verify persisted revocation survives full restart.
+    let _ = serve_child.kill();
+    let _ = serve_child.wait();
+    let reopened = AuthorityEngine::open(state_dir).expect("reopen after serve exit");
+    let restarted_server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::new(reopened),
+    )
+    .expect("restart server");
+    let mut client2 = AuthorityClient::new(restarted_server.addr(), pub_key);
+    let status_resp2 = client2
+        .query(&super::safety::policy::lifecycle::StatusRequest {
+            key: &rev_key,
+            challenge: [0x55; 32],
+            lease_sha256: [0x66; 32],
+            deadline: Instant::now() + Duration::from_secs(3),
+        })
+        .expect("query restarted server");
+    let status2: super::safety::policy::Status =
+        serde_json::from_slice(&status_resp2.status.payload).unwrap();
+    assert!(status2.revoked);
+    assert_eq!(status2.sequence, 2);
+}

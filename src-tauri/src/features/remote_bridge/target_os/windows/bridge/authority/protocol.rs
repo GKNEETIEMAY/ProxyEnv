@@ -501,6 +501,38 @@ pub enum AuthorityWireResponse {
     Error { code: String },
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub(super) enum AdminWireRequest {
+    Revoke {
+        version: u8,
+        token_hex: String,
+        review_id: String,
+    },
+    Enroll {
+        version: u8,
+        token_hex: String,
+        payload: Box<OwnerEnrollmentPayload>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(super) enum AdminWireResponse {
+    Revoked {
+        review_id: String,
+        sequence: u64,
+        persisted: bool,
+        termination_outcome: String,
+    },
+    Enrolled {
+        bundle: SignedEnrollmentBundle,
+    },
+    Error {
+        code: String,
+    },
+}
+
 pub(super) fn write_frame<W: Write>(stream: &mut W, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_WIRE_BYTES {
         return Err(io::Error::new(
@@ -525,5 +557,47 @@ pub(super) fn read_frame<R: Read>(stream: &mut R) -> io::Result<Vec<u8>> {
     }
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+/// Reads a bounded wire frame enforcing a strict total absolute deadline across
+/// all chunks (prevents slow-loris connections from pinning worker slots).
+pub(super) fn read_frame_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> io::Result<Vec<u8>> {
+    let read_exact_until = |stream: &mut std::net::TcpStream, buf: &mut [u8]| -> io::Result<()> {
+        let mut offset = 0;
+        while offset < buf.len() {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "frame deadline"))?;
+            stream.set_read_timeout(Some(remaining))?;
+            match stream.read(&mut buf[offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated frame",
+                    ));
+                }
+                Ok(n) => offset += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    };
+    let mut len_buf = [0u8; 4];
+    read_exact_until(stream, &mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_WIRE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid wire frame length",
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    read_exact_until(stream, &mut payload)?;
     Ok(payload)
 }

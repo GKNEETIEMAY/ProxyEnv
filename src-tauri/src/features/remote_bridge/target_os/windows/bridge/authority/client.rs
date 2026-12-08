@@ -9,12 +9,16 @@ use super::super::safety::{
     ListenerReport,
 };
 use super::protocol::{
-    read_frame, verify_record, write_frame, AuthorityWireRequest, AuthorityWireResponse,
-    ShellSupervisionReceipt, LISTENER_AUDIT_DOMAIN, SHELL_SUPERVISION_DOMAIN,
+    read_frame_deadline, verify_record, write_frame, AdminWireRequest, AdminWireResponse,
+    AuthorityWireRequest, AuthorityWireResponse, OwnerEnrollmentPayload, ShellSupervisionReceipt,
+    SignedEnrollmentBundle, LISTENER_AUDIT_DOMAIN, SHELL_SUPERVISION_DOMAIN,
 };
+#[cfg(windows)]
+use super::state::read_admin_endpoint;
 use crate::features::remote_bridge::BridgeResult;
 use std::{
     net::{SocketAddr, TcpStream},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -43,11 +47,11 @@ impl AuthorityClient {
         let timeout = remaining.min(Duration::from_secs(10));
         let mut stream = TcpStream::connect_timeout(&self.endpoint, timeout)
             .map_err(|_| "windowsAuthorityUnavailable")?;
-        let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let raw = serde_json::to_vec(request).map_err(|_| "stateUnavailable")?;
         write_frame(&mut stream, &raw).map_err(|_| "windowsAuthorityUnavailable")?;
-        let reply = read_frame(&mut stream).map_err(|_| "windowsAuthorityUnavailable")?;
+        let reply = read_frame_deadline(&mut stream, deadline)
+            .map_err(|_| "windowsAuthorityUnavailable")?;
         let parsed: AuthorityWireResponse =
             serde_json::from_slice(&reply).map_err(|_| "windowsAuthorityUnavailable")?;
         if let AuthorityWireResponse::Error { code } = parsed {
@@ -210,6 +214,110 @@ impl StatusSource for AuthorityClient {
         match self.exchange(&wire, request.deadline) {
             Ok(AuthorityWireResponse::Status(response)) => Ok(response),
             _ => Err(StatusUnavailable),
+        }
+    }
+}
+
+/// Owner-only local management client used by `routespan-win-authority` CLI
+/// commands (`revoke`, `enroll`) when a live `serve` instance holds the
+/// exclusive `authority.lock` (C-F02).
+#[cfg(windows)]
+pub(super) struct AdminClient {
+    addr: SocketAddr,
+    token_hex: String,
+}
+
+#[cfg(windows)]
+pub(super) struct AdminRevokeReply {
+    pub sequence: u64,
+    pub persisted: bool,
+    pub termination_outcome: String,
+}
+
+#[cfg(windows)]
+impl AdminClient {
+    pub(super) fn open(state_dir: &Path) -> BridgeResult<Self> {
+        let descriptor = read_admin_endpoint(state_dir)?;
+        let addr: SocketAddr = descriptor
+            .addr
+            .parse()
+            .map_err(|_| "windowsAuthorityAdminUnavailable")?;
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err("windowsAuthorityAdminUnavailable".into());
+        }
+        Ok(Self {
+            addr,
+            token_hex: descriptor.token_hex,
+        })
+    }
+
+    fn exchange(
+        &self,
+        request: &AdminWireRequest,
+        deadline: Instant,
+    ) -> BridgeResult<AdminWireResponse> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or("sshTimeout")?;
+        let timeout = remaining.min(Duration::from_secs(5));
+        let mut stream = TcpStream::connect_timeout(&self.addr, timeout)
+            .map_err(|_| "windowsAuthorityAdminUnavailable")?;
+        let _ = stream.set_write_timeout(Some(timeout));
+        let raw = serde_json::to_vec(request).map_err(|_| "stateUnavailable")?;
+        write_frame(&mut stream, &raw).map_err(|_| "windowsAuthorityAdminUnavailable")?;
+        let reply = read_frame_deadline(&mut stream, deadline)
+            .map_err(|_| "windowsAuthorityAdminUnavailable")?;
+        let parsed: AdminWireResponse =
+            serde_json::from_slice(&reply).map_err(|_| "windowsAuthorityAdminUnavailable")?;
+        if let AdminWireResponse::Error { code } = parsed {
+            return Err(code);
+        }
+        Ok(parsed)
+    }
+
+    pub(super) fn revoke(
+        &self,
+        review_id: &str,
+        deadline: Instant,
+    ) -> BridgeResult<AdminRevokeReply> {
+        match self.exchange(
+            &AdminWireRequest::Revoke {
+                version: 1,
+                token_hex: self.token_hex.clone(),
+                review_id: review_id.to_owned(),
+            },
+            deadline,
+        )? {
+            AdminWireResponse::Revoked {
+                review_id: returned_id,
+                sequence,
+                persisted,
+                termination_outcome,
+            } if returned_id == review_id && persisted => Ok(AdminRevokeReply {
+                sequence,
+                persisted,
+                termination_outcome,
+            }),
+            _ => Err("windowsAuthorityAdminUnavailable".into()),
+        }
+    }
+
+    pub(super) fn enroll(
+        &self,
+        payload: OwnerEnrollmentPayload,
+        deadline: Instant,
+    ) -> BridgeResult<SignedEnrollmentBundle> {
+        match self.exchange(
+            &AdminWireRequest::Enroll {
+                version: 1,
+                token_hex: self.token_hex.clone(),
+                payload: Box::new(payload),
+            },
+            deadline,
+        )? {
+            AdminWireResponse::Enrolled { bundle } => Ok(bundle),
+            _ => Err("windowsAuthorityAdminUnavailable".into()),
         }
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    local_files::{delete_by_handle, handle, win_error, LocalBuffer, PrivateDirectory},
+    local_files::{delete_by_handle, rename_by_handle, LocalBuffer, PrivateDirectory},
     policy::lifecycle::{Decision, HistoryError, HistoryKey, PolicyHistory},
 };
 use serde::{Deserialize, Serialize};
@@ -7,8 +7,6 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{self, Read, Write},
-    mem::{offset_of, size_of},
-    os::windows::ffi::OsStrExt,
     path::Path,
 };
 use windows::Win32::{
@@ -16,18 +14,12 @@ use windows::Win32::{
     Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     },
-    Storage::FileSystem::{
-        FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle, DELETE, FILE_RENAME_INFO,
-        FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
-    },
+    Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ},
 };
 
 const LOCK: &str = "history.lock";
 const DATA: &str = "history.bin";
 const MAX_BYTES: usize = 1024 * 1024;
-// FILE_RENAME_INFORMATION flags for FileRenameInfoEx.
-const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
-const FILE_RENAME_POSIX_SEMANTICS: u32 = 0x0000_0002;
 type HistoryResult<T> = Result<T, HistoryError>;
 
 #[derive(Deserialize, Serialize)]
@@ -164,7 +156,7 @@ impl PolicyStorage {
             None
         };
         let file = self.stage(snapshot)?;
-        if let Err(error) = rename(&file, &self.directory.path.join(DATA), replace) {
+        if let Err(error) = rename_by_handle(&file, &self.directory.path.join(DATA), replace) {
             let _ = delete_by_handle(&file);
             return Err(history_io("publish snapshot", error));
         }
@@ -287,33 +279,6 @@ fn crypt(data: &[u8], entropy: &[u8], protect: bool) -> HistoryResult<Vec<u8>> {
     }
     // SAFETY: DPAPI returned cbData readable bytes in the still-owned allocation.
     Ok(unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec())
-}
-
-fn rename(file: &File, destination: &Path, replace: bool) -> io::Result<()> {
-    let name: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
-    let bytes = name.len() * size_of::<u16>();
-    let length =
-        (offset_of!(FILE_RENAME_INFO, FileName) + bytes).max(size_of::<FILE_RENAME_INFO>());
-    let mut buffer = vec![0_usize; length.div_ceil(size_of::<usize>())];
-    // SAFETY: this zeroed, aligned buffer has space for the header and complete UTF-16 name.
-    unsafe {
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        let mode = if replace {
-            (*info).Anonymous.Flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
-            FileRenameInfoEx
-        } else {
-            // The zeroed ReplaceIfExists member refuses to overwrite on initialization.
-            FileRenameInfo
-        };
-        (*info).FileNameLength = (bytes - size_of::<u16>()) as u32;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            std::ptr::addr_of_mut!((*info).FileName).cast(),
-            name.len(),
-        );
-        SetFileInformationByHandle(handle(file), mode, info.cast(), length as u32)
-    }
-    .map_err(win_error)
 }
 
 #[cfg(test)]

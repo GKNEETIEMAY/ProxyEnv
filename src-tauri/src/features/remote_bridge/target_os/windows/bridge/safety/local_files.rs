@@ -1,8 +1,8 @@
 use std::{
     ffi::OsStr,
-    fs::File,
-    io,
-    mem::{size_of, size_of_val},
+    fs::{self, File},
+    io::{self, Read, Write},
+    mem::{offset_of, size_of, size_of_val},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -12,7 +12,7 @@ use std::{
 use windows::{
     core::{PCWSTR, PWSTR},
     Win32::{
-        Foundation::{LocalFree, HANDLE, HLOCAL},
+        Foundation::{LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL},
         Security::{
             Authorization::{
                 ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -26,6 +26,10 @@ use windows::{
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
+
+// FILE_RENAME_INFORMATION flags for FileRenameInfoEx.
+const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_RENAME_POSIX_SEMANTICS: u32 = 0x0000_0002;
 
 const SECURITY_INFO: windows::Win32::Security::OBJECT_SECURITY_INFORMATION =
     windows::Win32::Security::OBJECT_SECURITY_INFORMATION(
@@ -378,6 +382,206 @@ impl PrivateDirectory {
         self.validate(&file, false)?;
         Ok(file)
     }
+
+    pub(in super::super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn open_file(
+        &self,
+        name: &str,
+        access: u32,
+        share: FILE_SHARE_MODE,
+        create: bool,
+    ) -> io::Result<File> {
+        self.file(name, access, share, create)
+    }
+
+    pub(in super::super) fn acquire_exclusive_lock(
+        &self,
+        name: &str,
+        create: bool,
+    ) -> io::Result<File> {
+        self.file(
+            name,
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            create,
+        )
+    }
+
+    pub(in super::super) fn read_verified(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        let file = self.file(
+            name,
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            false,
+        )?;
+        let mut bytes = Vec::new();
+        file.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "protected file exceeds size bound",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Atomically creates or replaces a verified leaf inside this protected NTFS
+    /// directory using an exclusive staging file, `sync_all`, and Win32
+    /// `FileRenameInfoEx` (`FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS`).
+    /// Never deletes an existing target before replacement completes.
+    pub(in super::super) fn write_atomic(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        replace: bool,
+    ) -> io::Result<()> {
+        self.write_atomic_internal(name, bytes, replace, AtomicFault::None)
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn write_atomic_with_fault(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        replace: bool,
+        fault: AtomicFault,
+    ) -> io::Result<()> {
+        self.write_atomic_internal(name, bytes, replace, fault)
+    }
+
+    fn write_atomic_internal(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        replace: bool,
+        fault: AtomicFault,
+    ) -> io::Result<()> {
+        leaf(OsStr::new(name))?;
+        let _pinned_existing = if replace {
+            Some(self.file(
+                name,
+                GENERIC_READ.0 | DELETE.0,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| io::Error::other("random nonce unavailable"))?;
+        let stage_name = format!("{}.stage", hex::encode(nonce));
+        let mut stage = self.file(
+            &stage_name,
+            GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0,
+            FILE_SHARE_MODE(0),
+            true,
+        )?;
+        #[cfg(test)]
+        if fault == AtomicFault::BeforeWrite {
+            let _ = delete_by_handle(&stage);
+            return Err(io::Error::other("injected write fault"));
+        }
+        if let Err(error) = stage.write_all(bytes) {
+            let _ = delete_by_handle(&stage);
+            return Err(error);
+        }
+        #[cfg(test)]
+        if fault == AtomicFault::BeforeSync {
+            let _ = delete_by_handle(&stage);
+            return Err(io::Error::other("injected sync fault"));
+        }
+        if let Err(error) = stage.sync_all() {
+            let _ = delete_by_handle(&stage);
+            return Err(error);
+        }
+        #[cfg(test)]
+        if fault == AtomicFault::BeforeRename {
+            let _ = delete_by_handle(&stage);
+            return Err(io::Error::other("injected rename fault"));
+        }
+        #[cfg(not(test))]
+        let _ = fault;
+        if let Err(error) = rename_by_handle(&stage, &self.path.join(name), replace) {
+            let _ = delete_by_handle(&stage);
+            return Err(error);
+        }
+        stage.sync_all()
+    }
+
+    pub(in super::super) fn delete_verified(&self, name: &str) -> io::Result<()> {
+        let file = self.file(name, GENERIC_READ.0 | DELETE.0, FILE_SHARE_MODE(0), false)?;
+        delete_by_handle(&file)
+    }
+
+    pub(in super::super) fn cleanup_orphan_stages(&self, suffix: &str) {
+        let Ok(entries) = fs::read_dir(&self.path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            if !text.ends_with(suffix) {
+                continue;
+            }
+            if let Ok(file) = self.file(text, GENERIC_READ.0 | DELETE.0, FILE_SHARE_MODE(0), false)
+            {
+                let _ = delete_by_handle(&file);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum AtomicFault {
+    None,
+    #[cfg(test)]
+    BeforeWrite,
+    #[cfg(test)]
+    BeforeSync,
+    #[cfg(test)]
+    BeforeRename,
+}
+
+pub(in super::super) fn rename_by_handle(
+    file: &File,
+    destination: &Path,
+    replace: bool,
+) -> io::Result<()> {
+    let name: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    let bytes = name.len() * size_of::<u16>();
+    let length =
+        (offset_of!(FILE_RENAME_INFO, FileName) + bytes).max(size_of::<FILE_RENAME_INFO>());
+    let mut buffer = vec![0_usize; length.div_ceil(size_of::<usize>())];
+    // SAFETY: this zeroed, aligned buffer has space for the header and complete UTF-16 name.
+    unsafe {
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        let mode = if replace {
+            (*info).Anonymous.Flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
+            FileRenameInfoEx
+        } else {
+            // The zeroed ReplaceIfExists member refuses to overwrite on initialization.
+            FileRenameInfo
+        };
+        (*info).FileNameLength = (bytes - size_of::<u16>()) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(handle(file), mode, info.cast(), length as u32)
+    }
+    .map_err(win_error)
 }
 
 pub(super) fn delete_by_handle(file: &File) -> io::Result<()> {
