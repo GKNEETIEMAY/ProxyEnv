@@ -2373,13 +2373,26 @@ pub(super) fn complete_interactive_check(auth: SshAuthState) {
     }
 }
 
-pub(super) struct InteractiveConnectPlan {
-    pub summary: Summary,
-    pub fingerprint: String,
-    pub bound_proxy_client_identity: Option<String>,
-    pub endpoints: Vec<(u16, String, u16)>,
-    pub proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
-    pub ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
+struct VerifiedInteractiveConnectPlan {
+    summary: Box<Summary>,
+    fingerprint: String,
+    bound_proxy_client_identity: Option<String>,
+    endpoints: Vec<(u16, String, u16)>,
+    proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
+    ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
+}
+
+enum InteractiveConnectPlan {
+    /// Fresh same-operation Linux platform verification succeeded (e.g. using a
+    /// cached credential for this exact target fingerprint).
+    VerifiedLinux(Box<VerifiedInteractiveConnectPlan>),
+    /// Interactive authentication or host-key confirmation must complete via a
+    /// platform-neutral `echo` command before positive Linux platform proof is
+    /// acquired for this operation; never sends `-R` or Linux payloads upfront.
+    VerifyPlatformFirst {
+        fingerprint: String,
+        bound_proxy_client_identity: Option<String>,
+    },
 }
 
 fn relays_for(
@@ -2773,12 +2786,15 @@ fn start_post_connect(generation: u64) {
     });
 }
 
+pub(super) const FORWARD_VERIFY_BUDGET: Duration = Duration::from_secs(10);
+const FORWARD_VERIFY_BACKOFF_MS: [u64; 6] = [400, 600, 800, 1000, 1200, 1500];
+
 pub(super) struct InteractiveConnectCompletion {
     pub request: Request,
     pub summary: Summary,
     pub fingerprint: String,
     pub bound_proxy_client_identity: Option<String>,
-    pub process: ssh_auth::PtyProcess,
+    pub process: Box<dyn ssh::ManagedSsh>,
     pub auth: SshAuthState,
     pub password: Option<credential_cache::ProtectedPassword>,
     pub auth_duration_ms: u64,
@@ -2787,9 +2803,113 @@ pub(super) struct InteractiveConnectCompletion {
     pub ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
 }
 
-pub(super) fn prepare_interactive_connect(
-    request: &Request,
-) -> BridgeResult<InteractiveConnectPlan> {
+fn verify_forwarded_ports_until(
+    verified: &ssh::VerifiedLinuxTarget,
+    child: &mut ssh::OwnedChild,
+    ports: &[u16],
+    deadline: Instant,
+    mut check_active: impl FnMut() -> BridgeResult<()>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> BridgeResult<()> {
+    let mut last_verify_error: Option<String> = None;
+    for delay_ms in FORWARD_VERIFY_BACKOFF_MS {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step_deadline = (now + Duration::from_millis(delay_ms)).min(deadline);
+        while Instant::now() < step_deadline {
+            check_active()?;
+            if child
+                .child
+                .try_wait()
+                .map_err(|_| "processFailed")?
+                .is_some()
+            {
+                return Err(child.classify_exit_error("forwardDenied", verified.host_key_policy()));
+            }
+            let remaining = step_deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(40)));
+        }
+        check_active()?;
+        if child
+            .child
+            .try_wait()
+            .map_err(|_| "processFailed")?
+            .is_some()
+        {
+            return Err(child.classify_exit_error("forwardDenied", verified.host_key_policy()));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        match verified.verify_ports_before(ports, deadline, Some(cancel)) {
+            Ok(()) => return Ok(()),
+            Err(code)
+                if matches!(
+                    code.as_str(),
+                    "unsafeBinding"
+                        | "sshAuth"
+                        | "hostKey"
+                        | "hostKeyStrict"
+                        | "hostKeyChanged"
+                        | "operationCancelled"
+                        | "sshConfigChanged"
+                ) =>
+            {
+                return Err(code);
+            }
+            Err(code) => {
+                last_verify_error = Some(code);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+    }
+    if child
+        .child
+        .try_wait()
+        .map_err(|_| "processFailed")?
+        .is_some()
+    {
+        return Err(child.classify_exit_error("forwardDenied", verified.host_key_policy()));
+    }
+    Err(last_verify_error.unwrap_or_else(|| "forwardDenied".into()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveConnectStage {
+    VerifiedLinux,
+    VerifyPlatformFirst,
+}
+
+fn decide_interactive_connect_stage<F>(
+    advisory_platform: Option<TargetPlatform>,
+    has_cached_password: bool,
+    verify_non_interactive: F,
+) -> BridgeResult<InteractiveConnectStage>
+where
+    F: FnOnce() -> BridgeResult<()>,
+{
+    // Advisory UI platform cache may only fail-fast on known non-Linux targets;
+    // it must NEVER substitute for fresh same-operation Linux verification.
+    match advisory_platform {
+        Some(TargetPlatform::Windows) => return Err("windowsBridgeUnavailable".into()),
+        Some(TargetPlatform::Unsupported) => return Err("remoteUnsupported".into()),
+        _ => {}
+    }
+    if has_cached_password {
+        match verify_non_interactive() {
+            Ok(()) => return Ok(InteractiveConnectStage::VerifiedLinux),
+            Err(code) if matches!(code.as_str(), "sshAuth" | "hostKey") => {}
+            Err(code) => return Err(code),
+        }
+    }
+    Ok(InteractiveConnectStage::VerifyPlatformFirst)
+}
+
+fn prepare_interactive_connect(request: &Request) -> BridgeResult<InteractiveConnectPlan> {
     let started = Instant::now();
     {
         let mut state = lock()?;
@@ -2799,40 +2919,136 @@ pub(super) fn prepare_interactive_connect(
         require_drained_relays(&mut state)?;
     }
     let fingerprint = ssh::fingerprint(&request.target_id)?;
-    match ssh::verified_platform(&request.target_id, &fingerprint) {
-        Some(TargetPlatform::Windows) => return Err("windowsBridgeUnavailable".into()),
-        Some(TargetPlatform::Unsupported) => return Err("remoteUnsupported".into()),
-        _ => {}
-    }
-    if let Err(code) = ssh::require_linux_target(&request.target_id, &fingerprint) {
-        // Non-reusable interactive auth (passphrase/PAM/OTP) or uncached password
-        // cannot pass a BatchMode=yes preflight before the interactive PTY opens.
-        // Allow interactive Connect ONLY when Linux was already positively observed
-        // for this exact target & fingerprint (e.g. immediately after Operation::Check).
-        let interactive_auth_needed = matches!(code.as_str(), "sshAuth" | "hostKey");
-        let observed_linux =
-            ssh::verified_platform(&request.target_id, &fingerprint) == Some(TargetPlatform::Linux);
-        if !(interactive_auth_needed && observed_linux) {
-            return Err(code);
-        }
+    let advisory_platform = ssh::verified_platform(&request.target_id, &fingerprint);
+    let has_cached_password = credential_cache::contains(&fingerprint);
+    // Validate advisory platform rejection before spending any local proxy scan.
+    if matches!(
+        advisory_platform,
+        Some(TargetPlatform::Windows | TargetPlatform::Unsupported)
+    ) {
+        decide_interactive_connect_stage(advisory_platform, false, || Ok(()))?;
     }
     if request.proxy_port.is_some() {
         active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
     }
     let (mut summary, bound_proxy_client_identity) = preview_with_binding(request)?;
-    let (proxy_relay, ai_relay) = relays_for(&summary)?;
-    let endpoints = forwarding_endpoints(&summary, proxy_relay.as_ref(), ai_relay.as_ref())?;
+    let stage = decide_interactive_connect_stage(advisory_platform, has_cached_password, || {
+        ssh::VerifiedLinuxTarget::verify(&request.target_id, &fingerprint, None).map(|_| ())
+    })?;
+    match stage {
+        InteractiveConnectStage::VerifiedLinux => {
+            let (proxy_relay, ai_relay) = relays_for(&summary)?;
+            let endpoints =
+                forwarding_endpoints(&summary, proxy_relay.as_ref(), ai_relay.as_ref())?;
+            summary
+                .timings
+                .push(timing("bridge.prepare", started, true));
+            Ok(InteractiveConnectPlan::VerifiedLinux(Box::new(
+                VerifiedInteractiveConnectPlan {
+                    summary: Box::new(summary),
+                    fingerprint,
+                    bound_proxy_client_identity,
+                    endpoints,
+                    proxy_relay,
+                    ai_relay,
+                },
+            )))
+        }
+        InteractiveConnectStage::VerifyPlatformFirst => {
+            Ok(InteractiveConnectPlan::VerifyPlatformFirst {
+                fingerprint,
+                bound_proxy_client_identity,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn establish_verified_interactive_connect(
+    id: &str,
+    request: Request,
+    fingerprint: String,
+    expected_proxy_client_identity: Option<String>,
+    verified_target: ssh::VerifiedLinuxTarget,
+    auth: SshAuthState,
+    password: Option<credential_cache::ProtectedPassword>,
+    auth_duration_ms: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> BridgeResult<Summary> {
+    let core_started = Instant::now();
+    let check_active = || {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("operationCancelled".into());
+        }
+        ensure_interactive_connect(id)
+    };
+    check_active()?;
+    if ssh::fingerprint_cancellable(&request.target_id, Some(cancel))? != fingerprint {
+        return Err("sshConfigChanged".into());
+    }
+    if request.proxy_port.is_some() {
+        active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
+    }
+    let (mut summary, bound_proxy_client_identity) = preview_with_binding(&request)?;
+    if request.proxy_port.is_some() && bound_proxy_client_identity != expected_proxy_client_identity
+    {
+        return Err("activeChanged".into());
+    }
+    let ports: Vec<_> = summary
+        .proxy
+        .iter()
+        .chain(&summary.cc)
+        .map(|endpoint| endpoint.remote_port)
+        .collect();
+    let port_check_started = Instant::now();
+    verified_target.check_ports_before(
+        &ports,
+        Instant::now() + Duration::from_secs(25),
+        Some(cancel),
+    )?;
     summary
         .timings
-        .push(timing("bridge.prepare", started, true));
-    Ok(InteractiveConnectPlan {
-        summary,
-        fingerprint,
-        bound_proxy_client_identity,
-        endpoints,
-        proxy_relay,
-        ai_relay,
-    })
+        .push(timing("bridge.portCheck", port_check_started, true));
+    check_active()?;
+    let (proxy_relay, ai_relay) = relays_for(&summary)?;
+    let endpoints = forwarding_endpoints(&summary, proxy_relay.as_ref(), ai_relay.as_ref())?;
+    let forward_started = Instant::now();
+    let mut child = verified_target.spawn_tunnel(&endpoints, Some(cancel))?;
+    summary
+        .timings
+        .push(timing("bridge.tunnelStart", forward_started, true));
+    verify_forwarded_ports_until(
+        &verified_target,
+        &mut child,
+        &ports,
+        Instant::now() + FORWARD_VERIFY_BUDGET,
+        check_active,
+        cancel,
+    )?;
+    if ssh::fingerprint_cancellable(&request.target_id, Some(cancel))? != fingerprint {
+        return Err("sshConfigChanged".into());
+    }
+    let core_duration_ms = core_started
+        .elapsed()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    complete_interactive_connect(
+        id,
+        InteractiveConnectCompletion {
+            request,
+            summary,
+            fingerprint,
+            bound_proxy_client_identity,
+            process: Box::new(child),
+            auth,
+            password,
+            auth_duration_ms,
+            core_duration_ms,
+            proxy_relay,
+            ai_relay,
+        },
+    )
 }
 
 pub(super) fn mark_interactive_connecting(id: &str) -> BridgeResult<()> {
@@ -2967,7 +3183,7 @@ pub(super) fn complete_interactive_connect(
     state.last_request = Some(request);
     state.proxy_status = Status::Connected;
     state.cc_status = Status::Connected;
-    state.child = Some(Box::new(process));
+    state.child = Some(process);
     state.proxy_relay = proxy_relay;
     state.ai_relay = ai_relay;
     state.reachable = true;
@@ -3155,77 +3371,14 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         let mut child = verified_target.spawn_tunnel(&endpoints, Some(&cancel))?;
         next.timings
             .push(timing("bridge.tunnelStart", forward_started, true));
-        let verify_deadline = Instant::now() + Duration::from_secs(10);
-        let backoff_ms = [400u64, 600, 800, 1000, 1200, 1500];
-        let mut verified = false;
-        let mut last_verify_error: Option<String> = None;
-        for delay_ms in backoff_ms {
-            let step_deadline = Instant::now() + Duration::from_millis(delay_ms);
-            while Instant::now() < step_deadline {
-                check_connect_still_active(generation, &cancel)?;
-                if child
-                    .child
-                    .try_wait()
-                    .map_err(|_| "processFailed")?
-                    .is_some()
-                {
-                    return Err(child
-                        .classify_exit_error("forwardDenied", verified_target.host_key_policy()));
-                }
-                let remaining = step_deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(remaining.min(Duration::from_millis(40)));
-            }
-            check_connect_still_active(generation, &cancel)?;
-            if child
-                .child
-                .try_wait()
-                .map_err(|_| "processFailed")?
-                .is_some()
-            {
-                return Err(
-                    child.classify_exit_error("forwardDenied", verified_target.host_key_policy())
-                );
-            }
-            match verified_target.verify_ports(&ports, Some(&cancel)) {
-                Ok(_) => {
-                    verified = true;
-                    break;
-                }
-                Err(code)
-                    if matches!(
-                        code.as_str(),
-                        "unsafeBinding"
-                            | "sshAuth"
-                            | "hostKey"
-                            | "hostKeyStrict"
-                            | "hostKeyChanged"
-                            | "operationCancelled"
-                            | "sshConfigChanged"
-                    ) =>
-                {
-                    return Err(code);
-                }
-                Err(code) => {
-                    last_verify_error = Some(code);
-                    if Instant::now() >= verify_deadline {
-                        break;
-                    }
-                }
-            }
-        }
-        if !verified {
-            if child
-                .child
-                .try_wait()
-                .map_err(|_| "processFailed")?
-                .is_some()
-            {
-                return Err(
-                    child.classify_exit_error("forwardDenied", verified_target.host_key_policy())
-                );
-            }
-            return Err(last_verify_error.unwrap_or_else(|| "forwardDenied".into()));
-        }
+        verify_forwarded_ports_until(
+            &verified_target,
+            &mut child,
+            &ports,
+            Instant::now() + FORWARD_VERIFY_BUDGET,
+            || check_connect_still_active(generation, &cancel),
+            &cancel,
+        )?;
         if ssh::fingerprint_cancellable(&request.target_id, Some(&cancel))? != fingerprint {
             return Err("sshConfigChanged".into());
         }

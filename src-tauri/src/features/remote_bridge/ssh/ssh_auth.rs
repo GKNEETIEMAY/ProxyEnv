@@ -146,6 +146,11 @@ enum Completion {
     CheckUnknownPlatform,
     #[cfg(windows)]
     ProbePlatform,
+    ConnectVerifyPlatform {
+        request: Request,
+        fingerprint: String,
+        bound_proxy_client_identity: Option<String>,
+    },
     Connect {
         request: Request,
         summary: Box<Summary>,
@@ -764,37 +769,64 @@ fn begin_session(
         }
         Operation::Connect => {
             let request = request.ok_or("invalidRequest")?;
-            let plan = super::prepare_interactive_connect(&request)?;
-            if plan.fingerprint != target_fingerprint {
-                return Err("sshConfigChanged".into());
+            match super::prepare_interactive_connect(&request)? {
+                super::InteractiveConnectPlan::VerifiedLinux(plan) => {
+                    let super::VerifiedInteractiveConnectPlan {
+                        summary,
+                        fingerprint,
+                        bound_proxy_client_identity,
+                        endpoints,
+                        proxy_relay,
+                        ai_relay,
+                    } = *plan;
+                    if fingerprint != target_fingerprint {
+                        return Err("sshConfigChanged".into());
+                    }
+                    command.arg("-oClearAllForwardings=no");
+                    for (remote, host, local) in &endpoints {
+                        let host = if host.contains(':') {
+                            format!("[{host}]")
+                        } else {
+                            host.clone()
+                        };
+                        command
+                            .arg("-R")
+                            .arg(format!("127.0.0.1:{remote}:{host}:{local}"));
+                    }
+                    let ports = endpoints
+                        .iter()
+                        .map(|endpoint| endpoint.0)
+                        .collect::<Vec<_>>();
+                    (
+                        linux::tunnel_remote_command(&ports, &marker),
+                        Completion::Connect {
+                            request,
+                            summary,
+                            fingerprint,
+                            bound_proxy_client_identity,
+                            proxy_relay: Box::new(proxy_relay),
+                            ai_relay: Box::new(ai_relay),
+                        },
+                    )
+                }
+                super::InteractiveConnectPlan::VerifyPlatformFirst {
+                    fingerprint,
+                    bound_proxy_client_identity,
+                } => {
+                    if fingerprint != target_fingerprint {
+                        return Err("sshConfigChanged".into());
+                    }
+                    command.arg("-oClearAllForwardings=yes");
+                    (
+                        format!("echo {marker}"),
+                        Completion::ConnectVerifyPlatform {
+                            request,
+                            fingerprint,
+                            bound_proxy_client_identity,
+                        },
+                    )
+                }
             }
-            command.arg("-oClearAllForwardings=no");
-            for (remote, host, local) in &plan.endpoints {
-                let host = if host.contains(':') {
-                    format!("[{host}]")
-                } else {
-                    host.clone()
-                };
-                command
-                    .arg("-R")
-                    .arg(format!("127.0.0.1:{remote}:{host}:{local}"));
-            }
-            let ports = plan
-                .endpoints
-                .iter()
-                .map(|endpoint| endpoint.0)
-                .collect::<Vec<_>>();
-            (
-                linux::tunnel_remote_command(&ports, &marker),
-                Completion::Connect {
-                    request,
-                    summary: Box::new(plan.summary),
-                    fingerprint: plan.fingerprint,
-                    bound_proxy_client_identity: plan.bound_proxy_client_identity,
-                    proxy_relay: Box::new(plan.proxy_relay),
-                    ai_relay: Box::new(plan.ai_relay),
-                },
-            )
         }
     };
     if operation == Operation::Connect {
@@ -890,9 +922,11 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
             {
                 session.status = SessionStatus::Succeeded;
             }
-            (Completion::CheckUnknownPlatform, Some(status), true)
-                if authenticated && status.success() =>
-            {
+            (
+                Completion::CheckUnknownPlatform | Completion::ConnectVerifyPlatform { .. },
+                Some(status),
+                true,
+            ) if authenticated && status.success() => {
                 session.status = SessionStatus::Succeeded;
             }
             (Completion::Connect { .. }, None, _) if authenticated && remote_result_ready => {
@@ -1257,6 +1291,73 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
                 summary: None,
             })
         }
+        Completion::ConnectVerifyPlatform {
+            request,
+            fingerprint,
+            bound_proxy_client_identity,
+        } => {
+            drop(session.process.take());
+            let authenticated_at = session.authenticated_at.unwrap_or_else(Instant::now);
+            let auth_duration_ms = authenticated_at
+                .duration_since(session.created_at)
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX);
+            let result = (|| {
+                if finish_guard.cancelled() {
+                    return Err("operationCancelled".into());
+                }
+                super::ensure_interactive_connect(session_id)?;
+                // Acquire fresh positive Linux platform evidence bound to this
+                // exact operation BEFORE sending any Linux shell payload, opening
+                // any reverse forward, or caching credentials.
+                let verified = ssh::VerifiedLinuxTarget::verify_with_session_password(
+                    &request.target_id,
+                    &fingerprint,
+                    password.as_ref(),
+                    session.cached_password_attempted,
+                    Some(Arc::clone(&finish_guard.flag)),
+                )
+                .map_err(|code| {
+                    map_followup_auth_error(
+                        code,
+                        non_reusable,
+                        has_password || session.cached_password_attempted,
+                    )
+                })?;
+                if finish_guard.cancelled() {
+                    return Err("operationCancelled".into());
+                }
+                super::establish_verified_interactive_connect(
+                    session_id,
+                    request,
+                    fingerprint,
+                    bound_proxy_client_identity,
+                    verified,
+                    session.auth,
+                    password,
+                    auth_duration_ms,
+                    finish_guard.flag.as_ref(),
+                )
+                .map_err(|code| {
+                    map_followup_auth_error(
+                        code,
+                        non_reusable,
+                        has_password || session.cached_password_attempted,
+                    )
+                })
+            })();
+            if result.is_err() {
+                super::cancel_interactive_connect(session_id, None);
+            }
+            let summary = result?;
+            Ok(Outcome {
+                operation: Operation::Connect,
+                platform: None,
+                ports: None,
+                summary: Some(summary),
+            })
+        }
         Completion::Connect {
             request,
             summary,
@@ -1292,7 +1393,7 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
                             summary: *summary,
                             fingerprint,
                             bound_proxy_client_identity,
-                            process,
+                            process: Box::new(process),
                             auth: session.auth,
                             password,
                             auth_duration_ms,
@@ -1682,5 +1783,72 @@ mod tests {
             .as_bytes()
             .windows(marker.len())
             .any(|w| w == marker.as_bytes()));
+    }
+
+    #[test]
+    fn c_f05_interactive_connect_stage_never_authorizes_linux_from_cache_or_fails_on_tombstone() {
+        use super::super::{decide_interactive_connect_stage, InteractiveConnectStage};
+        use crate::features::remote_bridge::TargetPlatform;
+
+        // 1. Cached Linux WITHOUT cached password MUST go to VerifyPlatformFirst
+        // without calling BatchMode preflight and without trusting historical cache.
+        let mut probed = false;
+        let stage = decide_interactive_connect_stage(Some(TargetPlatform::Linux), false, || {
+            probed = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stage, InteractiveConnectStage::VerifyPlatformFirst);
+        assert!(
+            !probed,
+            "uncached password flow must not waste a doomed BatchMode preflight"
+        );
+
+        // 2. Tombstone (None) WITHOUT cached password also proceeds cleanly to VerifyPlatformFirst.
+        let stage =
+            decide_interactive_connect_stage(None, false, || Err("sshAuth".into())).unwrap();
+        assert_eq!(stage, InteractiveConnectStage::VerifyPlatformFirst);
+
+        // 3. Cached Windows / Unsupported fail fast immediately.
+        assert_eq!(
+            decide_interactive_connect_stage(Some(TargetPlatform::Windows), false, || Ok(()))
+                .unwrap_err(),
+            "windowsBridgeUnavailable"
+        );
+        assert_eq!(
+            decide_interactive_connect_stage(Some(TargetPlatform::Unsupported), true, || Ok(()))
+                .unwrap_err(),
+            "remoteUnsupported"
+        );
+
+        // 4. Cached password WITH fresh same-operation Linux proof uses VerifiedLinux.
+        let stage = decide_interactive_connect_stage(None, true, || Ok(())).unwrap();
+        assert_eq!(stage, InteractiveConnectStage::VerifiedLinux);
+
+        // 5. Cached password that is now stale (sshAuth) or needs host confirmation (hostKey)
+        // degrades cleanly into VerifyPlatformFirst rather than failing on tombstone.
+        for code in ["sshAuth", "hostKey"] {
+            let stage = decide_interactive_connect_stage(Some(TargetPlatform::Linux), true, || {
+                Err(code.into())
+            })
+            .unwrap();
+            assert_eq!(stage, InteractiveConnectStage::VerifyPlatformFirst);
+        }
+
+        // 6. Strict/changed host key or Windows target from fresh verify still fails closed.
+        for code in [
+            "hostKeyStrict",
+            "hostKeyChanged",
+            "windowsBridgeUnavailable",
+            "remoteUnsupported",
+        ] {
+            assert_eq!(
+                decide_interactive_connect_stage(Some(TargetPlatform::Linux), true, || Err(
+                    code.into()
+                ))
+                .unwrap_err(),
+                code
+            );
+        }
     }
 }

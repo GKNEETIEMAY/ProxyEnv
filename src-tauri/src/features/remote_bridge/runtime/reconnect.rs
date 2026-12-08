@@ -358,14 +358,21 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
     let mut child = verified.spawn_tunnel(&job.endpoints, Some(&job.cancel))?;
     let ports: Vec<_> = job.endpoints.iter().map(|entry| entry.0).collect();
     let policy = verified.host_key_policy();
+    let verify_deadline = Instant::now() + FORWARD_VERIFY_BUDGET;
+    let mut last_verify_error: Option<String> = None;
     for delay_ms in [350u64, 600, 900, 1200] {
-        wait_for_tunnel_cancellable(
-            Duration::from_millis(delay_ms),
-            &mut child,
-            policy,
-            &job.cancel,
-        )?;
-        match verified.verify_ports(&ports, Some(&job.cancel)) {
+        let now = Instant::now();
+        if now >= verify_deadline {
+            break;
+        }
+        let wait_duration = verify_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(delay_ms));
+        wait_for_tunnel_cancellable(wait_duration, &mut child, policy, &job.cancel)?;
+        if Instant::now() >= verify_deadline {
+            break;
+        }
+        match verified.verify_ports_before(&ports, verify_deadline, Some(&job.cancel)) {
             Ok(_) => {
                 if is_stopping() || job.cancel.load(Ordering::Acquire) {
                     return Err("operationCancelled".into());
@@ -386,7 +393,12 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
                 return Ok(child);
             }
             Err(code) if !transient(&code) => return Err(code),
-            Err(_) => {}
+            Err(code) => {
+                last_verify_error = Some(code);
+                if Instant::now() >= verify_deadline {
+                    break;
+                }
+            }
         }
     }
     if child
@@ -397,7 +409,7 @@ fn restore_transport(job: &Job) -> BridgeResult<ssh::OwnedChild> {
     {
         return Err(child.classify_exit_error("forwardDenied", policy));
     }
-    Err("forwardDenied".into())
+    Err(last_verify_error.unwrap_or_else(|| "forwardDenied".into()))
 }
 
 pub(super) fn cancel(state: &mut Store) {

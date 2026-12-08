@@ -2214,20 +2214,27 @@ fn require_linux_cancellable(
     }
 }
 
-pub(super) fn require_linux_target(id: &str, fingerprint: &str) -> BridgeResult<()> {
-    let target = BoundTarget::capture_connected(id, fingerprint)?;
-    require_bridge_platform(&target)
-}
-
 /// A BoundTarget that has passed positive Linux platform verification (`uname -s == Linux`)
 /// within the current operation. Reusing it inside a single check/allocation/connect
 /// sequence avoids redundant `uname -s` SSH logins while re-verifying target config
 /// fingerprint before every SSH command and keeping all 26 frozen Linux payloads intact.
 pub(super) struct VerifiedLinuxTarget {
     target: BoundTarget,
+    session_password: Option<super::credential_cache::ProtectedPassword>,
 }
 
 impl VerifiedLinuxTarget {
+    fn build_command(&self) -> BridgeResult<(Command, String)> {
+        #[cfg(windows)]
+        if let Some(password) = self.session_password.as_ref() {
+            let (cipher, entropy) = password.askpass_payload(&self.target.fingerprint);
+            let (mut cmd, dest) = askpass_target_command(&self.target.target, cipher, entropy)?;
+            self.target.pin_endpoint(&mut cmd);
+            return Ok((cmd, dest));
+        }
+        self.target.build_remote_command()
+    }
+
     /// Verifies that the target is Linux (`uname -s == Linux`) for the current
     /// operation using either a freshly entered interactive session password
     /// (not yet stored globally) or, when `allow_cached_password` is true, the
@@ -2318,7 +2325,10 @@ impl VerifiedLinuxTarget {
                     }
                 }
                 platform.require_linux()?;
-                Ok(Self { target })
+                Ok(Self {
+                    target,
+                    session_password: session_password.cloned(),
+                })
             }
             Err(code) => {
                 record_platform_observation(
@@ -2340,7 +2350,10 @@ impl VerifiedLinuxTarget {
         let target =
             BoundTarget::capture_connected_cancellable(id, fingerprint, cancelled.as_deref())?;
         require_bridge_platform_cancellable(&target, cancelled)?;
-        Ok(Self { target })
+        Ok(Self {
+            target,
+            session_password: None,
+        })
     }
 
     pub(super) fn host_key_policy(&self) -> HostKeyPolicy {
@@ -2360,35 +2373,35 @@ impl VerifiedLinuxTarget {
         ports: &[u16],
         cancelled: Option<&AtomicBool>,
     ) -> BridgeResult<()> {
+        self.check_ports_before(ports, Instant::now() + Duration::from_secs(25), cancelled)
+    }
+
+    pub(super) fn check_ports_before(
+        &self,
+        ports: &[u16],
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> BridgeResult<()> {
         let (source, operation) =
             linux::remote_payload(&serde_json::json!({"operation":"check","ports":ports}))?;
         self.target.check_current_cancellable(cancelled)?;
-        let raw = execute_linux_script_cancellable(
-            self.target.build_remote_command()?,
-            source,
-            25,
-            cancelled,
-        )
-        .map_err(|code| self.target.map_host_key_error(code))?;
+        let raw = execute_linux_script_before(self.build_command()?, source, deadline, cancelled)
+            .map_err(|code| self.target.map_host_key_error(code))?;
         linux::parse_remote_output(operation, &raw)?;
         Ok(())
     }
 
-    pub(super) fn verify_ports(
+    pub(super) fn verify_ports_before(
         &self,
         ports: &[u16],
+        deadline: Instant,
         cancelled: Option<&AtomicBool>,
     ) -> BridgeResult<()> {
         let (source, operation) =
             linux::remote_payload(&serde_json::json!({"operation":"verify","ports":ports}))?;
         self.target.check_current_cancellable(cancelled)?;
-        let raw = execute_linux_script_cancellable(
-            self.target.build_remote_command()?,
-            source,
-            25,
-            cancelled,
-        )
-        .map_err(|code| self.target.map_host_key_error(code))?;
+        let raw = execute_linux_script_before(self.build_command()?, source, deadline, cancelled)
+            .map_err(|code| self.target.map_host_key_error(code))?;
         linux::parse_remote_output(operation, &raw)?;
         Ok(())
     }
@@ -2402,7 +2415,7 @@ impl VerifiedLinuxTarget {
             return Err("operationCancelled".into());
         }
         self.target.check_current_cancellable(cancelled)?;
-        let (mut cmd, destination) = self.target.build_remote_command()?;
+        let (mut cmd, destination) = self.build_command()?;
         cmd.args(["-N", "-oClearAllForwardings=no"]);
         for (remote, host, local) in endpoints {
             let host = if host.contains(':') {
@@ -2429,10 +2442,6 @@ impl VerifiedLinuxTarget {
     }
 }
 
-fn require_bridge_platform(target: &BoundTarget) -> BridgeResult<()> {
-    require_bridge_platform_cancellable(target, None)
-}
-
 fn require_bridge_platform_cancellable(
     target: &BoundTarget,
     cancelled: Option<Arc<AtomicBool>>,
@@ -2457,24 +2466,30 @@ fn execute_linux_script(
     source: Zeroizing<String>,
     seconds: u64,
 ) -> BridgeResult<String> {
-    execute_linux_script_cancellable(command, source, seconds, None)
+    execute_linux_script_before(
+        command,
+        source,
+        Instant::now() + Duration::from_secs(seconds),
+        None,
+    )
 }
 
-fn execute_linux_script_cancellable(
+fn execute_linux_script_before(
     (mut cmd, destination): (Command, String),
     source: Zeroizing<String>,
-    seconds: u64,
+    deadline: Instant,
     cancelled: Option<&AtomicBool>,
 ) -> BridgeResult<String> {
+    if is_cancelled(cancelled) {
+        return Err("operationCancelled".into());
+    }
+    if Instant::now() >= deadline {
+        return Err("sshTimeout".into());
+    }
     cmd.arg("-oClearAllForwardings=yes")
         .arg(destination)
         .arg(linux::SCRIPT_COMMAND);
-    output_before_cancellable(
-        cmd,
-        Some(source),
-        Instant::now() + Duration::from_secs(seconds),
-        cancelled,
-    )
+    output_before_cancellable(cmd, Some(source), deadline, cancelled)
 }
 
 pub(super) fn skill_remote(
@@ -3830,5 +3845,102 @@ mod tests {
         assert!(!args.iter().any(|a| a == "-oProxyCommand=none"));
         assert!(!args.iter().any(|a| a == "-oProxyJump=none"));
         fs::remove_file(config_path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn c_f05_shared_deadline_and_cancellation_bound_linux_script_execution() {
+        // 1. An already-expired shared deadline fails immediately with sshTimeout.
+        let started = Instant::now();
+        let err = execute_linux_script_before(
+            (Command::new("cmd.exe"), "/c".into()),
+            Zeroizing::new("echo ok\n".into()),
+            Instant::now() - Duration::from_millis(10),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "sshTimeout");
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        // 2. Pre-cancelled token immediately fails with operationCancelled.
+        let cancel = AtomicBool::new(true);
+        let err = execute_linux_script_before(
+            (Command::new("cmd.exe"), "/c".into()),
+            Zeroizing::new("echo ok\n".into()),
+            Instant::now() + Duration::from_secs(5),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert_eq!(err, "operationCancelled");
+
+        // 3. A slow process respects the remaining absolute deadline (not 25s).
+        let mut slow = Command::new("cmd.exe");
+        slow.args(["/d", "/c", "ping -n 10 127.0.0.1 >nul"]);
+        let started = Instant::now();
+        let err = output_before_cancellable(
+            slow,
+            None,
+            Instant::now() + Duration::from_millis(250),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "sshTimeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shared deadline must bound child execution instead of waiting 25s"
+        );
+
+        // 4. Active cancellation terminates an in-flight process promptly.
+        let live_cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&live_cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            trigger.store(true, Ordering::Release);
+        });
+        let mut slow_cancel = Command::new("cmd.exe");
+        slow_cancel.args(["/d", "/c", "ping -n 10 127.0.0.1 >nul"]);
+        let started = Instant::now();
+        let err = output_before_cancellable(
+            slow_cancel,
+            None,
+            Instant::now() + Duration::from_secs(10),
+            Some(live_cancel.as_ref()),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, "operationCancelled");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn c_f05_platform_observation_tombstone_and_out_of_order_protection() {
+        use crate::features::remote_bridge::TargetPlatform;
+
+        let target_id = "cf05-tombstone-target";
+        let fp = "cf05-fingerprint-1";
+        let seq1 = begin_platform_observation();
+        let seq2 = begin_platform_observation();
+        record_platform_observation(target_id, seq1, Some(fp), Some(TargetPlatform::Linux));
+        assert_eq!(
+            verified_platform(target_id, fp),
+            Some(TargetPlatform::Linux)
+        );
+        // Newer failure writes a None tombstone and clears cached Linux observation.
+        record_platform_observation(target_id, seq2, Some(fp), None);
+        assert_eq!(verified_platform(target_id, fp), None);
+        // Out-of-order stale seq1 result MUST NOT revive Linux over newer seq2 tombstone.
+        record_platform_observation(target_id, seq1, Some(fp), Some(TargetPlatform::Linux));
+        assert_eq!(verified_platform(target_id, fp), None);
+        // Newer Windows observation is recorded and blocks require_linux().
+        let seq3 = begin_platform_observation();
+        record_platform_observation(target_id, seq3, Some(fp), Some(TargetPlatform::Windows));
+        assert_eq!(
+            verified_platform(target_id, fp),
+            Some(TargetPlatform::Windows)
+        );
+        assert_eq!(
+            TargetPlatform::Windows.require_linux().unwrap_err(),
+            "windowsBridgeUnavailable"
+        );
     }
 }

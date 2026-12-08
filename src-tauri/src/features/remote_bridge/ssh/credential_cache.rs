@@ -2,6 +2,7 @@ use super::BridgeResult;
 use std::sync::{Mutex, OnceLock};
 use zeroize::{Zeroize, Zeroizing};
 
+#[derive(Clone)]
 pub struct ProtectedPassword(Zeroizing<Vec<u8>>);
 
 #[cfg(windows)]
