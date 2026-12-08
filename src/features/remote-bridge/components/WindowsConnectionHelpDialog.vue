@@ -11,6 +11,7 @@ import {
 const props = defineProps<{ copy: RemoteBridgeCopy }>();
 
 const dialog = ref<HTMLDialogElement>();
+const body = ref<HTMLElement>();
 const heading = ref<HTMLElement>();
 const copied = ref(false);
 const copyFailed = ref(false);
@@ -24,6 +25,24 @@ useNotification(
   "remote-win-conn-help",
 );
 
+function splitLead(text: string, stripStepPrefix = false): { lead: string; detail: string } {
+  const cleaned = stripStepPrefix ? text.replace(/^\d+\.\s*/, "") : text;
+  const fullColon = cleaned.indexOf("：");
+  const asciiColon = cleaned.indexOf(": ");
+  const splitAt = fullColon !== -1 && (asciiColon === -1 || fullColon < asciiColon)
+    ? fullColon + 1
+    : asciiColon !== -1
+      ? asciiColon + 1
+      : -1;
+  if (splitAt > 0 && splitAt < 68) {
+    return {
+      lead: cleaned.slice(0, splitAt),
+      detail: cleaned.slice(splitAt),
+    };
+  }
+  return { lead: "", detail: cleaned };
+}
+
 function open() {
   generation++;
   previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -33,7 +52,10 @@ function open() {
   if (!dialog.value?.open) {
     dialog.value?.showModal();
   }
-  void nextTick(() => heading.value?.focus({ preventScroll: true }));
+  void nextTick(() => {
+    if (body.value) body.value.scrollTop = 0;
+    heading.value?.focus({ preventScroll: true });
+  });
 }
 
 function close() {
@@ -45,6 +67,12 @@ function close() {
     dialog.value.close();
   }
   previousFocus?.focus({ preventScroll: true });
+}
+
+function onBackdropClick(event: MouseEvent) {
+  if (event.target === dialog.value) {
+    close();
+  }
 }
 
 async function copyQueryCommand() {
@@ -81,99 +109,247 @@ defineExpose({ open, close });
     aria-describedby="remote-win-conn-help-intro"
     @cancel.prevent="close"
     @keydown.esc.stop.prevent="close"
+    @click="onBackdropClick"
   >
     <header class="win-conn-help-header">
-      <h2 id="remote-win-conn-help-title" ref="heading" tabindex="-1">{{ copy.rbWinConnHelpTitle }}</h2>
-      <p id="remote-win-conn-help-intro" class="win-conn-help-intro">{{ copy.rbWinConnHelpIntro }}</p>
-    </header>
-
-    <section class="win-conn-help-notice" :aria-label="copy.rbWinConnHelpWhereTitle">
-      <h3>{{ copy.rbWinConnHelpWhereTitle }}</h3>
-      <p>{{ copy.rbWinConnHelpWhereBody }}</p>
-    </section>
-
-    <section class="win-conn-help-section" :aria-label="copy.rbWinConnHelpCommandTitle">
-      <div class="win-conn-help-command-bar">
-        <h3>{{ copy.rbWinConnHelpCommandTitle }}</h3>
-        <button
-          class="secondary-action win-conn-help-copy"
-          :class="{ 'is-copied': copied }"
-          type="button"
-          @click="copyQueryCommand"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path v-if="copied" d="m5 12 4 4L19 6" />
-            <template v-else>
-              <rect x="8" y="8" width="12" height="13" rx="2" />
-              <path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
-            </template>
+      <div class="win-conn-help-header-main">
+        <span class="win-conn-help-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <rect x="3" y="4" width="18" height="16" rx="3" />
+            <path d="m7 9 3 3-3 3M12 15h5" />
           </svg>
-          <span>{{ copied ? copy.rbCopied : copy.rbWinConnHelpCopyCommand }}</span>
-        </button>
-      </div>
-      <pre class="win-conn-help-code"><code>{{ WINDOWS_CONNECTION_QUERY_COMMAND }}</code></pre>
-    </section>
-
-    <section class="win-conn-help-section" :aria-label="copy.rbWinConnHelpReadTitle">
-      <h3>{{ copy.rbWinConnHelpReadTitle }}</h3>
-      <ul class="win-conn-help-steps">
-        <li>{{ copy.rbWinConnHelpStepUser }}</li>
-        <li>{{ copy.rbWinConnHelpStepIp }}</li>
-        <li>{{ copy.rbWinConnHelpStepSshd }}</li>
-        <li>{{ copy.rbWinConnHelpStepFill }}</li>
-      </ul>
-      <div class="win-conn-help-examples">
-        <span>{{ copy.rbWinConnHelpExamplesLabel }}</span>
-        <div class="win-conn-help-example-chips">
-          <code>{{ WINDOWS_SSH_ADDRESS_EXAMPLES.localAccount }}</code>
-          <code>{{ WINDOWS_SSH_ADDRESS_EXAMPLES.domainAccount }}</code>
+        </span>
+        <div class="win-conn-help-title-group">
+          <h2 id="remote-win-conn-help-title" ref="heading" tabindex="-1">{{ copy.rbWinConnHelpTitle }}</h2>
+          <p id="remote-win-conn-help-intro" class="win-conn-help-intro">{{ copy.rbWinConnHelpIntro }}</p>
         </div>
       </div>
-    </section>
+      <button
+        class="win-conn-help-close-icon"
+        type="button"
+        :title="copy.rbClose"
+        :aria-label="`${copy.rbClose} ${copy.rbWinConnHelpTitle}`"
+        @click="close"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M6 6 18 18M18 6 6 18" />
+        </svg>
+      </button>
+    </header>
 
-    <section class="win-conn-help-section" :aria-label="copy.rbWinConnHelpAuthTitle">
-      <h3>{{ copy.rbWinConnHelpAuthTitle }}</h3>
-      <ul class="win-conn-help-auth-list">
-        <li>{{ copy.rbWinConnHelpAuthPassword }}</li>
-        <li class="is-warning">{{ copy.rbWinConnHelpAuthPin }}</li>
-        <li>{{ copy.rbWinConnHelpAuthKey }}</li>
-        <li>{{ copy.rbWinConnHelpAuthMsa }}</li>
-        <li>{{ copy.rbWinConnHelpAuthDomain }}</li>
-        <li>{{ copy.rbWinConnHelpAuthPasswordless }}</li>
-      </ul>
-    </section>
+    <div ref="body" class="win-conn-help-body">
+      <section class="win-conn-help-callout" :aria-label="copy.rbWinConnHelpWhereTitle">
+        <span class="win-conn-help-callout-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 10v6M12 7h.01" />
+          </svg>
+        </span>
+        <div class="win-conn-help-callout-copy">
+          <h3>{{ copy.rbWinConnHelpWhereTitle }}</h3>
+          <p>{{ copy.rbWinConnHelpWhereBody }}</p>
+        </div>
+      </section>
+
+      <section class="win-conn-help-card" :aria-label="copy.rbWinConnHelpCommandTitle">
+        <div class="win-conn-help-code-toolbar">
+          <div class="win-conn-help-code-heading">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m6 8 5 4-5 4M12 16h6" />
+            </svg>
+            <h3>{{ copy.rbWinConnHelpCommandTitle }}</h3>
+          </div>
+          <button
+            class="win-conn-help-copy"
+            :class="{ 'is-copied': copied }"
+            type="button"
+            @click="copyQueryCommand"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path v-if="copied" d="m5 12 4 4L19 6" />
+              <template v-else>
+                <rect x="8" y="8" width="12" height="13" rx="2" />
+                <path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+              </template>
+            </svg>
+            <span>{{ copied ? copy.rbCopied : copy.rbWinConnHelpCopyCommand }}</span>
+          </button>
+        </div>
+        <pre class="win-conn-help-code"><code>{{ WINDOWS_CONNECTION_QUERY_COMMAND }}</code></pre>
+      </section>
+
+      <section class="win-conn-help-section" :aria-label="copy.rbWinConnHelpReadTitle">
+        <h3 class="win-conn-help-section-title">{{ copy.rbWinConnHelpReadTitle }}</h3>
+        <ol class="win-conn-help-steps">
+          <li
+            v-for="(stepText, idx) in [copy.rbWinConnHelpStepUser, copy.rbWinConnHelpStepIp, copy.rbWinConnHelpStepSshd, copy.rbWinConnHelpStepFill]"
+            :key="idx"
+            class="win-conn-help-step"
+          >
+            <span class="win-conn-help-step-num" aria-hidden="true">{{ idx + 1 }}</span>
+            <p class="win-conn-help-step-text">
+              <strong v-if="splitLead(stepText, true).lead">{{ splitLead(stepText, true).lead }}</strong>
+              <span>{{ splitLead(stepText, true).detail }}</span>
+            </p>
+          </li>
+        </ol>
+        <div class="win-conn-help-examples">
+          <span class="win-conn-help-examples-label">{{ copy.rbWinConnHelpExamplesLabel }}</span>
+          <div class="win-conn-help-example-chips">
+            <code>{{ WINDOWS_SSH_ADDRESS_EXAMPLES.localAccount }}</code>
+            <code>{{ WINDOWS_SSH_ADDRESS_EXAMPLES.domainAccount }}</code>
+          </div>
+        </div>
+      </section>
+
+      <section class="win-conn-help-section" :aria-label="copy.rbWinConnHelpAuthTitle">
+        <h3 class="win-conn-help-section-title">{{ copy.rbWinConnHelpAuthTitle }}</h3>
+        <ul class="win-conn-help-auth-list">
+          <li
+            v-for="item in [
+              { text: copy.rbWinConnHelpAuthPassword, tone: 'neutral' },
+              { text: copy.rbWinConnHelpAuthPin, tone: 'warning' },
+              { text: copy.rbWinConnHelpAuthKey, tone: 'recommended' },
+              { text: copy.rbWinConnHelpAuthMsa, tone: 'neutral' },
+              { text: copy.rbWinConnHelpAuthDomain, tone: 'neutral' },
+              { text: copy.rbWinConnHelpAuthPasswordless, tone: 'neutral' },
+            ]"
+            :key="item.text"
+            class="win-conn-help-auth-item"
+            :class="`is-${item.tone}`"
+          >
+            <span class="win-conn-help-auth-dot" aria-hidden="true">
+              <svg v-if="item.tone === 'warning'" viewBox="0 0 24 24">
+                <path d="M12 4 3 19h18L12 4Z" />
+                <path d="M12 10v4M12 16.5h.01" />
+              </svg>
+              <svg v-else-if="item.tone === 'recommended'" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9" />
+                <path d="m8.5 12.5 2.4 2.4 4.8-5.2" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="3.5" />
+              </svg>
+            </span>
+            <p class="win-conn-help-auth-text">
+              <strong v-if="splitLead(item.text).lead">{{ splitLead(item.text).lead }}</strong>
+              <span>{{ splitLead(item.text).detail }}</span>
+            </p>
+          </li>
+        </ul>
+      </section>
+    </div>
 
     <footer class="win-conn-help-footer">
-      <button class="secondary-action" type="button" @click="close">{{ copy.rbClose }}</button>
+      <button class="win-conn-help-done" type="button" @click="close">{{ copy.rbClose }}</button>
     </footer>
   </dialog>
 </template>
 
 <style scoped>
 .remote-win-conn-help-dialog {
-  width: min(620px, calc(100vw - 24px));
-  max-width: 620px;
-  max-height: calc(100dvh - 28px);
-  padding: 22px 24px;
-  overflow-x: hidden;
-  overflow-y: auto;
+  --g-blue: #1a73e8;
+  --g-blue-hover: #1765cc;
+  --g-blue-surface: #e8f0fe;
+  --g-blue-border: #d2e3fc;
+  --g-green: #137333;
+  --g-green-surface: #e6f4ea;
+  --g-green-border: #ceead6;
+  --g-warn: #b06000;
+  --g-warn-surface: #fef7e0;
+  --g-warn-border: #feefc3;
+  --g-card-bg: #f8f9fa;
+  --g-code-bg: #f1f3f4;
+  --g-hover: rgba(60, 64, 67, 0.08);
+  width: min(680px, calc(100vw - 28px));
+  max-width: 680px;
+  max-height: min(86dvh, 760px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: 24px;
+  background: var(--surface-strong);
   color: var(--ink);
+  font-family: "Google Sans Text", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  box-shadow: 0 12px 32px rgba(60, 64, 67, 0.18), 0 2px 6px rgba(60, 64, 67, 0.12);
   user-select: text;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
+}
+
+.remote-win-conn-help-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+:global(:root[data-theme="dark"] .remote-win-conn-help-dialog) {
+  --g-blue: #8ab4f8;
+  --g-blue-hover: #aecbfa;
+  --g-blue-surface: rgba(138, 180, 248, 0.14);
+  --g-blue-border: rgba(138, 180, 248, 0.28);
+  --g-green: #81c995;
+  --g-green-surface: rgba(129, 201, 149, 0.14);
+  --g-green-border: rgba(129, 201, 149, 0.28);
+  --g-warn: #fdd663;
+  --g-warn-surface: rgba(253, 214, 99, 0.12);
+  --g-warn-border: rgba(253, 214, 99, 0.28);
+  --g-card-bg: color-mix(in srgb, var(--surface) 88%, #ffffff 3%);
+  --g-code-bg: #1b1a18;
+  --g-hover: rgba(232, 234, 237, 0.1);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
 }
 
 .win-conn-help-header {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 20px 20px 16px 24px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-strong);
+}
+
+.win-conn-help-header-main {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.win-conn-help-badge {
   display: grid;
-  gap: 6px;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  place-items: center;
+  border-radius: 12px;
+  background: var(--g-blue-surface);
+  color: var(--g-blue);
+}
+
+.win-conn-help-badge svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.win-conn-help-title-group {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
 }
 
 .win-conn-help-header h2 {
   margin: 0;
-  font-family: "Newsreader", "Noto Serif SC", serif;
-  font-size: 19px;
+  font-family: inherit;
+  font-size: 18px;
+  font-weight: 600;
   line-height: 1.35;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
+  color: var(--ink);
 }
 
 .win-conn-help-header h2:focus {
@@ -183,57 +359,188 @@ defineExpose({ open, close });
 .win-conn-help-intro {
   margin: 0;
   color: var(--muted);
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
-.win-conn-help-notice {
-  margin-top: 14px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+.win-conn-help-close-icon {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  margin: -2px -4px 0 0;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.win-conn-help-notice h3,
-.win-conn-help-section h3 {
+.win-conn-help-close-icon:hover {
+  background: var(--g-hover);
+  color: var(--ink);
+}
+
+.win-conn-help-close-icon:focus-visible {
+  outline: 2px solid var(--g-blue);
+  outline-offset: 2px;
+}
+
+.win-conn-help-close-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.win-conn-help-body {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 24px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.win-conn-help-body > * {
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.win-conn-help-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 16px;
+  border: 1px solid var(--g-blue-border);
+  border-left: 4px solid var(--g-blue);
+  border-radius: 12px;
+  background: var(--g-blue-surface);
+}
+
+.win-conn-help-callout-icon {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  margin-top: 1px;
+  place-items: center;
+  color: var(--g-blue);
+}
+
+.win-conn-help-callout-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.win-conn-help-callout-copy {
+  min-width: 0;
+}
+
+.win-conn-help-callout-copy h3 {
   margin: 0;
   color: var(--ink);
-  font-size: 12.5px;
-  font-weight: 680;
+  font-size: 13px;
+  font-weight: 600;
   line-height: 1.4;
 }
 
-.win-conn-help-notice p {
-  margin: 5px 0 0;
-  color: var(--muted);
-  font-size: 11.5px;
+.win-conn-help-callout-copy p {
+  margin: 4px 0 0;
+  color: color-mix(in srgb, var(--ink) 80%, var(--muted));
+  font-size: 12px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
 
-.win-conn-help-section {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
+.win-conn-help-card {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--g-card-bg);
 }
 
-.win-conn-help-command-bar {
+.win-conn-help-code-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.win-conn-help-code-heading {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
+  color: var(--ink);
+}
+
+.win-conn-help-code-heading svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: var(--g-blue);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.win-conn-help-code-heading h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
 }
 
 .win-conn-help-copy {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 6px;
-  min-height: 30px;
-  padding: 5px 10px;
-  font-size: 11px;
+  min-height: 32px;
+  padding: 5px 14px;
+  border: 1px solid var(--g-blue-border);
+  border-radius: 999px;
+  background: var(--g-blue-surface);
+  color: var(--g-blue);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.win-conn-help-copy:hover {
+  border-color: var(--g-blue);
+  background: color-mix(in srgb, var(--g-blue-surface) 75%, var(--g-blue) 12%);
+}
+
+.win-conn-help-copy:focus-visible {
+  outline: 2px solid var(--g-blue);
+  outline-offset: 2px;
 }
 
 .win-conn-help-copy svg {
@@ -242,58 +549,112 @@ defineExpose({ open, close });
   flex: none;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-.win-conn-help-copy.is-copied {
-  color: var(--success);
-  border-color: color-mix(in srgb, var(--success) 42%, var(--line-strong));
+.win-conn-help-copy.is-copied,
+.win-conn-help-copy.is-copied:hover {
+  border-color: var(--g-green-border);
+  background: var(--g-green-surface);
+  color: var(--g-green);
 }
 
 .win-conn-help-code {
-  max-height: 168px;
+  max-width: 100%;
+  max-height: 164px;
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px 14px;
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--surface-strong);
-  color: var(--text);
-  font: 11px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+  background: var(--g-code-bg);
+  color: var(--ink);
+  font: 11.5px/1.6 "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  word-break: break-word;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
 }
 
-.win-conn-help-steps,
-.win-conn-help-auth-list {
+.win-conn-help-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 10px;
+}
+
+.win-conn-help-section-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.win-conn-help-steps {
   display: grid;
-  gap: 7px;
-  margin: 8px 0 0;
-  padding-left: 18px;
-  color: var(--muted);
-  font-size: 11.5px;
-  line-height: 1.6;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.win-conn-help-steps li,
-.win-conn-help-auth-list li {
+.win-conn-help-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: 12px;
+  background: var(--g-card-bg);
+}
+
+.win-conn-help-step-num {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  margin-top: 1px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--g-blue-surface);
+  color: var(--g-blue);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.win-conn-help-step-text,
+.win-conn-help-auth-text {
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
   overflow-wrap: anywhere;
 }
 
-.win-conn-help-auth-list li.is-warning {
-  color: var(--warning);
+.win-conn-help-step-text strong,
+.win-conn-help-auth-text strong {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .win-conn-help-examples {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-top: 10px;
+  gap: 8px 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--g-code-bg);
+}
+
+.win-conn-help-examples-label {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 11.5px;
+  font-weight: 500;
 }
 
 .win-conn-help-example-chips {
@@ -305,47 +666,165 @@ defineExpose({ open, close });
 
 .win-conn-help-example-chips code {
   max-width: 100%;
-  padding: 2px 7px;
+  padding: 3px 9px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 999px;
   background: var(--surface-strong);
-  color: var(--text);
-  font: 11px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: var(--ink);
+  font: 11.5px/1.45 "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
   overflow-wrap: anywhere;
+}
+
+.win-conn-help-auth-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.win-conn-help-auth-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.win-conn-help-auth-item.is-warning {
+  border-color: var(--g-warn-border);
+  background: var(--g-warn-surface);
+}
+
+.win-conn-help-auth-item.is-warning .win-conn-help-auth-dot,
+.win-conn-help-auth-item.is-warning .win-conn-help-auth-text strong {
+  color: var(--g-warn);
+}
+
+.win-conn-help-auth-item.is-recommended {
+  border-color: var(--g-green-border);
+  background: var(--g-green-surface);
+}
+
+.win-conn-help-auth-item.is-recommended .win-conn-help-auth-dot,
+.win-conn-help-auth-item.is-recommended .win-conn-help-auth-text strong {
+  color: var(--g-green);
+}
+
+.win-conn-help-auth-dot {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin-top: 2px;
+  place-items: center;
+  color: var(--muted);
+}
+
+.win-conn-help-auth-dot svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.win-conn-help-auth-item.is-neutral .win-conn-help-auth-dot svg {
+  fill: currentColor;
+  stroke: none;
 }
 
 .win-conn-help-footer {
   display: flex;
+  flex: none;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 16px;
-  padding-top: 12px;
+  padding: 12px 24px 16px;
   border-top: 1px solid var(--line);
+  background: var(--surface-strong);
 }
 
-.win-conn-help-footer button {
-  min-height: 34px;
-  padding: 7px 14px;
-  font-size: 12px;
+.win-conn-help-done {
+  min-width: 84px;
+  min-height: 36px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--g-blue);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+:global(:root[data-theme="dark"] .win-conn-help-done) {
+  color: #131314;
+}
+
+.win-conn-help-done:hover {
+  background: var(--g-blue-hover);
+  box-shadow: 0 1px 3px rgba(26, 115, 232, 0.35);
+}
+
+.win-conn-help-done:focus-visible {
+  outline: 2px solid var(--g-blue);
+  outline-offset: 2px;
 }
 
 @media (max-width: 540px) {
   .remote-win-conn-help-dialog {
     width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    border-radius: 20px;
+  }
+
+  .win-conn-help-header {
+    padding: 16px 14px 14px 16px;
+    gap: 10px;
+  }
+
+  .win-conn-help-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+  }
+
+  .win-conn-help-header h2 {
+    font-size: 16.5px;
+  }
+
+  .win-conn-help-body {
+    gap: 14px;
     padding: 16px;
   }
 
-  .win-conn-help-command-bar {
+  .win-conn-help-code-toolbar {
     align-items: flex-start;
     flex-direction: column;
   }
 
   .win-conn-help-footer {
-    justify-content: stretch;
+    padding: 12px 16px 14px;
   }
 
-  .win-conn-help-footer button {
+  .win-conn-help-done {
     width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .win-conn-help-close-icon,
+  .win-conn-help-copy,
+  .win-conn-help-done {
+    transition: none;
   }
 }
 </style>

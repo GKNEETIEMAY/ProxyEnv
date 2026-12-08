@@ -220,8 +220,18 @@ try {
   await copyBtn.click();
   await helpDialog.getByText("已复制", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_CONNECTION_QUERY_COMMAND);
+  await page.screenshot({ path: resolve(screenshots, "windows-conn-help-desktop-light.png") });
 
-  // Escape closes only the stacked help dialog and preserves the underlying connection dialog.
+  // Top-right X close button is immediately visible without scrolling and closes only the help dialog.
+  const closeIconBtn = helpDialog.locator(".win-conn-help-close-icon");
+  assert.equal(await closeIconBtn.isVisible(), true);
+  await closeIconBtn.click();
+  assert.equal(await helpDialog.evaluate(el => el.open), false);
+  assert.equal(await addDialog.evaluate(el => el.open), true);
+
+  // Reopen and verify Escape closes only the stacked help dialog and preserves the underlying connection dialog.
+  await helpTrigger.click();
+  assert.equal(await helpDialog.evaluate(el => el.open), true);
   await page.keyboard.press("Escape");
   assert.equal(await helpDialog.evaluate(el => el.open), false);
   assert.equal(await addDialog.evaluate(el => el.open), true);
@@ -232,7 +242,11 @@ try {
   assert.equal(await helpDialog.evaluate(el => el.open), true);
   assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-light.png") });
-  await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+  await page.evaluate(() => new Promise(resolve => {
+    document.documentElement.dataset.theme = "dark";
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
+  assert.equal(await helpDialog.evaluate(el => getComputedStyle(el).getPropertyValue("--g-code-bg").trim()), "#1b1a18");
   assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-dark.png") });
   await helpDialog.getByRole("button", { name: "关闭", exact: true }).click();
