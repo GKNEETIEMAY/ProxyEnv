@@ -204,6 +204,9 @@ try {
 
   const helpTrigger = addDialog.locator(".remote-connection-help-trigger");
   assert.equal((await helpTrigger.innerText()).trim(), "如何获取连接信息？");
+  const triggerBox = await helpTrigger.boundingBox();
+  const destinationBox = await addDialog.locator("#remote-connection-destination").boundingBox();
+  assert.ok(triggerBox && destinationBox && triggerBox.y < destinationBox.y, "help trigger must appear above the destination input");
   await helpTrigger.click();
   assert.equal(await helpDialog.evaluate(el => el.open), true);
   assert.equal(await addDialog.evaluate(el => el.open), true);

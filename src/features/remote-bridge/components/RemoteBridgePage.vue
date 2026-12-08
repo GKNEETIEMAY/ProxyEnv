@@ -1077,8 +1077,13 @@ onBeforeUnmount(() => {
       <div class="remote-connection-heading"><h2 id="remote-connection-title">{{ editingManualId ? copy.rbConnectionEditTitle : copyingSourceId ? copy.rbConnectionCopyTitle : copy.rbConnectionTitle }}</h2><HelpTooltip v-if="editingManualId || copyingSourceId" :label="editingManualId ? copy.rbConnectionEditTitle : copy.rbConnectionCopyTitle" :text="editingManualId ? copy.rbConnectionEditHint : copy.rbConnectionCopyEditHint" /></div>
       <div class="remote-connection-fields">
         <label><span class="remote-connection-label">{{ copy.rbConnectionDisplayName }}<span class="remote-name-count" :class="{ invalid: connectionFieldErrors.displayName }">{{ connectionNameCount }}/{{ connectionNameLimit }}</span><FieldValidation id="remote-name-error" :message="connectionFieldErrors.displayName" /></span><input v-model="newConnection.displayName" type="text" :maxlength="connectionNameLimit * 2" autocomplete="off" required :aria-invalid="!!connectionFieldErrors.displayName" :aria-describedby="connectionFieldErrors.displayName ? 'remote-name-error' : undefined" @input="limitConnectionName" @compositionend="limitConnectionName" @blur="connectionTouched.displayName = true" /></label>
-        <label><span class="remote-connection-label">{{ copy.rbConnectionDestination }}<HelpTooltip :label="copy.rbConnectionDestination" :text="copy.rbConnectionDestinationHint" /><FieldValidation id="remote-destination-error" :message="connectionFieldErrors.destination" /></span><input v-model="newConnection.destination" type="text" maxlength="320" autocomplete="off" placeholder="student@lab.example.edu" required :aria-describedby="connectionFieldErrors.destination ? 'remote-destination-error' : undefined" :aria-invalid="!!connectionFieldErrors.destination" @blur="connectionTouched.destination = true" /></label>
-        <div class="remote-destination-assist"><button class="text-action remote-connection-help-trigger" type="button" @click="connectionHelpDialog?.open()">{{ copy.rbWinConnHelpTrigger }}</button></div>
+        <div class="remote-connection-field">
+          <div class="remote-connection-label-row">
+            <label for="remote-connection-destination" class="remote-connection-label">{{ copy.rbConnectionDestination }}<HelpTooltip :label="copy.rbConnectionDestination" :text="copy.rbConnectionDestinationHint" /><FieldValidation id="remote-destination-error" :message="connectionFieldErrors.destination" /></label>
+            <button class="text-action remote-connection-help-trigger" type="button" @click="connectionHelpDialog?.open()">{{ copy.rbWinConnHelpTrigger }}</button>
+          </div>
+          <input id="remote-connection-destination" v-model="newConnection.destination" type="text" maxlength="320" autocomplete="off" placeholder="student@lab.example.edu" required :aria-describedby="connectionFieldErrors.destination ? 'remote-destination-error' : undefined" :aria-invalid="!!connectionFieldErrors.destination" @blur="connectionTouched.destination = true" />
+        </div>
         <label><span class="remote-connection-label">{{ copy.rbConnectionPort }}<HelpTooltip :label="copy.rbConnectionPort" :text="copy.rbConnectionPortHint" /><FieldValidation id="remote-port-error" :message="connectionFieldErrors.port" /></span><input v-model.number="newConnection.port" type="number" min="1" max="65535" step="1" required :aria-invalid="!!connectionFieldErrors.port" :aria-describedby="connectionFieldErrors.port ? 'remote-port-error' : undefined" /></label>
         <fieldset class="remote-auth-choice">
           <legend>{{ copy.rbConnectionAuthentication }}</legend>
@@ -1382,9 +1387,9 @@ onBeforeUnmount(() => {
 .remote-connection-dialog { width:min(520px,calc(100vw - 40px)); max-height:calc(100vh - 40px); overflow-y:auto; }
 .remote-connection-heading,.remote-connection-label { display:flex; align-items:center; gap:6px; }
 .remote-connection-fields { display:grid; margin-top:14px; gap:12px; }
-.remote-connection-fields > label { display:grid; min-width:0; gap:7px; color:var(--muted); font-size:11px; font-weight:650; }
-.remote-destination-assist { display:flex; flex-wrap:wrap; justify-content:flex-end; margin-top:-6px; }
-.remote-connection-help-trigger { min-height:24px; padding:2px 6px; font-size:11px; }
+.remote-connection-fields > label,.remote-connection-fields > .remote-connection-field { display:grid; min-width:0; gap:7px; color:var(--muted); font-size:11px; font-weight:650; }
+.remote-connection-label-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 10px; }
+.remote-connection-help-trigger { min-height:22px; padding:1px 6px; font-size:11px; font-weight:500; }
 .remote-identity-option { display:grid; min-width:0; min-height:36px; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px; }
 .remote-identity-option label,.remote-identity-option label > span { min-width:0; }
 .remote-identity-option .remote-identity-name { display:block; overflow:hidden; color:var(--muted); font-size:11px; font-weight:400; line-height:14px; text-overflow:ellipsis; white-space:nowrap; user-select:text; }
