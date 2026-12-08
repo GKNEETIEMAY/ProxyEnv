@@ -269,7 +269,7 @@ const {
     focusPrompt: () => authInput.value?.focus({ preventScroll: true }),
     focusHeading: () => connectedHeading.value?.focus({ preventScroll: true }),
   },
-  usePorts, acceptLoginProbe: () => undefined, request, connectPrepared, finishConnectionUi,
+  usePorts, request, connectPrepared, finishConnectionUi,
   isInteractiveAuthError: cause => needsInteractiveSshAuth(bridgeErrorCode(cause)),
   invalidateNetworkChecks() {
     networkRefreshRevision += 1;

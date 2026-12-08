@@ -1,8 +1,9 @@
 import { computed, nextTick, ref, watch, type Ref } from "vue";
 import type { CheckState } from "../../../shared/types";
-import type { BridgeRequest, BridgeSummary, PortAllocation, remoteBackend, SshAuthOperation, SshAuthSnapshot, TargetPlatformProbe } from "../state";
+import type { BridgeRequest, BridgeSummary, PortAllocation, remoteBackend, SshAuthSnapshot } from "../state";
 
 export type ConnectionPhase = "idle" | "checking" | "authenticating" | "building" | "succeeded" | "failed";
+export type ConnectAuthOperation = "check" | "connect";
 
 interface RemoteInteractiveAuthOptions {
   backend: Pick<typeof remoteBackend, "sshAuthBegin" | "sshAuthState" | "sshAuthConfirmHost" | "sshAuthSubmit" | "sshAuthFinish" | "sshAuthCancel">;
@@ -21,7 +22,6 @@ interface RemoteInteractiveAuthOptions {
     focusHeading: () => void;
   };
   usePorts: (ports: PortAllocation) => void;
-  acceptLoginProbe: (result: TargetPlatformProbe) => void;
   request: () => BridgeRequest;
   connectPrepared: (request: BridgeRequest, isCurrent: () => boolean) => Promise<BridgeSummary | undefined>;
   finishConnectionUi: (summary: BridgeSummary) => Promise<void>;
@@ -32,7 +32,7 @@ interface RemoteInteractiveAuthOptions {
 
 export function useRemoteInteractiveAuth({
   backend, targetId, connectionPhase, busy, checked, sshCheck, error, readinessAnnouncementTarget, dialog,
-  usePorts, acceptLoginProbe, request, connectPrepared, finishConnectionUi, isInteractiveAuthError, invalidateNetworkChecks, refresh,
+  usePorts, request, connectPrepared, finishConnectionUi, isInteractiveAuthError, invalidateNetworkChecks, refresh,
 }: RemoteInteractiveAuthOptions) {
   const authSession = ref<SshAuthSnapshot>();
   const lastAuthPrompt = ref<SshAuthSnapshot["prompt"]>(null);
@@ -41,7 +41,7 @@ export function useRemoteInteractiveAuth({
   const submittedAuthPromptId = ref<string>();
   const authSubmitting = ref(false);
   const showAuthDiagnostic = ref(false);
-  const authRetryContext = ref<{ operation: SshAuthOperation; request: BridgeRequest | null }>();
+  const authRetryContext = ref<{ operation: ConnectAuthOperation; request: BridgeRequest | null }>();
   let authBeginRevision = 0;
   let authPollTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -71,18 +71,9 @@ export function useRemoteInteractiveAuth({
       && authSession.value?.sessionId === snapshot.sessionId && targetId.value === target;
     clearAuthPoll();
     authSession.value = snapshot;
-    if (snapshot.operation !== "probePlatform") connectionPhase.value = "building";
+    connectionPhase.value = "building";
     const outcome = await backend.sshAuthFinish(snapshot.sessionId);
     if (!isCurrent()) return;
-    if (snapshot.operation === "probePlatform") {
-      if (outcome.operation !== "probePlatform" || outcome.platform?.targetId !== target) throw "sshConfigChanged";
-      acceptLoginProbe(outcome.platform);
-      clearAuthSession();
-      connectionPhase.value = "idle";
-      busy.value = false;
-      dialog.close();
-      return;
-    }
     if (outcome.operation === "check" && outcome.ports) {
       usePorts(outcome.ports);
       checked.value = true;
@@ -105,6 +96,8 @@ export function useRemoteInteractiveAuth({
       }
     } else if (outcome.operation === "connect" && outcome.summary) {
       await finishConnectionUi(outcome.summary);
+    } else {
+      throw "sshConfigChanged";
     }
     if (revision === authBeginRevision) refresh();
   }
@@ -133,9 +126,7 @@ export function useRemoteInteractiveAuth({
       if (revision !== authBeginRevision) return;
       connectionPhase.value = "failed";
       readinessAnnouncementTarget.value = undefined;
-      if (session.operation !== "probePlatform") {
-        sshCheck.value = { state: "failed", checkedAt: Date.now() };
-      }
+      sshCheck.value = { state: "failed", checkedAt: Date.now() };
       busy.value = false;
       error.value = cause;
       clearAuthPoll();
@@ -147,7 +138,7 @@ export function useRemoteInteractiveAuth({
     }
   }
 
-  async function beginInteractiveAuth(operation: SshAuthOperation, request: BridgeRequest | null = null) {
+  async function beginInteractiveAuth(operation: ConnectAuthOperation, request: BridgeRequest | null = null) {
     clearAuthPoll();
     const revision = advanceAuthRevision();
     const continuing = operation === "connect" && dialog.isOpen();

@@ -39,33 +39,7 @@ try {
         if (command === "remote_bridge_summary") return structuredClone(window.fixtureSummary);
         if (command === "remote_bridge_detect_cc") return structuredClone(window.fixtureCc);
         if (command === "remote_bridge_clear_session_credential") return undefined;
-        if (command === "remote_bridge_cancel_probe") {
-          window.cancelledProbeTargets.push(args?.targetId ?? null);
-          return undefined;
-        }
-        if (command === "ssh_auth_begin" && args.operation === "probePlatform" && args.request === null) {
-          window.probeLoginCalls.push(args.targetId);
-          return { sessionId: "readonly-login", operation: "probePlatform", status: "starting", prompt: null,
-            auth: { authenticated: false }, diagnostic: {} };
-        }
-        if (command === "ssh_auth_state" && args.sessionId === "readonly-login") {
-          return { sessionId: args.sessionId, operation: "probePlatform", status: "waitingPrompt", prompt: null,
-            auth: { authenticated: false }, diagnostic: {} };
-        }
-        if (command === "ssh_auth_cancel" && args.sessionId === "readonly-login") {
-          window.probeLoginCalls.push("cancel");
-          return;
-        }
         if (command === "save_app_settings") return args?.settings;
-        if (command === "remote_bridge_probe_target_os") {
-          return new Promise((complete, reject) => window.pendingPlatformProbes.push({
-            id: args.targetId,
-            complete: (platform, windowsBridge) => complete({
-              targetId: args.targetId, platform, status: platform === "windows" ? "confirmed" : "unknown", windowsBridge,
-            }),
-            reject,
-          }));
-        }
         if (command.startsWith("remote_bridge_") || command.startsWith("ssh_auth_")) {
           window.unexpectedBridgeCalls.push(command);
         }

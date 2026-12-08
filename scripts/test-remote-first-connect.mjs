@@ -506,26 +506,128 @@ test("SSH polling uses the original delays and stops for missing prompts or term
   }
 });
 
-test("platform login returns only the current target observation and never starts a bridge", async t => {
-  for (const targetId of ["lab", "other"]) {
-    const accepted = [];
-    const snapshot = { sessionId: "probe", operation: "probePlatform", status: "succeeded" };
-    const auth = mountInteractiveAuth(t, {
-      acceptLoginProbe: result => accepted.push(result.targetId),
-      usePorts: () => assert.fail("read-only probe allocated ports"),
-      connectPrepared: () => assert.fail("read-only probe started a bridge"),
-      backend: {
-        sshAuthBegin: async () => snapshot,
-        sshAuthState: async () => snapshot,
-        sshAuthFinish: async () => ({ operation: "probePlatform", platform: { targetId, platform: "windows" } }),
+test("C-R01/C-R02: unknown target connects through one interactive flow without redundant pre-probe and isolates target switches", async t => {
+  const calls = [];
+  let finishCheck;
+  const auth = mountInteractiveAuth(t, {
+    usePorts(ports) { calls.push(["usePorts", ports.proxyPort, ports.ccPort]); },
+    async connectPrepared(selected, isCurrent) {
+      calls.push(["connectPrepared", selected.targetId, isCurrent()]);
+      return { status: "connected", target: { id: selected.targetId } };
+    },
+    async finishConnectionUi(summary) {
+      calls.push(["finishConnectionUi", summary.target.id]);
+    },
+    backend: {
+      sshAuthBegin: async (operation, targetId) => {
+        calls.push(["sshAuthBegin", operation, targetId]);
+        return {
+          sessionId: "pw-session",
+          operation,
+          status: "waitingUser",
+          prompt: { id: "pw-1", type: "password", secret: true },
+        };
       },
-    });
-    await auth.beginInteractiveAuth("probePlatform");
-    await auth.runTimer();
-    assert.deepEqual(accepted, targetId === "lab" ? ["lab"] : []);
-    assert.equal(auth.connectionPhase.value, targetId === "lab" ? "idle" : "failed");
-    assert.equal(auth.checked.value, false);
-  }
+      sshAuthSubmit: async (sessionId, promptId) => {
+        calls.push(["sshAuthSubmit", sessionId, promptId]);
+        return { sessionId, operation: "check", status: "waitingServer", prompt: null };
+      },
+      sshAuthState: async sessionId => ({ sessionId, operation: "check", status: "succeeded", prompt: null }),
+      sshAuthFinish: async sessionId => new Promise(resolve => {
+        calls.push(["sshAuthFinish", sessionId]);
+        finishCheck = () => resolve({ operation: "check", ports: { proxyPort: 7897, ccPort: 15721 } });
+      }),
+    },
+  });
+  await auth.beginInteractiveAuth("check");
+  auth.authResponse.value = "secret-pass";
+  await auth.submitInteractiveAuth();
+  const pendingPoll = auth.runTimer();
+  await new Promise(resolve => setImmediate(resolve));
+  finishCheck();
+  await pendingPoll;
+  assert.deepEqual(calls, [
+    ["sshAuthBegin", "check", "lab"],
+    ["sshAuthSubmit", "pw-session", "pw-1"],
+    ["sshAuthFinish", "pw-session"],
+    ["usePorts", 7897, 15721],
+    ["connectPrepared", "lab", true],
+    ["finishConnectionUi", "lab"],
+  ]);
+
+  // Switching target before late sshAuthFinish resolves drops stale result completely.
+  let resolveLate;
+  const staleCalls = [];
+  const switched = mountInteractiveAuth(t, {
+    usePorts() { staleCalls.push("usePorts"); },
+    connectPrepared() { staleCalls.push("connectPrepared"); },
+    finishConnectionUi() { staleCalls.push("finishConnectionUi"); },
+    backend: {
+      sshAuthBegin: async () => ({ sessionId: "late-1", operation: "check", status: "waitingServer", prompt: null }),
+      sshAuthState: async () => ({ sessionId: "late-1", operation: "check", status: "succeeded", prompt: null }),
+      sshAuthFinish: async () => new Promise(resolve => {
+        resolveLate = () => resolve({ operation: "check", ports: { proxyPort: 7897, ccPort: 15721 } });
+      }),
+    },
+  });
+  await switched.beginInteractiveAuth("check");
+  const latePoll = switched.runTimer();
+  await new Promise(resolve => setImmediate(resolve));
+  switched.targetId.value = "other-host";
+  resolveLate();
+  await latePoll;
+  assert.deepEqual(staleCalls, [], "target switch must discard late interactive check outcome");
+
+  // Unapproved Windows target error fails closed without triggering interactive connect retry.
+  const winRetries = [];
+  const winAuth = mountInteractiveAuth(t, {
+    isInteractiveAuthError: code => code === "sshAuth" || code === "hostKey",
+    usePorts() {},
+    connectPrepared: async () => { throw "windowsBridgeUnavailable"; },
+    backend: {
+      sshAuthBegin: async op => {
+        winRetries.push(op);
+        return { sessionId: "win-1", operation: op, status: "waitingServer", prompt: null };
+      },
+      sshAuthState: async () => ({ sessionId: "win-1", operation: "check", status: "succeeded", prompt: null }),
+      sshAuthFinish: async () => ({ operation: "check", ports: { proxyPort: 7897, ccPort: 15721 } }),
+    },
+  });
+  await winAuth.beginInteractiveAuth("check");
+  await winAuth.runTimer();
+  assert.deepEqual(winRetries, ["check"]);
+  assert.equal(winAuth.connectionPhase.value, "failed");
+  assert.equal(winAuth.error.value, "windowsBridgeUnavailable");
+});
+
+test("C-R02: standalone useRemoteTargetPlatform probe stays read-only and never triggers bridge connection", async () => {
+  const { readFileSync } = await import("node:fs");
+  const ts = (await import("typescript")).default;
+  const vue = await import("vue");
+  const platformSrc = readFileSync("src/features/remote-bridge/composables/useRemoteTargetPlatform.ts", "utf8")
+    .replace('import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";', "")
+    .replace('import { bridgeErrorCode } from "../../../shared/i18n/remote-bridge";', "")
+    .replace(/import type[^;]+;/g, "")
+    .replace("export function useRemoteTargetPlatform", "function useRemoteTargetPlatform");
+  const js = ts.transpileModule(platformSrc, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const useRemoteTargetPlatform = new Function(
+    "computed", "onBeforeUnmount", "ref", "watch", "bridgeErrorCode",
+    `${js}\nreturn useRemoteTargetPlatform;`,
+  )(vue.computed, () => {}, vue.ref, vue.watch, cause => (typeof cause === "string" ? cause : cause?.code ?? ""));
+  const bridgeCalls = [];
+  const target = vue.ref({ id: "win-host", available: true });
+  const state = useRemoteTargetPlatform(
+    target,
+    () => ({ target: null }),
+    async id => ({ targetId: id, platform: "windows", status: "confirmed", windowsBridge: { transport: "unavailable" } }),
+    () => {},
+  );
+  await state.checkPlatform();
+  assert.equal(state.platform.value, "windows");
+  assert.equal(state.windowsBridge.value?.transport, "unavailable");
+  assert.deepEqual(bridgeCalls, []);
+  state.acceptLoginProbe({ targetId: "other-host", platform: "linux", status: "confirmed" });
+  assert.equal(state.platform.value, "windows", "stale probe result for another target must be rejected");
 });
 
 test("host confirmation is explicit and keyboard replies are removed before IPC", async t => {

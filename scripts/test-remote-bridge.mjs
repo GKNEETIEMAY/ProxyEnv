@@ -670,7 +670,9 @@ test("remote status UI uses shared checks and keeps network capabilities indepen
   assert.match(page,/localProxyCheck/);
   assert.match(page,/ccCheck/);
   assert.match(readFileSync(interactiveAuthPath,"utf8"),/await finishConnectionUi\(outcome\.summary\)/);
-  assert.match(page,/usePorts, acceptLoginProbe, request, connectPrepared, finishConnectionUi,/);
+  assert.doesNotMatch(readFileSync(interactiveAuthPath,"utf8"),/acceptLoginProbe|probePlatform/);
+  assert.match(page,/usePorts, request, connectPrepared, finishConnectionUi,/);
+  assert.doesNotMatch(page,/acceptLoginProbe/);
   assert.match(shell,/<div class="view-stage">/);
   assert.match(shell,/<div class="view-outlet">/);
   assert.match(shell,/<div v-show="view === 'local'" class="view-pane local-view-pane">/);
