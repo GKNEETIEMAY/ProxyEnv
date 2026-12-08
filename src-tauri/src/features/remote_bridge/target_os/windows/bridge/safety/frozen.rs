@@ -45,14 +45,15 @@ fn safe_profile_directory(directory: &str) -> bool {
             .unwrap_or_default()
             .to_ascii_uppercase();
         !part.is_empty()
-            && !part.starts_with(' ')
-            && !part.ends_with([' ', '.'])
+            && !part.starts_with([' ', '~'])
+            && !part.ends_with([' ', '.', '~'])
             && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
             && !(stem.len() == 4
                 && (stem.starts_with("COM") || stem.starts_with("LPT"))
                 && stem.as_bytes()[3].is_ascii_digit())
             && part.chars().all(|ch| {
-                (!ch.is_control() && ch.is_alphanumeric()) || matches!(ch, ' ' | '.' | '_' | '-')
+                (!ch.is_control() && ch.is_alphanumeric())
+                    || matches!(ch, ' ' | '.' | '_' | '-' | '~')
             })
     })
 }

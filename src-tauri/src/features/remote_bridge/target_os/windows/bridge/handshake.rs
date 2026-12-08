@@ -226,7 +226,11 @@ pub(super) fn verify_production_identity_file(target: &BoundTarget) -> BridgeRes
         return Err("identityFileInvalid".into());
     }
     let text = path.to_string_lossy();
-    if text.contains('\n') || text.contains('\r') || text.contains('"') || text.contains('\0') {
+    if text.is_empty()
+        || text.starts_with('~')
+        || text.chars().any(char::is_control)
+        || text.contains(['\n', '\r', '"', '\0', '%'])
+    {
         return Err("identityFileInvalid".into());
     }
     Ok(path)

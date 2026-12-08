@@ -1634,3 +1634,101 @@ fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed
     stop_a.store(true, Ordering::Release);
     stop_b.store(true, Ordering::Release);
 }
+
+/// C-F00 (R01/R02): Windows 8.3 short paths (such as GitHub Actions `RUNNER~1`),
+/// spaces, and Unicode path segments build valid frozen profiles accepted by real
+/// `ssh.exe -G -F`, while unsafe paths (leading/trailing `~`, `%` tokens, `..`,
+/// UNC, device names, quotes, newlines) remain strictly rejected.
+#[test]
+fn c_f00_frozen_profile_supports_ci_83_short_spaces_unicode_and_rejects_unsafe_paths() {
+    let root = TempDirGuard::new("cf00-ci-path");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+    let addr: SocketAddr = "127.0.0.1:47998".parse().unwrap();
+    let (engine, pub_key) = AuthorityEngine::init_new(root.path().join("auth")).unwrap();
+    let payload = make_enrollment_payload(
+        "rev-cf00",
+        "10.0.0.19",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        addr,
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload).unwrap();
+    let data_root = root.path().join("data");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "cf00.json");
+    let enrolled = EnrollmentStore::open_at(data_root)
+        .find_for_endpoint("10.0.0.19", "winuser", 2222, now)
+        .unwrap()
+        .unwrap();
+
+    // Create a realistic CI-style parent path with Windows 8.3 short name, spaces, and Unicode
+    let ci_parent = root.path().join("RUNNER~1").join("App Data 测试");
+    fs::create_dir_all(&ci_parent).unwrap();
+    let key_path = ci_parent.join("id_ed25519");
+    fs::write(&key_path, b"fixture-key").unwrap();
+    let frozen_dir = ci_parent.join("frozen-profile");
+
+    let profile = build_production_frozen_profile(&enrolled, &frozen_dir, &key_path)
+        .expect("Windows 8.3 RUNNER~1 + spaces + Unicode path must build frozen profile");
+    let mut frozen =
+        FrozenResources::create(&frozen_dir, profile).expect("create real frozen resources");
+    frozen.validate().expect("validate frozen resources");
+
+    // Verify real system `ssh.exe -G -F <frozen/ssh_config> routespan-forward` parses cleanly!
+    let ssh_config_path = frozen_dir.join("ssh_config");
+    let out = Command::new("ssh")
+        .args([
+            "-G",
+            "-F",
+            ssh_config_path.to_str().expect("utf8 path"),
+            "routespan-forward",
+        ])
+        .output()
+        .expect("run real system ssh -G on frozen profile");
+    assert!(
+        out.status.success(),
+        "real ssh -G failed on CI-style frozen profile: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let effective = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    assert!(
+        effective.contains("stricthostkeychecking true")
+            || effective.contains("stricthostkeychecking yes"),
+        "unexpected strict host key checking in ssh -G output: {effective}"
+    );
+    assert!(effective.contains("hostname 10.0.0.19"));
+    assert!(effective.contains("user winuser"));
+    assert!(effective.contains("port 2222"));
+    assert!(effective.contains("batchmode yes"));
+    assert!(effective.contains("passwordauthentication no"));
+    assert!(effective.contains("globalknownhostsfile none"));
+    assert!(effective.contains("runner~1"));
+    assert!(effective.contains("app data 测试"));
+    let _ = frozen.retire_until(Instant::now() + Duration::from_secs(2));
+
+    // Negative path assertions: dangerous paths MUST remain rejected with sshConfigUnsafe
+    for unsafe_dir in [
+        PathBuf::from("C:/Users/~evil/frozen"),
+        PathBuf::from("C:/Users/trailing~/frozen"),
+        PathBuf::from("C:/Users/tok%h/frozen"),
+        PathBuf::from("C:/Users/../escape/frozen"),
+        PathBuf::from("C:/Users/CON/frozen"),
+        PathBuf::from("C:/Users/LPT1.txt/frozen"),
+        PathBuf::from(r"\\server\share\frozen"),
+        PathBuf::from("C:/Users/a\"b/frozen"),
+        PathBuf::from("C:/Users/line\nbreak/frozen"),
+    ] {
+        assert_eq!(
+            build_production_frozen_profile(&enrolled, &unsafe_dir, &key_path)
+                .err()
+                .as_deref(),
+            Some("sshConfigUnsafe"),
+            "unsafe directory must be rejected: {:?}",
+            unsafe_dir
+        );
+    }
+}
