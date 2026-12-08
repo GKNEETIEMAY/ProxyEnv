@@ -6,8 +6,12 @@
 
 use super::{
     authority::{
-        run_authority_cli, unix_now, AuthorityClient, AuthorityEngine, AuthorityServer,
-        EnrollmentLookup, EnrollmentStore, OwnerEnrollmentPayload, SignedEnrollmentBundle,
+        hash_sshd_config_with_includes, init_client_auth_key, load_verified_client_auth_key,
+        parse_effective_sshd_output, parse_sc_qc_binary_path, parse_sc_queryex_running_pid,
+        permit_listen_allows_range, run_authority_cli, sign_privileged_request, unix_now,
+        verify_effective_sshd_policy_evidence, AuthorityClient, AuthorityEngine, AuthorityServer,
+        AuthorityWireRequest, AuthorityWireResponse, EnrollmentLookup, EnrollmentStore,
+        OwnerEnrollmentPayload, PrivilegedWireOp, SignedEnrollmentBundle, SshdPolicyInspection,
         TrustedIssuerEntry, TrustedIssuersFile,
     },
     handshake::{
@@ -106,13 +110,14 @@ fn synthetic_host_keypair() -> (Vec<u8>, [u8; 32], String) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_enrollment_payload(
+fn make_enrollment_payload_with_client(
     review_id: &str,
     host: &str,
     account: &str,
     ssh_port: u16,
     host_blob: &[u8],
     host_sha: [u8; 32],
+    client_pub: [u8; 32],
     status_endpoint: SocketAddr,
     valid_from: u64,
     expires_at: u64,
@@ -127,6 +132,7 @@ fn make_enrollment_payload(
         ssh_port,
         host_key_sha256_hex: hex::encode(host_sha),
         host_public_blob_hex: hex::encode(host_blob),
+        client_public_key_hex: hex::encode(client_pub),
         revoked_host_blobs_hex: Vec::new(),
         gateway_ports: "no".to_owned(),
         remote_port_min: 18000,
@@ -139,6 +145,39 @@ fn make_enrollment_payload(
         sshd_config_digest: "b".repeat(64),
         max_worst_case_cutoff_secs: 60,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_enrollment_payload(
+    review_id: &str,
+    host: &str,
+    account: &str,
+    ssh_port: u16,
+    host_blob: &[u8],
+    host_sha: [u8; 32],
+    status_endpoint: SocketAddr,
+    valid_from: u64,
+    expires_at: u64,
+) -> OwnerEnrollmentPayload {
+    make_enrollment_payload_with_client(
+        review_id,
+        host,
+        account,
+        ssh_port,
+        host_blob,
+        host_sha,
+        [0x42; 32],
+        status_endpoint,
+        valid_from,
+        expires_at,
+    )
+}
+
+fn init_test_client_key(data_root: &Path) -> ([u8; 32], Arc<Ed25519KeyPair>) {
+    let pub_key = init_client_auth_key(data_root).expect("init client auth key");
+    let key_pair =
+        load_verified_client_auth_key(data_root, &pub_key).expect("load verified client auth key");
+    (pub_key, key_pair)
 }
 
 fn write_trusted_enrollment_fixture(
@@ -482,7 +521,7 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
     let drift_hook = Arc::clone(&drift_flag);
 
     let (engine, pub_key) = AuthorityEngine::init_new(auth_dir).expect("init authority");
-    let engine = Arc::new(engine.with_hooks(
+    let engine = Arc::new(engine.with_test_hooks(
         None,
         None,
         Some(Arc::new(move |_| {
@@ -492,7 +531,6 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
                 Ok(())
             }
         })),
-        None,
     ));
 
     // Bind ephemeral TCP server for authority
@@ -503,14 +541,16 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
     .expect("start authority server");
     let server_addr = server.addr();
 
+    let (client_pub, client_key) = init_test_client_key(&data_root);
     let now = unix_now();
-    let payload = make_enrollment_payload(
+    let payload = make_enrollment_payload_with_client(
         "rev-live-01",
         "10.0.0.9",
         "winuser",
         2222,
         &blob,
         sha,
+        client_pub,
         server_addr,
         now - 10,
         now + 3600,
@@ -520,7 +560,7 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
 
     // C-T06: Policy drift blocks status & lease issuance immediately
     drift_flag.store(true, Ordering::Release);
-    let mut client = AuthorityClient::new(server_addr, pub_key);
+    let mut client = AuthorityClient::new_authenticated(server_addr, pub_key, client_key);
     let scope = LeaseScope {
         review: ReviewScope {
             review: "rev-live-01".to_owned(),
@@ -558,7 +598,7 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
     drop(server);
     let (engine2, pub_key2) =
         AuthorityEngine::init_new(root.path().join("authority2")).expect("init authority2");
-    let engine2 = Arc::new(engine2.with_hooks(
+    let engine2 = Arc::new(engine2.with_test_hooks(
         Some(Arc::new(|_review, nonce, generation, port| {
             Ok(ListenerReport {
                 version: 1,
@@ -581,7 +621,6 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
             Ok(())
         })),
         Some(Arc::new(|_| Ok(()))),
-        None,
     ));
     let server2 = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -589,13 +628,15 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
     )
     .expect("start authority server2");
     let data_root2 = root.path().join("data2");
-    let payload2 = make_enrollment_payload(
+    let (client_pub2, _) = init_test_client_key(&data_root2);
+    let payload2 = make_enrollment_payload_with_client(
         "rev-live-02",
         "10.0.0.9",
         "winuser",
         2222,
         &blob,
         sha,
+        client_pub2,
         server2.addr(),
         now - 10,
         now + 3600,
@@ -918,7 +959,7 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
 
     // Case A: Wildcard 0.0.0.0 listener MUST fail closed and NEVER touch upstream!
     let (engine_wild, pub_wild) = AuthorityEngine::init_new(root.path().join("auth-wild")).unwrap();
-    let engine_wild = Arc::new(engine_wild.with_hooks(
+    let engine_wild = Arc::new(engine_wild.with_test_hooks(
         Some(Arc::new(|_review, nonce, generation, port| {
             Ok(ListenerReport {
                 version: 1,
@@ -935,7 +976,6 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
         })),
         None,
         Some(Arc::new(|_| Ok(()))),
-        None,
     ));
     let server_wild = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -943,14 +983,16 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
     )
     .unwrap();
     let data_wild = root.path().join("data-wild");
+    let (client_pub_wild, _) = init_test_client_key(&data_wild);
     let now = unix_now();
-    let payload_wild = make_enrollment_payload(
+    let payload_wild = make_enrollment_payload_with_client(
         "rev-wild",
         "10.0.0.12",
         "winuser",
         2222,
         &blob,
         sha,
+        client_pub_wild,
         server_wild.addr(),
         now - 10,
         now + 3600,
@@ -987,7 +1029,7 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
     let ingress_ref = Arc::clone(&ingress_holder);
     let (engine_bad_rcpt, pub_bad_rcpt) =
         AuthorityEngine::init_new(root.path().join("auth-rcpt")).unwrap();
-    let engine_bad_rcpt = Arc::new(engine_bad_rcpt.with_hooks(
+    let engine_bad_rcpt = Arc::new(engine_bad_rcpt.with_test_hooks(
         Some(Arc::new(|_review, nonce, generation, port| {
             Ok(ListenerReport {
                 version: 1,
@@ -1009,7 +1051,6 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
             Ok(())
         })),
         Some(Arc::new(|_| Ok(()))),
-        None,
     ));
     let server_bad_rcpt = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1017,13 +1058,15 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
     )
     .unwrap();
     let data_bad_rcpt = root.path().join("data-rcpt");
-    let payload_bad = make_enrollment_payload(
+    let (client_pub_rcpt, _) = init_test_client_key(&data_bad_rcpt);
+    let payload_bad = make_enrollment_payload_with_client(
         "rev-bad-rcpt",
         "10.0.0.12",
         "winuser",
         2222,
         &blob,
         sha,
+        client_pub_rcpt,
         server_bad_rcpt.addr(),
         now - 10,
         now + 3600,
@@ -1500,7 +1543,7 @@ fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed
     let ingress_for_receipt = Arc::clone(&ingress_holder);
     let (engine, pub_key) =
         AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
-    let engine = Arc::new(engine.with_hooks(
+    let engine = Arc::new(engine.with_test_hooks(
         Some(Arc::new(|_review, nonce, generation, port| {
             Ok(ListenerReport {
                 version: 1,
@@ -1523,7 +1566,6 @@ fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed
             Ok(())
         })),
         Some(Arc::new(|_| Ok(()))),
-        None,
     ));
     let server = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1531,14 +1573,16 @@ fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed
     )
     .expect("start authority server");
     let data_root = root.path().join("data");
+    let (client_pub, _) = init_test_client_key(&data_root);
     let now = unix_now();
-    let payload = make_enrollment_payload(
+    let payload = make_enrollment_payload_with_client(
         "rev-dr16-01",
         "10.0.0.41",
         "winuser",
         2222,
         &blob,
         sha,
+        client_pub,
         server.addr(),
         now - 10,
         now + 3600,
@@ -2048,4 +2092,668 @@ fn c_f02_real_cross_process_serve_and_separate_revoke_cli_without_restart() {
         serde_json::from_slice(&status_resp2.status.payload).unwrap();
     assert!(status2.revoked);
     assert_eq!(status2.sequence, 2);
+}
+
+/// C-F01 (R03/R04/R05): Default production `AuthorityEngine` binds REAL Windows
+/// `sshd` policy drift verification (never `Ok(())`), fails closed on missing or
+/// drifted `sshd`, hashes `Include` files recursively, parses `sc qc`/`queryex`
+/// and `sshd -T -C ... lport=<ssh_port>`, and rejects every policy drift axis.
+#[test]
+fn c_f01_production_policy_verifier_fails_closed_and_detects_sshd_drift() {
+    let root = TempDirGuard::new("cf01-policy");
+    let data_root = root.path().join("data");
+    let (client_pub, client_key) = init_test_client_key(&data_root);
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+
+    // 1. Default production AuthorityEngine::init_new (ZERO test hooks!) MUST fail closed
+    //    when enrolled sshd digests do not match the host's actual running sshd service.
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("prod-authority")).expect("init prod authority");
+    let engine = Arc::new(engine);
+    let server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start prod authority server");
+    let payload = make_enrollment_payload_with_client(
+        "rev-cf01-prod",
+        "10.0.0.61",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    engine.enroll(payload.clone()).expect("enroll prod review");
+
+    let mut auth_client = AuthorityClient::new_authenticated(server.addr(), pub_key, client_key);
+    let lease_scope = LeaseScope {
+        review: ReviewScope {
+            review: "rev-cf01-prod".into(),
+            revision: 1,
+            deployment: 1,
+        },
+        host: "10.0.0.61".into(),
+        account: "winuser".into(),
+        ssh_port: 2222,
+        host_key_sha256: sha,
+        config_fingerprint: "fp-cf01".into(),
+        generation: 1,
+        remote_port: 18500,
+    };
+    let prod_lease_err = auth_client
+        .request_lease(&lease_scope, 60, Instant::now() + Duration::from_secs(5))
+        .expect_err("default production AuthorityEngine must NEVER approve unverified sshd");
+    assert_eq!(prod_lease_err, "windowsForwardPolicyDrift");
+
+    // Status query for active (non-revoked) review MUST also fail closed under default verifier!
+    let rev_key = HistoryKey {
+        issuer_key: pub_key,
+        review: lease_scope.review.clone(),
+    };
+    assert!(
+        auth_client
+            .query(&super::safety::policy::lifecycle::StatusRequest {
+                key: &rev_key,
+                challenge: [0x11; 32],
+                lease_sha256: [0x22; 32],
+                deadline: Instant::now() + Duration::from_secs(5),
+            })
+            .is_err(),
+        "active status query must fail closed on unverified/drifted sshd"
+    );
+
+    // 2. Parse `sc qc sshd` binary path + custom `-f` config path and `sc queryex sshd` PID.
+    let (exe_default, cfg_default) = parse_sc_qc_binary_path(
+        "SERVICE_NAME: sshd\n        BINARY_PATH_NAME   : C:\\Windows\\System32\\OpenSSH\\sshd.exe\n",
+    )
+    .expect("parse default sc qc");
+    assert_eq!(
+        exe_default,
+        PathBuf::from(r"C:\Windows\System32\OpenSSH\sshd.exe")
+    );
+    assert!(cfg_default.is_none());
+
+    let (exe_custom, cfg_custom) = parse_sc_qc_binary_path(
+        "        BINARY_PATH_NAME   : \"C:\\Program Files\\OpenSSH\\sshd.exe\" -f \"C:\\ProgramData\\ssh\\custom_sshd_config\"\n",
+    )
+    .expect("parse custom -f sc qc");
+    assert_eq!(
+        exe_custom,
+        PathBuf::from(r"C:\Program Files\OpenSSH\sshd.exe")
+    );
+    assert_eq!(
+        cfg_custom,
+        Some(PathBuf::from(r"C:\ProgramData\ssh\custom_sshd_config"))
+    );
+    assert!(parse_sc_qc_binary_path("SERVICE_NAME: sshd\n").is_none());
+
+    assert_eq!(
+        parse_sc_queryex_running_pid(
+            "        STATE              : 4  RUNNING\n        PID                : 4820\n"
+        ),
+        Some(4820)
+    );
+    assert_eq!(
+        parse_sc_queryex_running_pid(
+            "        STATE              : 1  STOPPED\n        PID                : 0\n"
+        ),
+        None
+    );
+
+    // 3. Recursive `Include` hashing: modifying an included drop-in file MUST change config digest!
+    let ssh_cfg_dir = root.path().join("sshd-cfg");
+    let dropin_dir = ssh_cfg_dir.join("sshd_config.d");
+    fs::create_dir_all(&dropin_dir).unwrap();
+    let main_cfg = ssh_cfg_dir.join("sshd_config");
+    let dropin_file = dropin_dir.join("10-routespan.conf");
+    fs::write(&dropin_file, "GatewayPorts no\nAllowTcpForwarding remote\n").unwrap();
+    fs::write(
+        &main_cfg,
+        "Port 2222\nInclude sshd_config.d/*.conf\nPermitListen 127.0.0.1:18500\n",
+    )
+    .unwrap();
+    let digest_before = hash_sshd_config_with_includes(&main_cfg).expect("hash config + includes");
+    fs::write(
+        &dropin_file,
+        "GatewayPorts yes\nAllowTcpForwarding remote\n",
+    )
+    .unwrap();
+    let digest_after =
+        hash_sshd_config_with_includes(&main_cfg).expect("rehash after include edit");
+    assert_ne!(
+        digest_before, digest_after,
+        "editing an Include file must change sshd_config_digest"
+    );
+
+    // 4. Effective `sshd -T` parser & `PermitListen` range verification.
+    let (gw, fwd, permit, denied) = parse_effective_sshd_output(
+        "port 2222\ngatewayports no\nallowtcpforwarding remote\npermitlisten 127.0.0.1:18000 127.0.0.1:18500\n",
+        "winuser",
+    );
+    assert_eq!(gw, "no");
+    assert_eq!(fwd, "remote");
+    assert!(!denied);
+    assert!(permit_listen_allows_range(&permit, 18500, 18500));
+    assert!(!permit_listen_allows_range(&permit, 18000, 19000));
+    assert!(!permit_listen_allows_range("none", 18500, 18500));
+    assert!(!permit_listen_allows_range("0.0.0.0:*", 18500, 18500));
+    assert!(permit_listen_allows_range("127.0.0.1:*", 18000, 19000));
+    assert!(permit_listen_allows_range("any", 18000, 19000));
+
+    let (_, _, _, denied_user) = parse_effective_sshd_output(
+        "gatewayports no\nallowtcpforwarding remote\ndenyusers winuser\n",
+        "winuser",
+    );
+    assert!(
+        denied_user,
+        "DenyUsers matching enrolled account must be flagged"
+    );
+
+    // 5. Full evidence drift matrix against `verify_effective_sshd_policy_evidence`.
+    let baseline = SshdPolicyInspection {
+        sshd_path: r"C:\Windows\System32\OpenSSH\sshd.exe".into(),
+        sshd_config_path: main_cfg.to_string_lossy().into_owned(),
+        sshd_binary_sha256: payload.sshd_service_digest.clone(),
+        sshd_config_sha256: payload.sshd_config_digest.clone(),
+        ssh_port: 2222,
+        service_running: true,
+        running_binary_verified: true,
+        gateway_ports: "no".into(),
+        allow_tcp_forwarding: "remote".into(),
+        permit_listen: "127.0.0.1:*".into(),
+        policy_compliant: true,
+    };
+    assert!(verify_effective_sshd_policy_evidence(&payload, &baseline).is_ok());
+
+    let mut stopped = baseline.clone();
+    stopped.service_running = false;
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &stopped).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut unverified_bin = baseline.clone();
+    unverified_bin.running_binary_verified = false;
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &unverified_bin).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut wrong_bin = baseline.clone();
+    wrong_bin.sshd_binary_sha256 = "f".repeat(64);
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &wrong_bin).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut wrong_cfg = baseline.clone();
+    wrong_cfg.sshd_config_sha256 = "e".repeat(64);
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &wrong_cfg).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    for bad_gw in ["yes", "clientspecified"] {
+        let mut gw = baseline.clone();
+        gw.gateway_ports = bad_gw.into();
+        assert_eq!(
+            verify_effective_sshd_policy_evidence(&payload, &gw).unwrap_err(),
+            "windowsForwardPolicyDrift"
+        );
+    }
+
+    for bad_fwd in ["no", "local"] {
+        let mut fwd = baseline.clone();
+        fwd.allow_tcp_forwarding = bad_fwd.into();
+        assert_eq!(
+            verify_effective_sshd_policy_evidence(&payload, &fwd).unwrap_err(),
+            "windowsForwardPolicyDrift"
+        );
+    }
+
+    let mut bad_permit = baseline.clone();
+    bad_permit.permit_listen = "none".into();
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &bad_permit).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut bad_port = baseline.clone();
+    bad_port.ssh_port = 22;
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &bad_port).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut non_compliant = baseline;
+    non_compliant.policy_compliant = false;
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &non_compliant).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+}
+
+/// C-F03 (R09/R10/R11/R12/R13): Protocol v2 Ed25519 client request authentication,
+/// review/generation/purpose/expiry/anti-replay enforcement, oversized frame and
+/// protocol-v1 rejection, refusal of arbitrary external PIDs, real Win32 Job-owned
+/// multi-process tree termination without harming unrelated processes, and honest
+/// `CleanupPending` handling when termination fails.
+#[test]
+fn c_f03_authenticated_scope_anti_replay_and_real_job_process_tree_supervision() {
+    let root = TempDirGuard::new("cf03-auth-sup");
+    let data_root = root.path().join("data");
+    let wrong_root = root.path().join("wrong-data");
+    let (client_pub, client_key) = init_test_client_key(&data_root);
+    let (_wrong_pub, wrong_key) = init_test_client_key(&wrong_root);
+
+    // Verify `init-client-key` CLI works and rejects unknown flags.
+    let cli_client_dir = root.path().join("cli-client-data");
+    run_authority_cli(&[
+        "init-client-key".into(),
+        "--data-dir".into(),
+        cli_client_dir.to_string_lossy().into_owned(),
+    ])
+    .expect("cli init-client-key");
+    assert!(cli_client_dir.join("client-auth.pkcs8").exists());
+    assert_eq!(
+        run_authority_cli(&[
+            "init-client-key".into(),
+            "--data-dir".into(),
+            cli_client_dir.to_string_lossy().into_owned(),
+            "--bogus".into(),
+            "1".into(),
+        ])
+        .unwrap_err(),
+        "unknownFlag:--bogus"
+    );
+
+    let receipt_calls = Arc::new(AtomicUsize::new(0));
+    let receipt_calls_hook = Arc::clone(&receipt_calls);
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
+    let engine = Arc::new(engine.with_test_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |_port, _payload| {
+            receipt_calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+        Some(Arc::new(|_| Ok(()))),
+    ));
+    let server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+    let review = ReviewScope {
+        review: "rev-cf03-01".into(),
+        revision: 1,
+        deployment: 1,
+    };
+    let payload = make_enrollment_payload_with_client(
+        "rev-cf03-01",
+        "10.0.0.63",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    engine.enroll(payload).expect("enroll rev-cf03-01");
+
+    // 1. Unauthenticated client (no client key) & wrong client key MUST fail closed with ZERO side effects.
+    let mut unauth = AuthorityClient::new(server.addr(), pub_key);
+    assert_eq!(
+        unauth
+            .send_forward_receipt(
+                &review,
+                1,
+                18500,
+                b"rcpt",
+                Instant::now() + Duration::from_secs(2)
+            )
+            .unwrap_err(),
+        "windowsAuthorityUnauthorized"
+    );
+    let mut wrong_client = AuthorityClient::new_authenticated(server.addr(), pub_key, wrong_key);
+    assert_eq!(
+        wrong_client
+            .send_forward_receipt(
+                &review,
+                1,
+                18500,
+                b"rcpt",
+                Instant::now() + Duration::from_secs(2)
+            )
+            .unwrap_err(),
+        "windowsAuthorityUnauthorized"
+    );
+    assert_eq!(receipt_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Wire-level protocol v1, oversized frame, expired proof, cross-purpose/review/gen, and replay rejection!
+    let raw_exchange = |req: &AuthorityWireRequest| -> AuthorityWireResponse {
+        let mut s = TcpStream::connect(server.addr()).expect("connect server");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let bytes = serde_json::to_vec(req).unwrap();
+        let len = (bytes.len() as u32).to_be_bytes();
+        s.write_all(&len).unwrap();
+        s.write_all(&bytes).unwrap();
+        let mut reply_len = [0u8; 4];
+        s.read_exact(&mut reply_len).unwrap();
+        let mut reply = vec![0u8; u32::from_be_bytes(reply_len) as usize];
+        s.read_exact(&mut reply).unwrap();
+        serde_json::from_slice(&reply).unwrap()
+    };
+
+    // Protocol v1 rejected explicitly
+    match raw_exchange(&AuthorityWireRequest::Status {
+        version: 1,
+        review: review.clone(),
+        issuer_key_hex: hex::encode(pub_key),
+        challenge_hex: hex::encode([0x11; 32]),
+        lease_sha256_hex: hex::encode([0x22; 32]),
+    }) {
+        AuthorityWireResponse::Error { code } => {
+            assert_eq!(code, "windowsAuthorityProtocolMismatch")
+        }
+        other => panic!("expected protocol mismatch, got {other:?}"),
+    }
+
+    // Oversized frame rejected without panicking server
+    {
+        let mut s = TcpStream::connect(server.addr()).expect("connect oversized");
+        let _ = s.write_all(&(256 * 1024u32).to_be_bytes());
+        let mut buf = [0u8; 16];
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        assert_eq!(s.read(&mut buf).unwrap_or(0), 0);
+    }
+
+    // Build genuine signed request envelopes, then test expiry, cross-purpose/review/gen, and replay!
+    let valid_op = PrivilegedWireOp::SendReceipt {
+        review: review.clone(),
+        generation: 1,
+        remote_port: 18500,
+        receipt_hex: hex::encode(b"valid-receipt"),
+    };
+    let good_req =
+        sign_privileged_request(&client_key, valid_op.clone(), now).expect("sign valid request");
+
+    // Expired proof -> rejected, ZERO side effects
+    let expired_req =
+        sign_privileged_request(&client_key, valid_op.clone(), now.saturating_sub(60))
+            .expect("sign expired request");
+    match raw_exchange(&expired_req) {
+        AuthorityWireResponse::Error { code } => assert_eq!(code, "windowsAuthorityUnauthorized"),
+        other => panic!("expected expired unauthorized, got {other:?}"),
+    }
+
+    // Cross-purpose proof (proof signed for ListenerAudit, paired with SendReceipt) -> rejected
+    let audit_env = sign_privileged_request(
+        &client_key,
+        PrivilegedWireOp::ListenerAudit {
+            review: review.clone(),
+            nonce_hex: hex::encode([0x77; 16]),
+            generation: 1,
+            port: 18500,
+        },
+        now,
+    )
+    .expect("sign audit");
+    let wrong_purpose = match audit_env {
+        AuthorityWireRequest::Authenticated { proof, .. } => AuthorityWireRequest::Authenticated {
+            proof,
+            op: Box::new(valid_op.clone()),
+        },
+        _ => unreachable!(),
+    };
+    match raw_exchange(&wrong_purpose) {
+        AuthorityWireResponse::Error { code } => assert_eq!(code, "windowsAuthorityUnauthorized"),
+        other => panic!("expected wrong purpose unauthorized, got {other:?}"),
+    }
+
+    // Cross-generation proof (proof signed for gen 99, paired with gen 1) -> rejected
+    let gen99_env = sign_privileged_request(
+        &client_key,
+        PrivilegedWireOp::SendReceipt {
+            review: review.clone(),
+            generation: 99,
+            remote_port: 18500,
+            receipt_hex: hex::encode(b"valid-receipt"),
+        },
+        now,
+    )
+    .expect("sign gen 99");
+    let wrong_gen = match gen99_env {
+        AuthorityWireRequest::Authenticated { proof, .. } => AuthorityWireRequest::Authenticated {
+            proof,
+            op: Box::new(valid_op.clone()),
+        },
+        _ => unreachable!(),
+    };
+    match raw_exchange(&wrong_gen) {
+        AuthorityWireResponse::Error { code } => assert_eq!(code, "windowsAuthorityUnauthorized"),
+        other => panic!("expected wrong generation unauthorized, got {other:?}"),
+    }
+
+    // Cross-review proof (proof signed for rev-other, paired with rev-cf03-01) -> rejected
+    let mut other_review = review.clone();
+    other_review.review = "rev-other".into();
+    let other_rev_env = sign_privileged_request(
+        &client_key,
+        PrivilegedWireOp::SendReceipt {
+            review: other_review,
+            generation: 1,
+            remote_port: 18500,
+            receipt_hex: hex::encode(b"valid-receipt"),
+        },
+        now,
+    )
+    .expect("sign other review");
+    let wrong_review = match other_rev_env {
+        AuthorityWireRequest::Authenticated { proof, .. } => AuthorityWireRequest::Authenticated {
+            proof,
+            op: Box::new(valid_op),
+        },
+        _ => unreachable!(),
+    };
+    match raw_exchange(&wrong_review) {
+        AuthorityWireResponse::Error { code } => assert_eq!(code, "windowsAuthorityUnauthorized"),
+        other => panic!("expected wrong review unauthorized, got {other:?}"),
+    }
+    assert_eq!(receipt_calls.load(Ordering::SeqCst), 0);
+
+    // Valid proof executes ONCE; exact replay MUST fail with windowsAuthorityReplay!
+    match raw_exchange(&good_req) {
+        AuthorityWireResponse::ReceiptSent { delivered: true } => {}
+        other => panic!("expected ReceiptSent, got {other:?}"),
+    }
+    assert_eq!(receipt_calls.load(Ordering::SeqCst), 1);
+    match raw_exchange(&good_req) {
+        AuthorityWireResponse::Error { code } => assert_eq!(code, "windowsAuthorityReplay"),
+        other => panic!("expected replay rejection, got {other:?}"),
+    }
+    assert_eq!(receipt_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Real Win32 Job-owned supervision + unrelated process safety (R11/R12/R13)!
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let ping_exe = PathBuf::from(&system_root).join("System32\\PING.EXE");
+    let cmd_exe = PathBuf::from(&system_root).join("System32\\cmd.exe");
+    let mut unrelated = Command::new(&ping_exe)
+        .args(["127.0.0.1", "-n", "40"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn unrelated process");
+    let unrelated_pid = unrelated.id();
+
+    let mut auth_client =
+        AuthorityClient::new_authenticated(server.addr(), pub_key, Arc::clone(&client_key));
+
+    // RegisterShell with external/arbitrary PID MUST fail closed and leave unrelated process alive!
+    assert_eq!(
+        auth_client
+            .register_shell_supervision(
+                &review,
+                1,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "cmd",
+                now + 120,
+                Some(unrelated_pid),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .unwrap_err(),
+        "windowsSupervisionOwnershipRequired"
+    );
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "unrelated process must stay untouched after rejected RegisterShell"
+    );
+
+    // Spawn a real multi-process tree inside SupervisionManager (cmd -> ping child) and terminate via wire!
+    let tree_attempt = "11111111111111111111111111111111";
+    let tree_receipt = engine
+        .supervision()
+        .spawn_owned_process_for_test(
+            review.clone(),
+            1,
+            tree_attempt.into(),
+            "cmd".into(),
+            &cmd_exe,
+            &[
+                "/d".into(),
+                "/c".into(),
+                "PING.EXE 127.0.0.1 -n 40 >nul".into(),
+            ],
+            None,
+            None,
+            now + 120,
+            false,
+        )
+        .expect("spawn supervised process tree");
+    assert!(tree_receipt.supervised_pid.is_some());
+    thread::sleep(Duration::from_millis(200));
+
+    let terminated_receipt = auth_client
+        .terminate_shell_supervision(
+            &review,
+            1,
+            tree_attempt,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("terminate real supervised process tree");
+    assert!(terminated_receipt.terminated);
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "unrelated process must stay alive after supervised tree termination"
+    );
+
+    // Spawn a supervised process with injected termination failure -> NEVER signs terminated=true!
+    let fault_attempt = "22222222222222222222222222222222";
+    engine
+        .supervision()
+        .spawn_owned_process_for_test(
+            review.clone(),
+            1,
+            fault_attempt.into(),
+            "cmd".into(),
+            &ping_exe,
+            &["127.0.0.1".into(), "-n".into(), "40".into()],
+            None,
+            None,
+            now + 120,
+            true,
+        )
+        .expect("spawn fault-injected supervised process");
+    assert_eq!(
+        auth_client
+            .terminate_shell_supervision(
+                &review,
+                1,
+                fault_attempt,
+                Instant::now() + Duration::from_secs(3)
+            )
+            .unwrap_err(),
+        "windowsManagedTerminalCleanupIncomplete"
+    );
+    assert!(
+        engine
+            .supervision()
+            .entry_is_pending("rev-cf03-01", 1, fault_attempt),
+        "incomplete termination must keep owned handle in CleanupPending"
+    );
+    engine
+        .supervision()
+        .clear_test_fault("rev-cf03-01", 1, fault_attempt);
+    let recovered_receipt = auth_client
+        .terminate_shell_supervision(
+            &review,
+            1,
+            fault_attempt,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("retry termination after clearing fault");
+    assert!(recovered_receipt.terminated);
+
+    // Spawn real CMD + PowerShell 5.1 shells via authenticated wire, then revoke kills them cleanly!
+    let cmd_wire = auth_client
+        .spawn_supervised_shell(
+            &review,
+            1,
+            "33333333333333333333333333333333",
+            "cmd",
+            18500,
+            "http",
+            None,
+            now + 120,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("spawn supervised cmd over authenticated wire");
+    assert!(!cmd_wire.terminated);
+    assert!(cmd_wire.supervised_pid.is_some());
+
+    let ps_wire = auth_client
+        .spawn_supervised_shell(
+            &review,
+            1,
+            "44444444444444444444444444444444",
+            "powershell51",
+            18500,
+            "mixed",
+            None,
+            now + 120,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("spawn supervised powershell51 over authenticated wire");
+    assert!(!ps_wire.terminated);
+    assert!(ps_wire.supervised_pid.is_some());
+
+    engine
+        .revoke("rev-cf03-01")
+        .expect("revoke terminates all supervised shells");
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "unrelated process must still be alive after authority revoke"
+    );
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
 }

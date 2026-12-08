@@ -426,6 +426,20 @@ impl OwnedProcess {
         Self::spawn_in_job(exe.as_os_str(), &mut line, None, Some(environment.block()))
     }
 
+    /// Spawns a controlled executable directly inside a dedicated Win32 Job
+    /// Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), verifying `IsProcessInJob`
+    /// while suspended before the caller resumes execution (C-F03).
+    pub(in super::super) fn spawn_managed_process(
+        exe: &std::path::Path,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+        env_block: Option<&[u16]>,
+    ) -> io::Result<Self> {
+        let mut line =
+            ssh_command_line(std::iter::once(exe.as_os_str()).chain(args.iter().map(OsStr::new)))?;
+        Self::spawn_in_job(exe.as_os_str(), &mut line, cwd, env_block)
+    }
+
     pub(in super::super) fn pid(&self) -> Option<u32> {
         let child = self.child.as_ref()?;
         // SAFETY: the handle is uniquely owned by this OwnedProcess.

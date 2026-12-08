@@ -18,8 +18,9 @@
 
 use super::{
     authority::{
-        production_data_root, production_frozen_root, production_history_dir, unix_now,
-        AuthorityClient, EnrolledHost, EnrollmentLookup, EnrollmentStore,
+        load_verified_client_auth_key, production_data_root, production_frozen_root,
+        production_history_dir, unix_now, AuthorityClient, EnrolledHost, EnrollmentLookup,
+        EnrollmentStore,
     },
     handshake::{
         build_production_frozen_profile, verify_and_issue_host_identity,
@@ -58,6 +59,7 @@ use crate::features::{
         BridgeResult,
     },
 };
+use ring::signature::Ed25519KeyPair;
 use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -220,6 +222,7 @@ pub(in crate::features::remote_bridge) struct StagedWindowsSession {
     target_fingerprint: String,
     generation: u64,
     enrolled: EnrolledHost,
+    client_auth_key: Arc<Ed25519KeyPair>,
     history_dir: PathBuf,
     lifecycle: OwnedPolicyLifecycle,
     lease: OwnedRecord,
@@ -381,6 +384,7 @@ impl StagedWindowsSession {
             target_fingerprint: self.target_fingerprint,
             generation: self.generation,
             enrolled: self.enrolled,
+            client_auth_key: self.client_auth_key,
             history_dir: self.history_dir,
             lifecycle,
             frozen: Some(self.frozen),
@@ -418,6 +422,7 @@ pub(in crate::features::remote_bridge) struct WindowsSessionOwner {
     target_fingerprint: String,
     generation: u64,
     enrolled: EnrolledHost,
+    client_auth_key: Arc<Ed25519KeyPair>,
     history_dir: PathBuf,
     lifecycle: Arc<Mutex<OwnedPolicyLifecycle>>,
     frozen: Option<FrozenResources>,
@@ -651,8 +656,11 @@ impl WindowsSessionOwner {
             .config_path
             .clone();
 
-        let mut authority =
-            AuthorityClient::new(self.enrolled.status_endpoint, self.enrolled.issuer.key);
+        let mut authority = AuthorityClient::new_authenticated(
+            self.enrolled.status_endpoint,
+            self.enrolled.issuer.key,
+            Arc::clone(&self.client_auth_key),
+        );
         let supervision = authority.register_shell_supervision(
             &self.enrolled.review_scope(),
             self.generation,
@@ -699,8 +707,11 @@ impl WindowsSessionOwner {
         &mut self,
         deadline: Instant,
     ) -> bool {
-        let mut authority =
-            AuthorityClient::new(self.enrolled.status_endpoint, self.enrolled.issuer.key);
+        let mut authority = AuthorityClient::new_authenticated(
+            self.enrolled.status_endpoint,
+            self.enrolled.issuer.key,
+            Arc::clone(&self.client_auth_key),
+        );
         let (_, ok) = self.terminal.close(
             Some(&mut authority),
             &self.enrolled.review_scope(),
@@ -736,8 +747,11 @@ impl WindowsSessionOwner {
         self.revoker.revoke();
 
         // Step 3: Stop remote managed terminal first (independent of network lane).
-        let mut authority =
-            AuthorityClient::new(self.enrolled.status_endpoint, self.enrolled.issuer.key);
+        let mut authority = AuthorityClient::new_authenticated(
+            self.enrolled.status_endpoint,
+            self.enrolled.issuer.key,
+            Arc::clone(&self.client_auth_key),
+        );
         let (terminal_close, terminal_ok) = self.terminal.close(
             Some(&mut authority),
             &self.enrolled.review_scope(),
@@ -986,7 +1000,9 @@ where
         (storage, Enrollment::IndependentlyApproved)
     };
 
-    // 4. Request fresh signed Lease & challenge-bound Status from independent AuthorityClient.
+    // 4. Load verified client request-signing key & request fresh signed Lease
+    //    and challenge-bound Status from independent AuthorityClient (C-F03).
+    let client_auth_key = load_verified_client_auth_key(data_root, &enrolled.client_public_key)?;
     let scope = LeaseScope {
         review: enrolled.review_scope(),
         host: enrolled.host.clone(),
@@ -997,7 +1013,11 @@ where
         generation,
         remote_port,
     };
-    let mut authority = AuthorityClient::new(enrolled.status_endpoint, enrolled.issuer.key);
+    let mut authority = AuthorityClient::new_authenticated(
+        enrolled.status_endpoint,
+        enrolled.issuer.key,
+        Arc::clone(&client_auth_key),
+    );
     let lease = authority.request_lease(&scope, 300, Instant::now() + Duration::from_secs(10))?;
 
     let mut lifecycle = OwnedPolicyLifecycle::new(
@@ -1166,6 +1186,7 @@ where
     let expected_receipt = verification.expected_receipt();
     if let Err(code) = authority.send_forward_receipt(
         &enrolled.review_scope(),
+        generation,
         remote_port,
         &expected_receipt,
         Instant::now() + Duration::from_secs(5),
@@ -1253,6 +1274,7 @@ where
         target_fingerprint: bound.config_fingerprint().to_owned(),
         generation,
         enrolled,
+        client_auth_key,
         history_dir,
         lifecycle,
         lease,

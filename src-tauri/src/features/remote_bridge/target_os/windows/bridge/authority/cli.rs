@@ -1,9 +1,9 @@
 //! CLI entry point invoked by the standalone deployable
-//! `routespan-win-authority` binary (C-F02 + strict flag validation).
+//! `routespan-win-authority` binary (C-F01 + C-F02 + C-F03).
 
 use super::{
-    client::AdminClient,
-    policy::inspect_local_sshd_policy,
+    client::{init_client_auth_key, AdminClient},
+    policy::{inspect_local_sshd_policy_with_options, SshdInspectOptions},
     protocol::OwnerEnrollmentPayload,
     server::{AuthorityEngine, AuthorityServer},
     state::{write_external_atomic_file, OpenStateError},
@@ -25,11 +25,12 @@ const HELP_TEXT: &str = "\
 Usage: routespan-win-authority <command> [flags]
 
 Commands:
-  init-key     --state-dir <DIR>
-  inspect-sshd --account <USER> [--source-addr <IP>] [--ssh-port <PORT>] [--sshd-exe <PATH>] [--sshd-config <PATH>]
-  enroll       --state-dir <DIR> --input <JSON> --output <BUNDLE_JSON>
-  revoke       --state-dir <DIR> --review-id <ID>
-  serve        --state-dir <DIR> [--bind <IP:PORT>]
+  init-key        --state-dir <DIR>
+  init-client-key --data-dir <DIR>
+  inspect-sshd    --account <USER> [--source-addr <IP>] [--ssh-port <PORT>] [--sshd-exe <PATH>] [--sshd-config <PATH>]
+  enroll          --state-dir <DIR> --input <JSON> --output <BUNDLE_JSON>
+  revoke          --state-dir <DIR> --review-id <ID>
+  serve           --state-dir <DIR> [--bind <IP:PORT>]
   --help
 ";
 
@@ -80,6 +81,21 @@ pub fn run_authority_cli(args: &[String]) -> BridgeResult<()> {
             );
             Ok(())
         }
+        "init-client-key" => {
+            let flags = parse_flags(tail, &["--data-dir"])?;
+            let data_dir = PathBuf::from(flags.get("--data-dir").ok_or("missing --data-dir")?);
+            let pub_key = init_client_auth_key(&data_dir)?;
+            let pub_hex = hex::encode(pub_key);
+            let fp = hex::encode(Sha256::digest(pub_key));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "clientPublicKeyHex": pub_hex,
+                    "clientFingerprintSha256": fp,
+                })
+            );
+            Ok(())
+        }
         "inspect-sshd" => {
             let flags = parse_flags(
                 tail,
@@ -96,12 +112,20 @@ pub fn run_authority_cli(args: &[String]) -> BridgeResult<()> {
                 .get("--source-addr")
                 .map(String::as_str)
                 .unwrap_or("127.0.0.1");
-            let _ = (
-                flags.get("--ssh-port"),
-                flags.get("--sshd-exe"),
-                flags.get("--sshd-config"),
-            );
-            let inspection = inspect_local_sshd_policy(account, source_addr)?;
+            let ssh_port = match flags.get("--ssh-port") {
+                Some(raw) => raw.parse::<u16>().map_err(|_| "invalidPort")?,
+                None => 22,
+            };
+            let exe_override = flags.get("--sshd-exe").map(PathBuf::from);
+            let cfg_override = flags.get("--sshd-config").map(PathBuf::from);
+            let inspection = inspect_local_sshd_policy_with_options(SshdInspectOptions {
+                account,
+                source_addr,
+                ssh_port,
+                sshd_exe_override: exe_override.as_deref(),
+                sshd_config_override: cfg_override.as_deref(),
+                remote_port_range: None,
+            })?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&inspection).map_err(|_| "stateUnavailable")?

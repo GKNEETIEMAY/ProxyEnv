@@ -1,5 +1,6 @@
-//! Wire protocol types, signed record helpers, framing, and read-only
-//! out-of-band enrollment verification for the Windows owner authority.
+//! Wire protocol types (v2 authenticated scope), signed record helpers,
+//! bounded deadline framing, and read-only out-of-band enrollment verification
+//! for the Windows owner authority (C-F03).
 
 use super::super::safety::{
     local_files::PrivateDirectory,
@@ -9,20 +10,24 @@ use super::super::safety::{
     },
 };
 use crate::features::remote_bridge::{base64_bytes, ssh, BridgeResult};
-use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read, Write},
-    net::SocketAddr,
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const ENROLLMENT_DOMAIN: &[u8] = b"RouteSpan/windows-owner-enrollment/v1\0";
 pub const LISTENER_AUDIT_DOMAIN: &[u8] = b"RouteSpan/windows-listener-audit/v1\0";
 pub const SHELL_SUPERVISION_DOMAIN: &[u8] = b"RouteSpan/windows-shell-supervision/v1\0";
+pub const REQUEST_AUTH_DOMAIN: &[u8] = b"RouteSpan/windows-authority-request-auth/v2\0";
+pub const PROTOCOL_VERSION: u8 = 2;
+pub(super) const MAX_REQUEST_PROOF_TTL_SECS: u64 = 60;
+pub(super) const MAX_REQUEST_CLOCK_SKEW_SECS: u64 = 10;
 pub(super) const MAX_WIRE_BYTES: usize = 16 * 1024;
 const MAX_ENROLLMENT_FILE_BYTES: usize = 16 * 1024;
 const ED25519_BLOB_PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
@@ -82,6 +87,9 @@ pub struct OwnerEnrollmentPayload {
     pub host_key_sha256_hex: String,
     pub host_public_blob_hex: String,
     pub revoked_host_blobs_hex: Vec<String>,
+    /// Out-of-band pinned Ed25519 public key of the authorized RouteSpan client
+    /// required to authenticate all privileged authority wire requests (C-F03).
+    pub client_public_key_hex: String,
     pub gateway_ports: String,
     pub remote_port_min: u16,
     pub remote_port_max: u16,
@@ -126,6 +134,7 @@ pub struct EnrolledHost {
     pub host_key_sha256: [u8; 32],
     pub host_public_blob: Vec<u8>,
     pub revoked_host_blobs: Vec<Vec<u8>>,
+    pub client_public_key: [u8; 32],
     pub remote_port_min: u16,
     pub remote_port_max: u16,
     pub valid_from: u64,
@@ -218,6 +227,7 @@ impl EnrolledHost {
             return Err("windowsForwardPolicyDenied".into());
         }
         let host_key_sha256 = decode_hex_32(&payload.host_key_sha256_hex)?;
+        let client_public_key = decode_hex_32(&payload.client_public_key_hex)?;
         let host_public_blob = hex::decode(&payload.host_public_blob_hex).map_err(|_| "hostKey")?;
         if !host_public_blob.starts_with(ED25519_BLOB_PREFIX)
             || host_public_blob.len() != ED25519_BLOB_PREFIX.len() + 32
@@ -256,6 +266,7 @@ impl EnrolledHost {
             host_key_sha256,
             host_public_blob,
             revoked_host_blobs,
+            client_public_key,
             remote_port_min: payload.remote_port_min,
             remote_port_max: payload.remote_port_max,
             valid_from: payload.valid_from,
@@ -308,10 +319,6 @@ impl EnrollmentStore {
 
     pub fn open_at(root: PathBuf) -> Self {
         Self { root }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     fn load_trusted_issuers(&self) -> BridgeResult<Vec<[u8; 32]>> {
@@ -451,15 +458,40 @@ pub struct ShellSupervisionReceipt {
     pub terminated: bool,
 }
 
+/// Cryptographic client authentication proof binding every privileged wire
+/// request to the pinned client key, review scope, session generation, exact
+/// operation purpose, payload digest, expiry window, and single-use nonce (C-F03).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestAuthProof {
+    pub version: u8,
+    pub client_public_key_hex: String,
+    pub review: ReviewScope,
+    pub generation: u64,
+    pub purpose: String,
+    pub nonce_hex: String,
+    pub issued_unix: u64,
+    pub expires_unix: u64,
+    pub op_sha256_hex: String,
+    pub signature_hex: String,
+}
+
+#[derive(Serialize)]
+struct RequestAuthSigningView<'a> {
+    version: u8,
+    client_public_key_hex: &'a str,
+    review: &'a ReviewScope,
+    generation: u64,
+    purpose: &'a str,
+    nonce_hex: &'a str,
+    issued_unix: u64,
+    expires_unix: u64,
+    op_sha256_hex: &'a str,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
-pub enum AuthorityWireRequest {
-    Status {
-        review: ReviewScope,
-        issuer_key_hex: String,
-        challenge_hex: String,
-        lease_sha256_hex: String,
-    },
+pub enum PrivilegedWireOp {
     IssueLease {
         scope: LeaseScope,
         ttl_secs: u64,
@@ -472,8 +504,19 @@ pub enum AuthorityWireRequest {
     },
     SendReceipt {
         review: ReviewScope,
+        generation: u64,
         remote_port: u16,
         receipt_hex: String,
+    },
+    SpawnSupervisedShell {
+        review: ReviewScope,
+        generation: u64,
+        attempt_hex: String,
+        shell: String,
+        remote_port: u16,
+        protocol: String,
+        working_dir: Option<String>,
+        deadline_unix: u64,
     },
     RegisterShell {
         review: ReviewScope,
@@ -487,6 +530,159 @@ pub enum AuthorityWireRequest {
         review: ReviewScope,
         generation: u64,
         attempt_hex: String,
+    },
+}
+
+impl PrivilegedWireOp {
+    pub(super) fn purpose_tag(&self) -> &'static str {
+        match self {
+            Self::IssueLease { .. } => "issueLease",
+            Self::ListenerAudit { .. } => "listenerAudit",
+            Self::SendReceipt { .. } => "sendReceipt",
+            Self::SpawnSupervisedShell { .. } => "spawnSupervisedShell",
+            Self::RegisterShell { .. } => "registerShell",
+            Self::TerminateShell { .. } => "terminateShell",
+        }
+    }
+
+    pub(super) fn review(&self) -> &ReviewScope {
+        match self {
+            Self::IssueLease { scope, .. } => &scope.review,
+            Self::ListenerAudit { review, .. }
+            | Self::SendReceipt { review, .. }
+            | Self::SpawnSupervisedShell { review, .. }
+            | Self::RegisterShell { review, .. }
+            | Self::TerminateShell { review, .. } => review,
+        }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        match self {
+            Self::IssueLease { scope, .. } => scope.generation,
+            Self::ListenerAudit { generation, .. }
+            | Self::SendReceipt { generation, .. }
+            | Self::SpawnSupervisedShell { generation, .. }
+            | Self::RegisterShell { generation, .. }
+            | Self::TerminateShell { generation, .. } => *generation,
+        }
+    }
+}
+
+pub(in super::super) fn sign_privileged_request(
+    client_key: &Ed25519KeyPair,
+    op: PrivilegedWireOp,
+    now_unix: u64,
+) -> BridgeResult<AuthorityWireRequest> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| "stateUnavailable")?;
+    let nonce_hex = hex::encode(nonce);
+    let client_public_key_hex = hex::encode(client_key.public_key().as_ref());
+    let op_bytes = serde_json::to_vec(&op).map_err(|_| "stateUnavailable")?;
+    let op_sha256_hex = hex::encode(Sha256::digest(&op_bytes));
+    let purpose = op.purpose_tag().to_owned();
+    let review = op.review().clone();
+    let generation = op.generation();
+    let expires_unix = now_unix.saturating_add(30);
+    let signing_view = RequestAuthSigningView {
+        version: PROTOCOL_VERSION,
+        client_public_key_hex: &client_public_key_hex,
+        review: &review,
+        generation,
+        purpose: &purpose,
+        nonce_hex: &nonce_hex,
+        issued_unix: now_unix,
+        expires_unix,
+        op_sha256_hex: &op_sha256_hex,
+    };
+    let canonical = serde_json::to_vec(&signing_view).map_err(|_| "stateUnavailable")?;
+    let msg = [REQUEST_AUTH_DOMAIN, canonical.as_slice()].concat();
+    let signature_hex = hex::encode(client_key.sign(&msg).as_ref());
+    Ok(AuthorityWireRequest::Authenticated {
+        proof: RequestAuthProof {
+            version: PROTOCOL_VERSION,
+            client_public_key_hex,
+            review,
+            generation,
+            purpose,
+            nonce_hex,
+            issued_unix: now_unix,
+            expires_unix,
+            op_sha256_hex,
+            signature_hex,
+        },
+        op: Box::new(op),
+    })
+}
+
+pub(super) fn verify_privileged_proof(
+    proof: &RequestAuthProof,
+    op: &PrivilegedWireOp,
+    expected_client_key: &[u8; 32],
+    now_unix: u64,
+) -> BridgeResult<()> {
+    if proof.version != PROTOCOL_VERSION
+        || proof.nonce_hex.len() != 32
+        || !proof.nonce_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || proof.purpose != op.purpose_tag()
+        || proof.review != *op.review()
+        || proof.generation != op.generation()
+    {
+        return Err("windowsAuthorityUnauthorized".into());
+    }
+    if proof.expires_unix <= proof.issued_unix
+        || proof.expires_unix - proof.issued_unix > MAX_REQUEST_PROOF_TTL_SECS
+        || now_unix > proof.expires_unix
+        || proof.issued_unix > now_unix.saturating_add(MAX_REQUEST_CLOCK_SKEW_SECS)
+    {
+        return Err("windowsAuthorityUnauthorized".into());
+    }
+    let presented_key =
+        decode_hex_32(&proof.client_public_key_hex).map_err(|_| "windowsAuthorityUnauthorized")?;
+    if presented_key != *expected_client_key {
+        return Err("windowsAuthorityUnauthorized".into());
+    }
+    let op_bytes = serde_json::to_vec(op).map_err(|_| "windowsAuthorityUnauthorized")?;
+    let expected_op_sha = hex::encode(Sha256::digest(&op_bytes));
+    if !proof.op_sha256_hex.eq_ignore_ascii_case(&expected_op_sha) {
+        return Err("windowsAuthorityUnauthorized".into());
+    }
+    let sig_bytes =
+        hex::decode(&proof.signature_hex).map_err(|_| "windowsAuthorityUnauthorized")?;
+    if sig_bytes.len() != 64 {
+        return Err("windowsAuthorityUnauthorized".into());
+    }
+    let signing_view = RequestAuthSigningView {
+        version: proof.version,
+        client_public_key_hex: &proof.client_public_key_hex,
+        review: &proof.review,
+        generation: proof.generation,
+        purpose: &proof.purpose,
+        nonce_hex: &proof.nonce_hex,
+        issued_unix: proof.issued_unix,
+        expires_unix: proof.expires_unix,
+        op_sha256_hex: &proof.op_sha256_hex,
+    };
+    let canonical =
+        serde_json::to_vec(&signing_view).map_err(|_| "windowsAuthorityUnauthorized")?;
+    let msg = [REQUEST_AUTH_DOMAIN, canonical.as_slice()].concat();
+    UnparsedPublicKey::new(&ED25519, expected_client_key)
+        .verify(&msg, &sig_bytes)
+        .map_err(|_| "windowsAuthorityUnauthorized".into())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum AuthorityWireRequest {
+    Status {
+        version: u8,
+        review: ReviewScope,
+        issuer_key_hex: String,
+        challenge_hex: String,
+        lease_sha256_hex: String,
+    },
+    Authenticated {
+        proof: RequestAuthProof,
+        op: Box<PrivilegedWireOp>,
     },
 }
 
@@ -545,32 +741,17 @@ pub(super) fn write_frame<W: Write>(stream: &mut W, bytes: &[u8]) -> io::Result<
     stream.flush()
 }
 
-pub(super) fn read_frame<R: Read>(stream: &mut R) -> io::Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_WIRE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid wire frame length",
-        ));
-    }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
-    Ok(payload)
-}
-
 /// Reads a bounded wire frame enforcing a strict total absolute deadline across
 /// all chunks (prevents slow-loris connections from pinning worker slots).
 pub(super) fn read_frame_deadline(
-    stream: &mut std::net::TcpStream,
-    deadline: std::time::Instant,
+    stream: &mut TcpStream,
+    deadline: Instant,
 ) -> io::Result<Vec<u8>> {
-    let read_exact_until = |stream: &mut std::net::TcpStream, buf: &mut [u8]| -> io::Result<()> {
+    let read_exact_until = |stream: &mut TcpStream, buf: &mut [u8]| -> io::Result<()> {
         let mut offset = 0;
         while offset < buf.len() {
             let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
+                .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "frame deadline"))?;
             stream.set_read_timeout(Some(remaining))?;

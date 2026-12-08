@@ -1,30 +1,35 @@
-//! Deployable single-device owner authority engine, exclusive state ownership,
-//! owner-only local admin IPC, and bounded TCP wire server.
+//! Deployable single-device owner authority engine, real OS policy drift
+//! enforcement, authenticated request dispatch, real Win32 Job supervision,
+//! owner-only local admin IPC, and bounded TCP wire server (C-F01–C-F04).
 
-use super::super::safety::{
-    policy::{
-        lifecycle::{FreshnessProof, StatusResponse, FRESHNESS_DOMAIN},
-        Lease, ReviewScope, Status, LEASE_DOMAIN, MAX_LEASE_SECONDS, MAX_STATUS_SECONDS,
-        STATUS_DOMAIN,
+use super::super::{
+    remote_terminal::RemoteWindowsShell,
+    safety::{
+        policy::{
+            lifecycle::{FreshnessProof, StatusResponse, FRESHNESS_DOMAIN},
+            Lease, ReviewScope, Status, LEASE_DOMAIN, MAX_LEASE_SECONDS, MAX_STATUS_SECONDS,
+            STATUS_DOMAIN,
+        },
+        ListenerReport,
     },
-    ListenerReport,
 };
 #[cfg(windows)]
-use super::policy::enumerate_local_loopback_listeners;
+use super::policy::{enumerate_local_loopback_listeners, verify_production_sshd_policy_drift};
 use super::{
     protocol::{
-        decode_hex_32, read_frame_deadline, sign_record, unix_now, write_frame, AdminWireRequest,
-        AdminWireResponse, AuthorityWireRequest, AuthorityWireResponse, EnrolledHost,
-        OwnerEnrollmentPayload, ShellSupervisionReceipt, SignedEnrollmentBundle, ENROLLMENT_DOMAIN,
-        LISTENER_AUDIT_DOMAIN, SHELL_SUPERVISION_DOMAIN,
+        decode_hex_32, read_frame_deadline, sign_record, unix_now, verify_privileged_proof,
+        write_frame, AdminWireRequest, AdminWireResponse, AuthorityWireRequest,
+        AuthorityWireResponse, EnrolledHost, OwnerEnrollmentPayload, PrivilegedWireOp,
+        SignedEnrollmentBundle, ENROLLMENT_DOMAIN, LISTENER_AUDIT_DOMAIN, PROTOCOL_VERSION,
+        SHELL_SUPERVISION_DOMAIN,
     },
     state::{
         constant_time_eq, AdminEndpointDescriptor, AuthorityPersistentState, AuthorityReviewRecord,
         AuthorityStateStore, OpenStateError,
     },
-    supervision::ActiveSupervision,
+    supervision::{SupervisionManager, TerminationOutcome},
 };
-use crate::features::remote_bridge::BridgeResult;
+use crate::features::{proxy::ProxyProtocol, remote_bridge::BridgeResult};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use std::{
@@ -42,13 +47,15 @@ use std::{
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const CONNECTION_IO_BUDGET: Duration = Duration::from_secs(5);
+const POLICY_CACHE_TTL: Duration = Duration::from_secs(3);
+const MAX_REPLAY_NONCES: usize = 4096;
+const REVOKE_TERMINATION_BUDGET: Duration = Duration::from_secs(3);
 
 pub type ListenerAuditProvider =
     Arc<dyn Fn(&ReviewScope, String, u64, u16) -> BridgeResult<ListenerReport> + Send + Sync>;
 pub type ReceiptSender = Arc<dyn Fn(u16, &[u8]) -> BridgeResult<()> + Send + Sync>;
 pub type PolicyDriftVerifier =
     Arc<dyn Fn(&OwnerEnrollmentPayload) -> BridgeResult<()> + Send + Sync>;
-pub type CutoffHook = Arc<dyn Fn(&ReviewScope, Option<u32>) + Send + Sync>;
 
 pub(super) struct RevokeOutcome {
     pub sequence: u64,
@@ -56,19 +63,51 @@ pub(super) struct RevokeOutcome {
     pub termination_outcome: String,
 }
 
+#[derive(Default)]
+struct ReplayCache {
+    seen: HashMap<(String, String), u64>,
+}
+
+impl ReplayCache {
+    fn check_and_record(
+        &mut self,
+        review_id: &str,
+        nonce_hex: &str,
+        expires_unix: u64,
+        now: u64,
+    ) -> BridgeResult<()> {
+        self.seen.retain(|_, exp| *exp >= now);
+        let key = (review_id.to_owned(), nonce_hex.to_owned());
+        if self.seen.contains_key(&key) {
+            return Err("windowsAuthorityReplay".into());
+        }
+        if self.seen.len() >= MAX_REPLAY_NONCES {
+            return Err("windowsAuthorityBusy".into());
+        }
+        self.seen.insert(key, expires_unix);
+        Ok(())
+    }
+}
+
 pub struct AuthorityEngine {
     state_store: Mutex<AuthorityStateStore>,
     key_pair: Ed25519KeyPair,
     public_key: [u8; 32],
     state: Mutex<AuthorityPersistentState>,
-    supervisions: Mutex<HashMap<(String, u64, String), ActiveSupervision>>,
+    supervision: SupervisionManager,
+    replay_cache: Mutex<ReplayCache>,
+    policy_cache: Mutex<HashMap<String, Instant>>,
     listener_provider: ListenerAuditProvider,
     receipt_sender: ReceiptSender,
     policy_drift_verifier: PolicyDriftVerifier,
-    cutoff_hook: CutoffHook,
+    #[cfg(test)]
+    uses_custom_policy_verifier: bool,
 }
 
 impl AuthorityEngine {
+    /// Production constructor: creates a new protected state directory and
+    /// binds REAL Windows OS `sshd` policy drift enforcement and REAL Win32
+    /// Job-owned process supervision (ZERO empty/no-op callbacks, C-F01).
     pub fn init_new(state_dir: PathBuf) -> BridgeResult<(Self, [u8; 32])> {
         let rng = ring::rand::SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "stateUnavailable")?;
@@ -96,6 +135,9 @@ impl AuthorityEngine {
         Ok(Self::from_parts(state_store, key_pair, public_key, state))
     }
 
+    /// Production constructor: opens an existing protected state directory
+    /// with exclusive lock, REAL Windows OS `sshd` policy drift enforcement,
+    /// and REAL Win32 Job-owned process supervision (C-F01 + C-F02 + C-F04).
     pub fn open(state_dir: PathBuf) -> BridgeResult<Self> {
         Self::try_open_exclusive(state_dir).map_err(OpenStateError::into_code)
     }
@@ -130,27 +172,45 @@ impl AuthorityEngine {
                 .map_err(|_| "windowsForwardReceiptInvalid")?;
             Ok(())
         });
-        let policy_drift_verifier: PolicyDriftVerifier = Arc::new(|_enrollment| Ok(()));
-        let cutoff_hook: CutoffHook = Arc::new(|_review, _pid| {});
+        // C-F01: Production ALWAYS uses real OS `sshd` service/binary/config
+        // drift inspection (never `Ok(())`). Fails closed on missing sshd,
+        // insufficient privileges, stopped service, or drifted effective policy.
+        let policy_drift_verifier: PolicyDriftVerifier = Arc::new(|enrollment| {
+            #[cfg(windows)]
+            {
+                verify_production_sshd_policy_drift(enrollment)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = enrollment;
+                Err("targetUnsupported".into())
+            }
+        });
         Self {
             state_store: Mutex::new(state_store),
             key_pair,
             public_key,
             state: Mutex::new(state),
-            supervisions: Mutex::new(HashMap::new()),
+            supervision: SupervisionManager::new(),
+            replay_cache: Mutex::new(ReplayCache::default()),
+            policy_cache: Mutex::new(HashMap::new()),
             listener_provider,
             receipt_sender,
             policy_drift_verifier,
-            cutoff_hook,
+            #[cfg(test)]
+            uses_custom_policy_verifier: false,
         }
     }
 
-    pub fn with_hooks(
+    /// Test-only hook injector strictly gated behind `#[cfg(test)]` so
+    /// production binaries (`routespan-win-authority` and `proxyenv`) can NEVER
+    /// substitute empty or mock callbacks (C-F01).
+    #[cfg(test)]
+    pub fn with_test_hooks(
         mut self,
         listener_provider: Option<ListenerAuditProvider>,
         receipt_sender: Option<ReceiptSender>,
         policy_drift_verifier: Option<PolicyDriftVerifier>,
-        cutoff_hook: Option<CutoffHook>,
     ) -> Self {
         if let Some(provider) = listener_provider {
             self.listener_provider = provider;
@@ -160,9 +220,7 @@ impl AuthorityEngine {
         }
         if let Some(verifier) = policy_drift_verifier {
             self.policy_drift_verifier = verifier;
-        }
-        if let Some(hook) = cutoff_hook {
-            self.cutoff_hook = hook;
+            self.uses_custom_policy_verifier = true;
         }
         self
     }
@@ -176,8 +234,61 @@ impl AuthorityEngine {
         f(guard.private_directory())
     }
 
+    #[cfg(test)]
+    pub(in super::super) fn supervision(&self) -> &SupervisionManager {
+        &self.supervision
+    }
+
     pub fn public_key(&self) -> [u8; 32] {
         self.public_key
+    }
+
+    /// Checks policy drift OUTSIDE the `state` mutex with a short bounded cache
+    /// (`POLICY_CACHE_TTL`). Any drift error clears the cache entry and
+    /// immediately cuts off supervised processes for that review.
+    fn check_policy_drift(&self, enrollment: &OwnerEnrollmentPayload) -> BridgeResult<()> {
+        let cache_key = format!(
+            "{}:{}:{}",
+            enrollment.review_id, enrollment.revision, enrollment.deployment
+        );
+        #[cfg(test)]
+        let use_cache = !self.uses_custom_policy_verifier;
+        #[cfg(not(test))]
+        let use_cache = true;
+        if use_cache {
+            if let Ok(cache) = self.policy_cache.lock() {
+                if cache
+                    .get(&cache_key)
+                    .is_some_and(|checked_at| checked_at.elapsed() < POLICY_CACHE_TTL)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        match (self.policy_drift_verifier)(enrollment) {
+            Ok(()) => {
+                if use_cache {
+                    if let Ok(mut cache) = self.policy_cache.lock() {
+                        cache.insert(cache_key, Instant::now());
+                    }
+                }
+                Ok(())
+            }
+            Err(code) => {
+                if let Ok(mut cache) = self.policy_cache.lock() {
+                    cache.remove(&cache_key);
+                }
+                let scope = ReviewScope {
+                    review: enrollment.review_id.clone(),
+                    revision: enrollment.revision,
+                    deployment: enrollment.deployment,
+                };
+                let _ = self
+                    .supervision
+                    .terminate_all_for_review(&scope, Instant::now() + REVOKE_TERMINATION_BUDGET);
+                Err(code)
+            }
+        }
     }
 
     pub fn enroll(&self, payload: OwnerEnrollmentPayload) -> BridgeResult<SignedEnrollmentBundle> {
@@ -202,8 +313,6 @@ impl AuthorityEngine {
             sequence: 1,
             revoked: false,
         });
-        // Persist atomically BEFORE updating in-memory state so disk failure
-        // never diverges live memory from durable state.
         self.state_store
             .lock()
             .map_err(|_| "stateUnavailable")?
@@ -234,7 +343,6 @@ impl AuthorityEngine {
                 deployment: entry.enrollment.deployment,
             };
             let seq = entry.sequence;
-            // Atomic replacement happens BEFORE committing in-memory state.
             self.state_store
                 .lock()
                 .map_err(|_| "stateUnavailable")?
@@ -242,45 +350,21 @@ impl AuthorityEngine {
             *state = next;
             (scope, seq)
         };
-        self.terminate_all_for_review(&scope);
+        if let Ok(mut cache) = self.policy_cache.lock() {
+            cache.clear();
+        }
+        let outcome = self
+            .supervision
+            .terminate_all_for_review(&scope, Instant::now() + REVOKE_TERMINATION_BUDGET);
         Ok(RevokeOutcome {
             sequence,
             persisted: true,
-            termination_outcome: "terminated".into(),
+            termination_outcome: outcome.status_label().into(),
         })
     }
 
-    fn terminate_all_for_review(&self, review: &ReviewScope) {
-        let mut pids = Vec::new();
-        if let Ok(mut map) = self.supervisions.lock() {
-            for item in map.values_mut() {
-                if item.review == *review && !item.terminated {
-                    item.terminated = true;
-                    pids.push(item.pid);
-                }
-            }
-        }
-        for pid in pids {
-            (self.cutoff_hook)(review, pid);
-        }
-        (self.cutoff_hook)(review, None);
-    }
-
     pub fn sweep_expired_deadlines(&self, now_unix: u64) -> usize {
-        let mut expired = Vec::new();
-        if let Ok(mut map) = self.supervisions.lock() {
-            for item in map.values_mut() {
-                if !item.terminated && now_unix >= item.deadline_unix {
-                    item.terminated = true;
-                    expired.push((item.review.clone(), item.pid));
-                }
-            }
-        }
-        let count = expired.len();
-        for (review, pid) in expired {
-            (self.cutoff_hook)(&review, pid);
-        }
-        count
+        self.supervision.sweep_expired_deadlines(now_unix)
     }
 
     pub fn handle_request(&self, request: AuthorityWireRequest) -> AuthorityWireResponse {
@@ -358,22 +442,34 @@ impl AuthorityEngine {
         self.sweep_expired_deadlines(now);
         match request {
             AuthorityWireRequest::Status {
+                version,
                 review,
                 issuer_key_hex,
                 challenge_hex,
                 lease_sha256_hex,
             } => {
+                if version != PROTOCOL_VERSION {
+                    return Err("windowsAuthorityProtocolMismatch".into());
+                }
                 if decode_hex_32(&issuer_key_hex)? != self.public_key {
                     return Err("windowsForwardPolicyDenied".into());
                 }
                 let challenge = decode_hex_32(&challenge_hex)?;
                 let lease_sha256 = decode_hex_32(&lease_sha256_hex)?;
+                let (enrollment, initial_revoked) = {
+                    let state = self.state.lock().map_err(|_| "stateUnavailable")?;
+                    let entry = Self::find_review(&state, &review)?;
+                    (entry.enrollment.clone(), entry.revoked)
+                };
+                // Check policy drift OUTSIDE the state mutex!
+                if !initial_revoked {
+                    self.check_policy_drift(&enrollment)?;
+                }
+                // Re-read authoritative state AFTER drift check so concurrent
+                // revocation linearizes strictly ahead of status signing.
                 let (sequence, revoked, expires) = {
                     let state = self.state.lock().map_err(|_| "stateUnavailable")?;
                     let entry = Self::find_review(&state, &review)?;
-                    if !entry.revoked {
-                        (self.policy_drift_verifier)(&entry.enrollment)?;
-                    }
                     let expires = now
                         .saturating_add(MAX_STATUS_SECONDS)
                         .min(entry.enrollment.expires_at);
@@ -401,19 +497,48 @@ impl AuthorityEngine {
                     proof: proof_record,
                 }))
             }
-            AuthorityWireRequest::IssueLease { scope, ttl_secs } => {
-                // Capture snapshot before drift check, then re-verify sequence and
-                // non-revoked status under state mutex before signing so concurrent
-                // revocation linearizes strictly ahead of lease issuance (C-F02).
-                let enrollment = {
+            AuthorityWireRequest::Authenticated { proof, op } => {
+                // Step 1: Authorize caller identity, review scope, generation,
+                // purpose, payload digest, expiry window, and anti-replay nonce
+                // BEFORE performing ANY side effect (C-F03).
+                let op_review = op.review().clone();
+                let (enrollment, revoked) = {
                     let state = self.state.lock().map_err(|_| "stateUnavailable")?;
-                    let entry = Self::find_review(&state, &scope.review)?;
-                    if entry.revoked {
-                        return Err("windowsForwardPolicyRevoked".into());
-                    }
-                    entry.enrollment.clone()
+                    let entry = Self::find_review(&state, &op_review)?;
+                    (entry.enrollment.clone(), entry.revoked)
                 };
-                (self.policy_drift_verifier)(&enrollment)?;
+                let expected_client_key = decode_hex_32(&enrollment.client_public_key_hex)
+                    .map_err(|_| "windowsAuthorityUnauthorized")?;
+                verify_privileged_proof(&proof, &op, &expected_client_key, now)?;
+                self.replay_cache
+                    .lock()
+                    .map_err(|_| "stateUnavailable")?
+                    .check_and_record(
+                        &op_review.review,
+                        &proof.nonce_hex,
+                        proof.expires_unix,
+                        now,
+                    )?;
+
+                // Step 2: Execute verified privileged operation.
+                self.dispatch_privileged(*op, enrollment, revoked, now)
+            }
+        }
+    }
+
+    fn dispatch_privileged(
+        &self,
+        op: PrivilegedWireOp,
+        enrollment: OwnerEnrollmentPayload,
+        revoked: bool,
+        now: u64,
+    ) -> BridgeResult<AuthorityWireResponse> {
+        match op {
+            PrivilegedWireOp::IssueLease { scope, ttl_secs } => {
+                if revoked {
+                    return Err("windowsForwardPolicyRevoked".into());
+                }
+                self.check_policy_drift(&enrollment)?;
                 let expected_key = decode_hex_32(&enrollment.host_key_sha256_hex)?;
                 if !enrollment.host.eq_ignore_ascii_case(&scope.host)
                     || !enrollment.account.eq_ignore_ascii_case(&scope.account)
@@ -430,6 +555,7 @@ impl AuthorityEngine {
                 if expires <= now {
                     return Err("windowsForwardPolicyDenied".into());
                 }
+                // Linearize final revocation + sequence check under state mutex.
                 let state = self.state.lock().map_err(|_| "stateUnavailable")?;
                 let entry = Self::find_review(&state, &scope.review)?;
                 if entry.revoked {
@@ -446,45 +572,38 @@ impl AuthorityEngine {
                 let record = sign_record(&self.key_pair, LEASE_DOMAIN, &lease)?;
                 Ok(AuthorityWireResponse::Lease(record))
             }
-            AuthorityWireRequest::ListenerAudit {
+            PrivilegedWireOp::ListenerAudit {
                 review,
                 nonce_hex,
                 generation,
                 port,
             } => {
-                let enrollment = {
-                    let state = self.state.lock().map_err(|_| "stateUnavailable")?;
-                    let entry = Self::find_review(&state, &review)?;
-                    if entry.revoked {
-                        return Err("windowsForwardPolicyRevoked".into());
-                    }
-                    entry.enrollment.clone()
-                };
+                if revoked {
+                    return Err("windowsForwardPolicyRevoked".into());
+                }
                 if port < enrollment.remote_port_min || port > enrollment.remote_port_max {
                     return Err("invalidPort".into());
                 }
+                self.check_policy_drift(&enrollment)?;
                 let report = (self.listener_provider)(&review, nonce_hex, generation, port)?;
                 let record = sign_record(&self.key_pair, LISTENER_AUDIT_DOMAIN, &report)?;
                 Ok(AuthorityWireResponse::ListenerAudit(record))
             }
-            AuthorityWireRequest::SendReceipt {
-                review,
+            PrivilegedWireOp::SendReceipt {
+                review: _,
+                generation: _,
                 remote_port,
                 receipt_hex,
             } => {
-                let enrollment = {
-                    let state = self.state.lock().map_err(|_| "stateUnavailable")?;
-                    let entry = Self::find_review(&state, &review)?;
-                    if entry.revoked {
-                        return Err("windowsForwardPolicyRevoked".into());
-                    }
-                    entry.enrollment.clone()
-                };
+                if revoked {
+                    return Err("windowsForwardPolicyRevoked".into());
+                }
                 if remote_port < enrollment.remote_port_min
                     || remote_port > enrollment.remote_port_max
                 {
                     return Err("invalidPort".into());
                 }
+                self.check_policy_drift(&enrollment)?;
                 let receipt =
                     hex::decode(&receipt_hex).map_err(|_| "windowsForwardReceiptInvalid")?;
                 if receipt.is_empty() || receipt.len() > 256 {
@@ -493,84 +612,78 @@ impl AuthorityEngine {
                 (self.receipt_sender)(remote_port, &receipt)?;
                 Ok(AuthorityWireResponse::ReceiptSent { delivered: true })
             }
-            AuthorityWireRequest::RegisterShell {
+            PrivilegedWireOp::RegisterShell { .. } => {
+                // C-F03: Never accept arbitrary caller-supplied PIDs or unowned
+                // external shell claims to fabricate a ShellSupervisionReceipt!
+                Err("windowsSupervisionOwnershipRequired".into())
+            }
+            PrivilegedWireOp::SpawnSupervisedShell {
                 review,
                 generation,
                 attempt_hex,
                 shell,
+                remote_port,
+                protocol,
+                working_dir,
                 deadline_unix,
-                pid,
             } => {
-                let enrollment = {
-                    let state = self.state.lock().map_err(|_| "stateUnavailable")?;
-                    let entry = Self::find_review(&state, &review)?;
-                    if entry.revoked {
-                        return Err("windowsForwardPolicyRevoked".into());
-                    }
-                    entry.enrollment.clone()
-                };
+                if revoked {
+                    return Err("windowsForwardPolicyRevoked".into());
+                }
+                if remote_port < enrollment.remote_port_min
+                    || remote_port > enrollment.remote_port_max
+                {
+                    return Err("invalidPort".into());
+                }
+                self.check_policy_drift(&enrollment)?;
                 let capped_deadline = deadline_unix
                     .min(enrollment.expires_at)
                     .min(now.saturating_add(MAX_LEASE_SECONDS));
                 if capped_deadline <= now {
                     return Err("windowsForwardPolicyDenied".into());
                 }
-                let key = (review.review.clone(), generation, attempt_hex.clone());
-                self.supervisions
-                    .lock()
-                    .map_err(|_| "stateUnavailable")?
-                    .insert(
-                        key,
-                        ActiveSupervision {
-                            review: review.clone(),
-                            generation,
-                            attempt_hex: attempt_hex.clone(),
-                            shell: shell.clone(),
-                            deadline_unix: capped_deadline,
-                            pid,
-                            terminated: false,
-                        },
-                    );
-                let receipt = ShellSupervisionReceipt {
-                    version: 1,
+                let parsed_shell =
+                    RemoteWindowsShell::parse(&shell).ok_or("windowsTerminalShellUnsupported")?;
+                let parsed_protocol = match protocol.to_ascii_lowercase().as_str() {
+                    "http" => ProxyProtocol::Http,
+                    "socks5" => ProxyProtocol::Socks5,
+                    "mixed" => ProxyProtocol::Mixed,
+                    _ => return Err("invalidRequest".into()),
+                };
+                let receipt = self.supervision.spawn_owned_shell(
                     review,
                     generation,
                     attempt_hex,
-                    shell,
-                    deadline_unix: capped_deadline,
-                    supervised_pid: pid,
-                    terminated: false,
-                };
+                    parsed_shell,
+                    remote_port,
+                    parsed_protocol,
+                    working_dir.as_deref(),
+                    capped_deadline,
+                )?;
                 let record = sign_record(&self.key_pair, SHELL_SUPERVISION_DOMAIN, &receipt)?;
                 Ok(AuthorityWireResponse::ShellSupervision(record))
             }
-            AuthorityWireRequest::TerminateShell {
+            PrivilegedWireOp::TerminateShell {
                 review,
                 generation,
                 attempt_hex,
             } => {
-                let key = (review.review.clone(), generation, attempt_hex.clone());
-                let (shell, pid, deadline_unix) = {
-                    let mut map = self.supervisions.lock().map_err(|_| "stateUnavailable")?;
-                    let item = map
-                        .get_mut(&key)
-                        .ok_or("windowsManagedTerminalCleanupIncomplete")?;
-                    item.terminated = true;
-                    (item.shell.clone(), item.pid, item.deadline_unix)
-                };
-                (self.cutoff_hook)(&review, pid);
-                let receipt = ShellSupervisionReceipt {
-                    version: 1,
-                    review,
+                // C-F03: Execute real Job termination FIRST and ONLY sign
+                // `terminated: true` after verified `process_exited && job_empty`.
+                let (receipt_opt, outcome) = self.supervision.terminate_attempt(
+                    &review,
                     generation,
-                    attempt_hex,
-                    shell,
-                    deadline_unix,
-                    supervised_pid: pid,
-                    terminated: true,
-                };
-                let record = sign_record(&self.key_pair, SHELL_SUPERVISION_DOMAIN, &receipt)?;
-                Ok(AuthorityWireResponse::ShellSupervision(record))
+                    &attempt_hex,
+                    Instant::now() + REVOKE_TERMINATION_BUDGET,
+                )?;
+                match (receipt_opt, outcome) {
+                    (Some(receipt), TerminationOutcome::Terminated { .. }) => {
+                        let record =
+                            sign_record(&self.key_pair, SHELL_SUPERVISION_DOMAIN, &receipt)?;
+                        Ok(AuthorityWireResponse::ShellSupervision(record))
+                    }
+                    _ => Err("windowsManagedTerminalCleanupIncomplete".into()),
+                }
             }
         }
     }
@@ -630,8 +743,6 @@ impl AuthorityServer {
             .set_nonblocking(true)
             .map_err(|_| "windowsAuthorityUnavailable")?;
 
-        // Owner-only loopback admin IPC channel authenticated by a per-instance
-        // 32-byte random token persisted inside the authority's `PrivateDirectory`.
         let admin_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .map_err(|_| "windowsAuthorityUnavailable")?;
         let admin_addr = admin_listener
@@ -791,10 +902,6 @@ impl AuthorityServer {
         self.addr
     }
 
-    pub fn engine(&self) -> &Arc<AuthorityEngine> {
-        &self.engine
-    }
-
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.accept_thread.take() {
@@ -811,6 +918,9 @@ impl AuthorityServer {
                 let _ = handle.join();
             }
         }
+        self.engine
+            .supervision
+            .terminate_all_on_shutdown(Instant::now() + REVOKE_TERMINATION_BUDGET);
         #[cfg(windows)]
         if let Ok(store) = self.engine.state_store.lock() {
             store.clear_admin_endpoint();
