@@ -17,7 +17,6 @@ import { connectionNameLimit, destinationInputValid, displayNameInputValid, iden
 import { applyTargetCopies, readTargetCopies, writeTargetCopies } from "../target-copies";
 import { useRemoteInteractiveAuth } from "../composables/useRemoteInteractiveAuth";
 import { useRemoteConnectionFlow } from "../composables/useRemoteConnectionFlow";
-import { useRemoteTargetPlatform } from "../composables/useRemoteTargetPlatform";
 import { useRemoteSkills } from "../composables/useRemoteSkills";
 import RemoteTargetGroups from "./RemoteTargetGroups.vue";
 import RemoteEmptyMascot from "./RemoteEmptyMascot.vue";
@@ -163,22 +162,18 @@ const connectionSaveErrorText = computed(() => connectionSaveError.value ? bridg
 type ConnectionField = "displayName" | "destination" | "port" | "identityFile";
 const connectionTouched = ref<Record<ConnectionField, boolean>>({ displayName: false, destination: false, port: false, identityFile: false });
 const selectedTarget = computed(() => targets.value.find((target) => target.id === targetId.value));
-const {
-  platform: selectedPlatform, windowsBridge, checkPlatform, acceptLoginProbe, cancelProbe,
-  pending: platformPending, probeError,
-} = useRemoteTargetPlatform(selectedTarget, () => props.summary, remoteBackend.probeTargetPlatform, remoteBackend.cancelProbe);
-async function probeWithAuth() {
-  if (busy.value || platformPending.value || !needsInteractiveSshAuth(bridgeErrorCode(probeError.value))) return;
-  busy.value = true;
-  try {
-    await beginInteractiveAuth("probePlatform");
-  } catch {
-    busy.value = false;
-  }
-}
+const currentTargetSummary = computed(() => (
+  selectedTarget.value && props.summary.target?.id === selectedTarget.value.id ? props.summary : undefined
+));
+const selectedPlatform = computed(() => {
+  if (!selectedTarget.value?.available) return "unsupported" as const;
+  return currentTargetSummary.value?.targetPlatform ?? "unknown";
+});
+const windowsBridge = computed(() => (
+  selectedPlatform.value === "windows" ? currentTargetSummary.value?.windowsBridge : undefined
+));
 const windowsApproved = computed(() => selectedPlatform.value === "windows" && windowsBridge.value?.approvalState === "approved");
 const platformBlocked = computed(() => (selectedPlatform.value === "windows" && !windowsApproved.value) || selectedPlatform.value === "unsupported");
-const platformError = computed(() => probeError.value ? bridgeError(probeError.value, props.copy) : "");
 const reconnecting = computed(() => ["waiting", "retrying"].includes(props.summary.reconnectState ?? ""));
 const needsAttention = computed(() => props.summary.reconnectState === "attentionRequired");
 watch([() => props.summary.status, () => props.summary.reconnectState], ([status, reconnect], [previousStatus]) => {
@@ -210,7 +205,7 @@ const ccService = computed(() => ccCheck.value.state === "checking"
   ? props.copy.rbCheckChecking
   : ccServiceLabel(props.copy, ccDetection.value));
 const canStartConnection = computed(() => !!selectedTarget.value?.available
-  && !platformBlocked.value && !platformPending.value
+  && !platformBlocked.value
   && (windowsApproved.value ? proxy.value && proxyAvailable.value && !cc.value : (proxy.value || cc.value) && (!proxy.value || proxyAvailable.value) && (!cc.value || ccUsable.value))
   && ccLocalPort.value >= 1024 && ccLocalPort.value <= 65535);
 const errorText = computed(() => error.value ? bridgeError(error.value, props.copy) : "");
@@ -274,7 +269,7 @@ const {
     focusPrompt: () => authInput.value?.focus({ preventScroll: true }),
     focusHeading: () => connectedHeading.value?.focus({ preventScroll: true }),
   },
-  usePorts, acceptLoginProbe, request, connectPrepared, finishConnectionUi,
+  usePorts, acceptLoginProbe: () => undefined, request, connectPrepared, finishConnectionUi,
   isInteractiveAuthError: cause => needsInteractiveSshAuth(bridgeErrorCode(cause)),
   invalidateNetworkChecks() {
     networkRefreshRevision += 1;
@@ -1006,10 +1001,7 @@ onBeforeUnmount(() => {
                 <button class="text-action" type="button" @click="openEditConnectionDialog(selectedTarget)">{{ copy.rbConnectionEdit }}</button>
               </div>
               <p v-if="!selectedTarget.available" class="notice notice-warning">{{ copy.rbMobaUnsupported }}</p>
-              <RemotePlatformStatus :copy="copy" :platform="selectedPlatform" :windows-bridge="windowsBridge" :cc-detection="props.ccDetection"
-                :pending="platformPending" :error="platformError" :disabled="busy || !selectedTarget.available"
-                :login-required="needsInteractiveSshAuth(bridgeErrorCode(probeError))"
-                @probe="checkPlatform" @login="probeWithAuth" @cancel="cancelProbe" />
+              <RemotePlatformStatus v-if="selectedPlatform === 'windows'" :copy="copy" :platform="selectedPlatform" :windows-bridge="windowsBridge" :cc-detection="props.ccDetection" />
 
               <section v-if="!platformBlocked" class="remote-setup-panel">
                 <header><h2>{{ copy.rbCapabilitySelection }}</h2></header>

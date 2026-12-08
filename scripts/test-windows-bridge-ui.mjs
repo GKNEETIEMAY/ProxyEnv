@@ -75,67 +75,33 @@ try {
   });
   await page.goto(`${process.env.PROXYENV_LAYOUT_URL || "http://127.0.0.1:1434"}/?impeccable-review=remote`, { waitUntil: "domcontentloaded" });
   const platform = page.locator(".remote-platform-status");
-  const platformLabel = platform.locator("strong");
-  const probe = platform.getByRole("button", { name: "检查平台", exact: true });
   const candidate = page.getByRole("radio").filter({ hasText: "gpu-server" });
   const connect = page.locator(".remote-connect-action");
-  const pendingCount = (count) => page.waitForFunction(expected => window.pendingPlatformProbes.length === expected, count);
-  const complete = (index, value, windowsBridge) => page.evaluate(
-    ({ index, value, windowsBridge }) => window.pendingPlatformProbes[index].complete(value, windowsBridge),
-    { index, value, windowsBridge },
-  );
-  const label = (value) => page.waitForFunction(
-    expected => document.querySelector(".remote-platform-label strong")?.textContent === expected,
-    value,
-  );
-  await label("未知");
 
-  await probe.click();
-  await pendingCount(1);
-  assert.ok(await connect.isDisabled());
-  await platform.getByRole("button", { name: "取消", exact: true }).click();
-  await page.waitForFunction(() => window.cancelledProbeTargets.length === 1);
-  await complete(0, "windows", { transport: "unavailable", terminal: "unavailable" });
-  await label("未知");
-  assert.equal(await platform.locator(".remote-platform-windows").count(), 0);
+  // Disconnected setup view must NOT render the pre-connect "目标平台 未知" probe UI or buttons.
+  assert.equal(await platform.count(), 0);
+  assert.equal(await page.getByRole("button", { name: "检查平台", exact: true }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "登录 SSH 并检查平台" }).count(), 0);
+  assert.ok(await connect.isEnabled());
 
-  await probe.click();
-  await pendingCount(2);
   await candidate.click();
-  await page.waitForFunction(() => window.cancelledProbeTargets.length === 2);
-  await complete(1, "windows", { transport: "unavailable", terminal: "unavailable" });
-  await label("未知");
+  assert.equal(await platform.count(), 0);
+  assert.equal(await page.evaluate(() => window.pendingPlatformProbes.length), 0);
+  assert.ok(await connect.isEnabled());
 
-  // Unknown host key offers interactive login/confirmation; changed host key stays strictly blocked.
-  await probe.click();
-  await pendingCount(3);
-  await page.evaluate(() => window.pendingPlatformProbes[2].reject({ code: "hostKeyChanged" }));
-  assert.match(await platform.getByRole("alert").innerText(), /主机密钥与 known_hosts 中的记录不同/);
+  // When backend summary reports a Windows target, Windows bridge status & gates render read-only without any probe button.
+  const setWindows = async (transport, terminal, ai, status = "connected") => page.evaluate(({ transport, terminal, ai, status }) => {
+    Object.assign(window.fixtureSummary, {
+      status,
+      targetPlatform: "windows",
+      target: { id: "vscode|preview|gpu-server", displayName: "gpu-server" },
+      windowsBridge: { transport, terminal, ai },
+    });
+  }, { transport, terminal, ai, status });
+  await setWindows("unavailable", "unavailable", "unavailable", "disconnected");
+  await platform.locator("strong").getByText("Windows", { exact: true }).waitFor();
+  assert.equal(await platform.getByRole("button", { name: "检查平台" }).count(), 0);
   assert.equal(await platform.getByRole("button", { name: "登录 SSH 并检查平台" }).count(), 0);
-
-  await probe.click();
-  await pendingCount(4);
-  await page.evaluate(() => window.pendingPlatformProbes[3].reject({ code: "hostKey" }));
-  assert.match(await platform.getByRole("alert").innerText(), /known_hosts/);
-  assert.equal(await platform.getByRole("button", { name: "登录 SSH 并检查平台" }).count(), 1);
-
-  await probe.click();
-  await pendingCount(5);
-  await page.evaluate(() => window.pendingPlatformProbes[4].reject({ code: "sshAuth" }));
-  assert.match(await platform.getByRole("alert").innerText(), /SSH 无法连接.*认证/);
-  assert.equal(await platformLabel.innerText(), "未知");
-
-  await platform.getByRole("button", { name: "登录 SSH 并检查平台" }).click();
-  const loginDialog = page.locator('dialog[aria-labelledby="remote-auth-title"]');
-  await loginDialog.getByRole("button", { name: "取消认证", exact: true }).click();
-  await page.waitForFunction(() => window.probeLoginCalls.at(-1) === "cancel");
-  assert.deepEqual(await page.evaluate(() => window.probeLoginCalls), ["vscode|preview|gpu-server", "cancel"]);
-  assert.equal(await platformLabel.innerText(), "未知");
-
-  await probe.click();
-  await pendingCount(6);
-  await complete(5, "windows", { transport: "unavailable", terminal: "unavailable", ai: "unavailable" });
-  await label("Windows");
   assert.ok(await connect.isDisabled());
   assert.equal(await page.locator(".remote-current-state.unavailable").innerText(), "当前不可用");
   assert.equal(await page.locator(".remote-setup-panel .switch-input").count(), 0);
@@ -159,14 +125,6 @@ try {
   assert.ok(await connect.isDisabled());
   await page.screenshot({ path: resolve(screenshots, "windows-blocked-light.png") });
 
-  const setWindows = async (transport, terminal, ai) => page.evaluate(({ transport, terminal, ai }) => {
-    Object.assign(window.fixtureSummary, {
-      status: "connected",
-      targetPlatform: "windows",
-      target: { id: "vscode|preview|gpu-server", displayName: "gpu-server" },
-      windowsBridge: { transport, terminal, ai },
-    });
-  }, { transport, terminal, ai });
   await setWindows("awaitingAuthorization", "awaitingEnvironment", "awaitingAuthorization");
   await aiStatus.getByText("等待授权", { exact: true }).waitFor();
   await platform.getByText("等待代理环境", { exact: true }).waitFor();
@@ -207,13 +165,8 @@ try {
     });
   });
   await page.getByRole("radio").filter({ hasText: "aliyun-dev" }).click();
-  await label("未知");
-  await probe.click();
-  await pendingCount(7);
-  await complete(6, "linux");
-  await label("Linux");
+  assert.equal(await platform.count(), 0);
   assert.ok(await connect.isEnabled());
-  assert.equal(await platform.locator(".remote-platform-windows").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.unexpectedBridgeCalls), []);
 
   const localeSource = readFileSync(new URL("../src/shared/i18n/remote-bridge.ts", import.meta.url), "utf8");
@@ -325,10 +278,9 @@ try {
     await addDialog.getByRole("button", { name: copy.rbCancel, exact: true }).click();
   }
 
-  // Linux target connection behavior remains completely unchanged.
-  await label("Linux");
+  // Linux target connection behavior remains completely unchanged without pre-connect unknown-platform probe clutter.
+  assert.equal(await platform.count(), 0);
   assert.ok(await connect.isEnabled());
-  assert.equal(await platform.locator(".remote-platform-windows").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.unexpectedBridgeCalls), []);
 
   console.log("Windows and Linux platform IPC, local CC Switch readiness, independent AI/terminal states, connection info assistant, domain accounts, narrow viewport, production gates and four locales passed.");

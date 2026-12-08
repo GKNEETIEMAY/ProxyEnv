@@ -2114,16 +2114,15 @@ test("work package B: host key confirmation, backend probe cancellation, platfor
   const commandsRs = readFileSync("src-tauri/src/commands/remote_bridge.rs", "utf8");
   const libRs = readFileSync("src-tauri/src/lib.rs", "utf8");
 
-  // B01: platform login allows unknown hostKey and sshAuth, never hostKeyChanged; retry hidden on hostKeyChanged.
-  assert.match(page, /:login-required="needsInteractiveSshAuth\(bridgeErrorCode\(probeError\)\)"/);
-  assert.match(page, /!needsInteractiveSshAuth\(bridgeErrorCode\(probeError\.value\)\)/);
+  // B01: retry stays hidden on hostKeyChanged; disconnected setup page does not render pre-connect platform probe UI.
+  assert.doesNotMatch(page, /@probe=|@login=|rbProbePlatform|rbProbeLogin|rbPlatformUnknown/);
+  assert.match(page, /<RemotePlatformStatus v-if="selectedPlatform === 'windows'"/);
   assert.match(page, /bridgeErrorCode\(authSession\?\.error \?\? error\) !== 'hostKeyChanged'/);
   assert.match(sshRs, /pub\(super\) fn probe_login_command[\s\S]*CommandMode::Interactive/);
 
-  // B05: backend cancel_probe command is registered and wired into useRemoteTargetPlatform.
+  // B05: backend cancel_probe command stays registered and useRemoteTargetPlatform retains cancellation semantics.
   assert.match(commandsRs, /pub fn remote_bridge_cancel_probe/);
   assert.match(libRs, /commands::remote_bridge::remote_bridge_cancel_probe/);
-  assert.match(page, /useRemoteTargetPlatform\(selectedTarget, \(\) => props\.summary, remoteBackend\.probeTargetPlatform, remoteBackend\.cancelProbe\)/);
   assert.match(authRs, /FinishingGuard::register/);
 
   // B06: Operation::Check checks verified_platform before sending Linux shell payload.

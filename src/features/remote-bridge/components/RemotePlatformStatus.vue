@@ -9,16 +9,7 @@ const props = defineProps<{
   platform: TargetPlatform;
   windowsBridge?: WindowsBridgeView;
   ccDetection: CcDetection | null;
-  pending: boolean;
-  error: string;
-  disabled: boolean;
-  loginRequired: boolean;
 }>();
-defineEmits<{ probe: []; login: []; cancel: [] }>();
-const label = computed(() => ({
-  linux: "Linux", windows: "Windows",
-  unknown: props.copy.rbPlatformUnknown, unsupported: props.copy.rbTargetUnsupported,
-})[props.platform]);
 const transport = computed(() => ({
   notPrepared: props.copy.rbStates.disconnected,
   preparing: props.copy.rbAuthBuildingBridge,
@@ -67,15 +58,11 @@ const ai = computed(() => ({
 </script>
 
 <template>
-  <section class="remote-platform-status">
+  <section v-if="platform === 'windows'" class="remote-platform-status">
     <div class="remote-platform-row">
-      <span class="remote-platform-label">{{ copy.rbTargetPlatform }} <strong aria-live="polite">{{ pending ? copy.rbBusy : label }}</strong></span>
-      <button v-if="pending" class="text-action" type="button" @click="$emit('cancel')">{{ copy.rbCancel }}</button>
-      <button v-else class="text-action" type="button" :disabled="disabled" @click="$emit('probe')">{{ copy.rbProbePlatform }}</button>
+      <span class="remote-platform-label">{{ copy.rbTargetPlatform }} <strong aria-live="polite">Windows</strong></span>
     </div>
-    <p v-if="error" class="notice notice-warning" role="alert">{{ error }}</p>
-    <button v-if="loginRequired && !pending" class="secondary-action" type="button" :disabled="disabled" @click="$emit('login')">{{ copy.rbProbeLogin }}</button>
-    <div v-if="platform === 'windows'" class="remote-platform-windows">
+    <div class="remote-platform-windows">
       <dl aria-live="polite">
         <div><dt>{{ copy.rbStatus }}</dt><dd>{{ transport }}</dd></div>
         <div><dt>{{ copy.rbManagedTerminal }}</dt><dd>{{ terminal }}</dd></div>
