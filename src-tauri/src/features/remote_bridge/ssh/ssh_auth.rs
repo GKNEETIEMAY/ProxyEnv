@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -26,6 +26,9 @@ const MAX_CONTROL_BYTES: usize = 64;
 const SESSION_TTL: Duration = Duration::from_secs(180);
 const PROMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const COMPLETION_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const EXIT_OUTPUT_DRAIN_WAIT: Duration = Duration::from_millis(200);
+const EXIT_OUTPUT_FALLBACK_GRACE: Duration = Duration::from_millis(500);
+const MARKER_ONLY_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -122,14 +125,24 @@ struct TerminalOutput {
 
 pub struct PtyProcess {
     child: Box<dyn Child + Send>,
-    _master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     _writer: Arc<Mutex<Box<dyn Write + Send>>>,
+}
+
+impl PtyProcess {
+    fn close_master(&mut self) {
+        // On Windows ConPTY, conhost keeps the output pipe open even after the
+        // child exits until ClosePseudoConsole runs on MasterPty drop. Closing
+        // master after child exit flushes buffered output and delivers EOF.
+        drop(self.master.take());
+    }
 }
 
 impl Drop for PtyProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.close_master();
     }
 }
 
@@ -169,8 +182,11 @@ struct Session {
     status: SessionStatus,
     error: Option<String>,
     output: SharedTerminalOutput,
+    output_closed_notify: Arc<Condvar>,
     writer: SharedWriter,
     process: Option<PtyProcess>,
+    exit_status: Option<portable_pty::ExitStatus>,
+    exited_at: Option<Instant>,
     completion: Completion,
     created_at: Instant,
     attempt: u16,
@@ -369,6 +385,17 @@ struct SpawnedPty {
     process: PtyProcess,
     writer: SharedWriter,
     output: SharedTerminalOutput,
+    closed_notify: Arc<Condvar>,
+}
+
+fn wait_for_output_close(output: &SharedTerminalOutput, notify: &Condvar, timeout: Duration) {
+    let Ok(guard) = output.lock() else {
+        return;
+    };
+    if guard.closed {
+        return;
+    }
+    let _ = notify.wait_timeout_while(guard, timeout, |state| !state.closed);
 }
 
 fn spawn(
@@ -378,6 +405,10 @@ fn spawn(
     marker: String,
 ) -> BridgeResult<SpawnedPty> {
     command.arg(destination).arg(remote_command);
+    spawn_raw(command, marker)
+}
+
+fn spawn_raw(command: std::process::Command, marker: String) -> BridgeResult<SpawnedPty> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -411,8 +442,10 @@ fn spawn(
         remote_result_detected: false,
         closed: false,
     }));
+    let closed_notify = Arc::new(Condvar::new());
     let reader_output = Arc::clone(&output);
     let reader_writer = Arc::clone(&writer);
+    let reader_closed_notify = Arc::clone(&closed_notify);
     thread::spawn(move || {
         let mut chunk = [0u8; 2048];
         let mut control_parser = TerminalControlParser::default();
@@ -457,15 +490,17 @@ fn spawn(
         if let Ok(mut state) = reader_output.lock() {
             state.closed = true;
         }
+        reader_closed_notify.notify_all();
     });
     Ok(SpawnedPty {
         process: PtyProcess {
             child,
-            _master: pair.master,
+            master: Some(pair.master),
             _writer: Arc::clone(&writer),
         },
         writer,
         output,
+        closed_notify,
     })
 }
 
@@ -847,8 +882,11 @@ fn begin_session(
         status: SessionStatus::Starting,
         error: None,
         output: spawned.output,
+        output_closed_notify: spawned.closed_notify,
         writer: spawned.writer,
         process: Some(spawned.process),
+        exit_status: None,
+        exited_at: None,
         completion,
         created_at: Instant::now(),
         attempt: 1,
@@ -885,6 +923,29 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
     let session = sessions
         .get_mut(session_id)
         .ok_or("sshAuthSessionMissing")?;
+    if session.exit_status.is_none() {
+        if let Some(status) = session
+            .process
+            .as_mut()
+            .ok_or("sshAuthSessionMissing")?
+            .child
+            .try_wait()
+            .map_err(|_| "processFailed")?
+        {
+            session.exit_status = Some(status);
+            session.exited_at = Some(Instant::now());
+        }
+    }
+    if session.exit_status.is_some() {
+        if let Some(process) = session.process.as_mut() {
+            process.close_master();
+        }
+        wait_for_output_close(
+            &session.output,
+            &session.output_closed_notify,
+            EXIT_OUTPUT_DRAIN_WAIT,
+        );
+    }
     let (terminal_text, authenticated, output_closed, output_len) = transcript(&session.output)?;
     if output_len > session.observed_output_len {
         session.observed_output_len = output_len;
@@ -897,25 +958,29 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
     if authenticated && session.auth.method == SshAuthMethod::Unknown {
         session.auth.method = ssh::non_interactive_auth_method(&session.target_id);
     }
-    let exit = session
-        .process
-        .as_mut()
-        .ok_or("sshAuthSessionMissing")?
-        .child
-        .try_wait()
-        .map_err(|_| "processFailed")?;
+    let exit = session.exit_status.clone();
+    let exit_drained = output_closed
+        || session
+            .exited_at
+            .is_some_and(|exited| exited.elapsed() >= EXIT_OUTPUT_FALLBACK_GRACE);
     let remote_result_ready = session
         .output
         .lock()
         .map_err(|_| "stateUnavailable")?
         .remote_result_detected;
-    if session.status == SessionStatus::PromptUnavailable {
-        // Preserve the actionable diagnostic state after terminating the stuck PTY.
+    if matches!(
+        session.status,
+        SessionStatus::PromptUnavailable | SessionStatus::Failed
+    ) {
+        // Preserve terminal failure/diagnostic state across subsequent polls.
     } else {
         let completion_timed_out = session
             .authenticated_at
             .is_some_and(|started| started.elapsed() >= COMPLETION_WAIT_TIMEOUT);
-        match (&session.completion, exit, output_closed) {
+        let marker_only_settled = session
+            .authenticated_at
+            .is_some_and(|started| started.elapsed() >= MARKER_ONLY_EXIT_GRACE);
+        match (&session.completion, exit.as_ref(), exit_drained) {
             #[cfg(windows)]
             (Completion::ProbePlatform, Some(status), true)
                 if authenticated && status.success() =>
@@ -927,6 +992,19 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
                 Some(status),
                 true,
             ) if authenticated && status.success() => {
+                session.status = SessionStatus::Succeeded;
+            }
+            #[cfg(windows)]
+            (Completion::ProbePlatform, None, _) if authenticated && marker_only_settled => {
+                // Marker-only `echo` already proved interactive auth succeeded; do not
+                // fail with sshAuthCompletionTimeout if a ProxyCommand lingers on exit.
+                session.status = SessionStatus::Succeeded;
+            }
+            (
+                Completion::CheckUnknownPlatform | Completion::ConnectVerifyPlatform { .. },
+                None,
+                _,
+            ) if authenticated && marker_only_settled => {
                 session.status = SessionStatus::Succeeded;
             }
             (Completion::Connect { .. }, None, _) if authenticated && remote_result_ready => {
@@ -975,12 +1053,9 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
             (_, _, _) if completion_timed_out => {
                 session.status = SessionStatus::Failed;
                 session.error = Some("sshAuthCompletionTimeout".into());
-                let _ = session
-                    .process
-                    .as_mut()
-                    .ok_or("sshAuthSessionMissing")?
-                    .child
-                    .kill();
+                let process = session.process.as_mut().ok_or("sshAuthSessionMissing")?;
+                let _ = process.child.kill();
+                process.close_master();
             }
             (_, _, _) if authenticated => session.status = SessionStatus::Authenticated,
             _ => {
@@ -992,12 +1067,10 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
                         {
                             session.status = SessionStatus::Failed;
                             session.error = Some("hostKeyStrict".into());
-                            let _ = session
-                                .process
-                                .as_mut()
-                                .ok_or("sshAuthSessionMissing")?
-                                .child
-                                .kill();
+                            let process =
+                                session.process.as_mut().ok_or("sshAuthSessionMissing")?;
+                            let _ = process.child.kill();
+                            process.close_master();
                         } else {
                             let rejected = delta
                                 .to_ascii_lowercase()
@@ -1068,12 +1141,9 @@ pub fn state(session_id: &str) -> BridgeResult<Snapshot> {
                 } else if session.waiting_since.elapsed() >= PROMPT_WAIT_TIMEOUT {
                     session.status = SessionStatus::PromptUnavailable;
                     session.error = Some("sshAuthPromptUnavailable".into());
-                    let _ = session
-                        .process
-                        .as_mut()
-                        .ok_or("sshAuthSessionMissing")?
-                        .child
-                        .kill();
+                    let process = session.process.as_mut().ok_or("sshAuthSessionMissing")?;
+                    let _ = process.child.kill();
+                    process.close_master();
                 } else if matches!(session.status, SessionStatus::Submitting) {
                     session.status = SessionStatus::WaitingServer;
                 } else if session.status != SessionStatus::WaitingServer {
@@ -1283,7 +1353,13 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
                 true,
                 Some(finish_guard.flag.as_ref()),
             )
-            .map_err(|code| map_followup_auth_error(code, non_reusable, has_password))?;
+            .map_err(|code| {
+                map_followup_auth_error(
+                    code,
+                    non_reusable,
+                    has_password || session.cached_password_attempted,
+                )
+            })?;
             Ok(Outcome {
                 operation: Operation::Check,
                 platform: None,
@@ -1849,6 +1925,202 @@ mod tests {
                 .unwrap_err(),
                 code
             );
+        }
+    }
+
+    #[cfg(windows)]
+    fn insert_test_conpty_session(
+        id: &str,
+        operation: Operation,
+        completion: Completion,
+        cmd_line: &str,
+        marker: &str,
+    ) {
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/C", cmd_line]);
+        let spawned = spawn_raw(command, marker.to_owned()).expect("spawn ConPTY test process");
+        let session = Session {
+            id: id.into(),
+            target_id: "conpty-test-target".into(),
+            operation,
+            auth: SshAuthState {
+                mode: SshAuthMode::Interactive,
+                method: SshAuthMethod::Password,
+                authenticated: false,
+                password_stored: false,
+            },
+            status: SessionStatus::Starting,
+            error: None,
+            output: spawned.output,
+            output_closed_notify: spawned.closed_notify,
+            writer: spawned.writer,
+            process: Some(spawned.process),
+            exit_status: None,
+            exited_at: None,
+            completion,
+            created_at: Instant::now(),
+            attempt: 1,
+            current_prompt: None,
+            last_prompt: None,
+            prompt_generation: 0,
+            prompt_consumed_at: 0,
+            observed_output_len: 0,
+            waiting_since: Instant::now(),
+            authenticated_at: None,
+            target_fingerprint: "fp-conpty-test".into(),
+            host_key_policy: ssh::HostKeyPolicy::Ask,
+            password_candidate: None,
+            password_cache_eligible: false,
+            cached_password_attempted: false,
+            non_reusable_auth: false,
+        };
+        lock_sessions().unwrap().insert(id.into(), session);
+    }
+
+    #[cfg(windows)]
+    fn poll_session_until_terminal(id: &str, timeout: Duration) -> Snapshot {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snapshot = state(id).expect("poll test ConPTY session");
+            if matches!(
+                snapshot.status,
+                SessionStatus::Succeeded | SessionStatus::Failed | SessionStatus::PromptUnavailable
+            ) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ConPTY session {id} stuck in {:?} (auth_marker={}, output_closed={}, bytes={})",
+                snapshot.status,
+                snapshot.diagnostic.auth_marker_detected,
+                snapshot.diagnostic.output_closed,
+                snapshot.diagnostic.bytes_received
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_short_lived_marker_sessions_complete_without_completion_timeout() {
+        let scenarios = [
+            (Operation::Check, "check", Completion::CheckUnknownPlatform),
+            (Operation::ProbePlatform, "probe", Completion::ProbePlatform),
+            (
+                Operation::Connect,
+                "connect-verify",
+                Completion::ConnectVerifyPlatform {
+                    request: Request {
+                        target_id: "conpty-test-target".into(),
+                        proxy_port: Some(17897),
+                        cc_port: None,
+                        cc_local_port: 0,
+                        expected_revision: 0,
+                    },
+                    fingerprint: "fp-conpty-test".into(),
+                    bound_proxy_client_identity: None,
+                },
+            ),
+        ];
+        for (operation, label, completion) in scenarios {
+            let id = format!("conpty-ok-{label}-{}", session_id().unwrap());
+            let marker = format!("{AUTH_MARKER_PREFIX}{id}__");
+            insert_test_conpty_session(
+                &id,
+                operation,
+                completion,
+                &format!("echo {marker}"),
+                &marker,
+            );
+            let snapshot = poll_session_until_terminal(&id, Duration::from_secs(5));
+            let _ = lock_sessions().unwrap().remove(&id);
+            assert_eq!(
+                snapshot.status,
+                SessionStatus::Succeeded,
+                "{label} failed with error={:?}, diag={:?}",
+                snapshot.error,
+                snapshot.diagnostic
+            );
+            assert!(snapshot.diagnostic.auth_marker_detected);
+            assert!(snapshot.diagnostic.output_closed);
+            assert_eq!(snapshot.error, None);
+        }
+
+        // Rapid stress check: ensure ClosePseudoConsole after child exit never
+        // drops the final marker line across repeated ConPTY runs.
+        for round in 0..8 {
+            let id = format!("conpty-stress-{round}-{}", session_id().unwrap());
+            let marker = format!("{AUTH_MARKER_PREFIX}{id}__");
+            insert_test_conpty_session(
+                &id,
+                Operation::Check,
+                Completion::CheckUnknownPlatform,
+                &format!("echo {marker}"),
+                &marker,
+            );
+            let snapshot = poll_session_until_terminal(&id, Duration::from_secs(5));
+            let _ = lock_sessions().unwrap().remove(&id);
+            assert_eq!(
+                snapshot.status,
+                SessionStatus::Succeeded,
+                "stress round {round} failed with error={:?}, diag={:?}",
+                snapshot.error,
+                snapshot.diagnostic
+            );
+            assert!(snapshot.diagnostic.auth_marker_detected);
+            assert!(snapshot.diagnostic.output_closed);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_failed_exit_classifies_real_ssh_error_without_waiting_for_prompt_timeout() {
+        let id = format!("conpty-fail-{}", session_id().unwrap());
+        let marker = format!("{AUTH_MARKER_PREFIX}{id}__");
+        insert_test_conpty_session(
+            &id,
+            Operation::Check,
+            Completion::CheckUnknownPlatform,
+            "echo Permission denied (publickey,password).& exit /b 255",
+            &marker,
+        );
+        let snapshot = poll_session_until_terminal(&id, Duration::from_secs(5));
+        let _ = lock_sessions().unwrap().remove(&id);
+        assert_eq!(snapshot.status, SessionStatus::Failed);
+        assert_eq!(snapshot.error.as_deref(), Some("sshAuth"));
+        assert!(!snapshot.diagnostic.auth_marker_detected);
+        assert!(snapshot.diagnostic.output_closed);
+
+        // Connect tunnel exit codes 73 (forwardDenied) and 74 (unsafeBinding)
+        // must also settle promptly on Windows ConPTY without hanging.
+        for (exit_code, expected_error) in [(73, "forwardDenied"), (74, "unsafeBinding")] {
+            let id = format!("conpty-connect-{exit_code}-{}", session_id().unwrap());
+            let marker = format!("{AUTH_MARKER_PREFIX}{id}__");
+            insert_test_conpty_session(
+                &id,
+                Operation::Connect,
+                Completion::Connect {
+                    request: Request {
+                        target_id: "conpty-test-target".into(),
+                        proxy_port: Some(17897),
+                        cc_port: None,
+                        cc_local_port: 0,
+                        expected_revision: 0,
+                    },
+                    summary: Box::new(Summary::default()),
+                    fingerprint: "fp-conpty-test".into(),
+                    bound_proxy_client_identity: None,
+                    proxy_relay: Box::new(None),
+                    ai_relay: Box::new(None),
+                },
+                &format!("exit /b {exit_code}"),
+                &marker,
+            );
+            let snapshot = poll_session_until_terminal(&id, Duration::from_secs(5));
+            let _ = lock_sessions().unwrap().remove(&id);
+            assert_eq!(snapshot.status, SessionStatus::Failed);
+            assert_eq!(snapshot.error.as_deref(), Some(expected_error));
+            assert!(snapshot.diagnostic.output_closed);
         }
     }
 }
