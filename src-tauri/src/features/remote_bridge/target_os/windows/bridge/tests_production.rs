@@ -14,6 +14,7 @@ use super::{
         OwnerEnrollmentPayload, PrivilegedWireOp, SignedEnrollmentBundle, SshdPolicyInspection,
         TrustedIssuerEntry, TrustedIssuersFile,
     },
+    deadline::WindowsDeadlineController,
     handshake::{
         build_production_frozen_profile, openssh_sha256_fingerprint,
         verify_and_issue_host_identity, verify_host_trust_equivalence,
@@ -2811,4 +2812,251 @@ fn c_f03_authenticated_scope_anti_replay_and_real_job_process_tree_supervision()
     );
     let _ = unrelated.kill();
     let _ = unrelated.wait();
+}
+
+/// C-F08 (R29/R30/R31): Independent hard-deadline enforcer cuts off both
+/// established bidirectional TCP tunnels and new connections ON SCHEDULE even
+/// while status refresh is indefinitely blocked on network/storage I/O; late
+/// refresh responses and wall-clock rollbacks can NEVER revive authorization.
+#[test]
+fn c_f08_decoupled_deadline_enforcer_cuts_off_active_tunnel_despite_blocked_refresh_and_clock_rollback(
+) {
+    use super::safety::policy::ClockSample;
+    use crate::features::remote_bridge::route_state::AuthorizationCutoff;
+    use std::sync::{atomic::AtomicU64, mpsc};
+
+    // Continuous bidirectional echo HTTP CONNECT upstream (keeps established tunnel open).
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    upstream_listener.set_nonblocking(true).unwrap();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_stop = Arc::new(AtomicBool::new(false));
+    let u_hits = Arc::clone(&upstream_hits);
+    let u_stop = Arc::clone(&upstream_stop);
+    let u_thread = thread::spawn(move || {
+        while !u_stop.load(Ordering::Acquire) {
+            match upstream_listener.accept() {
+                Ok((mut stream, _)) => {
+                    u_hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 1024];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            if n > 0 && buf[..n].starts_with(b"CONNECT ") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                                loop {
+                                    match stream.read(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(dn) => {
+                                            if stream.write_all(&buf[..dn]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let upstream = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: upstream_port,
+        protocol: ProxyProtocol::Http,
+    };
+
+    // 1. Blocked status refresh (hung indefinitely on channel!) MUST NOT delay cutoff!
+    let mut relay =
+        AuthenticatedRelay::start_verification_gated(upstream.clone(), ProxyProtocol::Http, 128)
+            .expect("start gated relay");
+    let now_unix = unix_now();
+    let now_mono = Instant::now();
+    let cutoff = Arc::new(AuthorizationCutoff::new(
+        now_unix,
+        now_mono,
+        now_unix + 60,
+        now_mono + Duration::from_millis(350),
+        now_unix + 300,
+        now_mono + Duration::from_secs(300),
+    ));
+    relay
+        .attach_authorization_cutoff(Arc::clone(&cutoff))
+        .expect("attach cutoff");
+    let revoker = relay.revocation_handle();
+    relay.unlock_verified_general_proxy().expect("unlock relay");
+
+    let (unblock_refresh_tx, unblock_refresh_rx) = mpsc::channel::<()>();
+    let (refresh_entered_tx, refresh_entered_rx) = mpsc::channel::<()>();
+    let mut controller = WindowsDeadlineController::start_for_test(
+        Arc::clone(&cutoff),
+        revoker.clone(),
+        || ClockSample {
+            unix_seconds: unix_now(),
+            monotonic: Instant::now(),
+        },
+        move |_stop, ref_cutoff, _rev, _inv, _reason| {
+            let _ = refresh_entered_tx.send(());
+            // Block indefinitely (simulating hung authority server / PolicyStorage)
+            let _ = unblock_refresh_rx.recv_timeout(Duration::from_secs(10));
+            // Late refresh attempts to extend deadline AFTER expiry -> MUST return false!
+            let late_unix = unix_now();
+            let late_mono = Instant::now();
+            assert!(
+                !ref_cutoff.advance_deadline(
+                    late_unix + 120,
+                    late_mono + Duration::from_secs(120),
+                    late_unix,
+                    late_mono,
+                ),
+                "late refresh after expiry must NEVER revive AuthorizationCutoff"
+            );
+        },
+    )
+    .expect("start deadline controller");
+
+    refresh_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("refresh worker blocked as expected");
+
+    // Establish a real bidirectional HTTP CONNECT tunnel BEFORE the 350ms deadline.
+    let mut tunnel = TcpStream::connect((Ipv4Addr::LOCALHOST, relay.port())).unwrap();
+    tunnel
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    tunnel
+        .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+        .unwrap();
+    let mut hdr = [0u8; 128];
+    let hn = tunnel.read(&mut hdr).unwrap();
+    assert!(String::from_utf8_lossy(&hdr[..hn]).contains("200 Connection Established"));
+    tunnel.write_all(b"BEFORE-CUTOFF").unwrap();
+    let mut echo = [0u8; 32];
+    let en = tunnel.read(&mut echo).unwrap();
+    assert_eq!(&echo[..en], b"BEFORE-CUTOFF");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // Wait past 350ms cutoff while refresh worker is STILL blocked!
+    let wait_start = Instant::now();
+    let mut read_buf = [0u8; 16];
+    let read_res = tunnel.read(&mut read_buf);
+    let elapsed = wait_start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "established tunnel must be actively severed on schedule, took {elapsed:?}"
+    );
+    match read_res {
+        Ok(0) => {}
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) => {}
+        other => panic!("established tunnel was not severed on deadline expiry: {other:?}"),
+    }
+    // Wait briefly for the independent enforcer thread to complete its <=20ms tick
+    // if data-plane cutoff severed the socket first.
+    let enforcer_wait = Instant::now() + Duration::from_secs(1);
+    while controller.invalidated_reason().is_none() && Instant::now() < enforcer_wait {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(controller.is_invalidated());
+    assert_eq!(controller.invalidated_reason(), Some(End::Expired));
+    assert!(cutoff.is_revoked());
+    assert!(revoker.is_revoked());
+
+    // New TCP connections after expiry MUST either be refused (listener already exited)
+    // or closed immediately with ZERO upstream hits!
+    if let Ok(mut after) = TcpStream::connect((Ipv4Addr::LOCALHOST, relay.port())) {
+        let _ = after.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ =
+            after.write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
+        let mut b = [0u8; 16];
+        assert_eq!(after.read(&mut b).unwrap_or(0), 0);
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // Unblock late refresh -> proves late refresh cannot revive cutoff or relay!
+    let _ = unblock_refresh_tx.send(());
+    controller.stop_and_join(Instant::now() + Duration::from_secs(2));
+    relay.set_enabled(true);
+    assert!(!relay.is_enabled());
+    assert!(relay
+        .close_until(Instant::now() + Duration::from_secs(2))
+        .complete());
+
+    // 2. Wall-clock rollback immediately revokes cutoff & relay permanently (R30)!
+    let mut relay2 =
+        AuthenticatedRelay::start_verification_gated(upstream, ProxyProtocol::Http, 128)
+            .expect("start gated relay2");
+    let start_unix = unix_now();
+    let fake_unix = Arc::new(AtomicU64::new(start_unix));
+    let base_mono = Instant::now();
+    let cutoff2 = Arc::new(AuthorizationCutoff::new(
+        start_unix,
+        base_mono,
+        start_unix + 60,
+        base_mono + Duration::from_secs(60),
+        start_unix + 300,
+        base_mono + Duration::from_secs(300),
+    ));
+    relay2
+        .attach_authorization_cutoff(Arc::clone(&cutoff2))
+        .expect("attach cutoff2");
+    let revoker2 = relay2.revocation_handle();
+    relay2
+        .unlock_verified_general_proxy()
+        .expect("unlock relay2");
+
+    let clock_ref = Arc::clone(&fake_unix);
+    let mut controller2 = WindowsDeadlineController::start_for_test(
+        Arc::clone(&cutoff2),
+        revoker2.clone(),
+        move || ClockSample {
+            unix_seconds: clock_ref.load(Ordering::Acquire),
+            monotonic: Instant::now(),
+        },
+        |_stop, _c, _r, _i, _reason| {},
+    )
+    .expect("start rollback controller");
+
+    thread::sleep(Duration::from_millis(40));
+    assert!(!controller2.is_invalidated());
+    // Roll wall clock backward by 5 seconds -> immediate revocation!
+    fake_unix.store(start_unix.saturating_sub(5), Ordering::Release);
+    let deadline_wait = Instant::now() + Duration::from_secs(2);
+    while !controller2.is_invalidated() && Instant::now() < deadline_wait {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(controller2.is_invalidated());
+    assert_eq!(
+        controller2.invalidated_reason(),
+        Some(End::AuthorizationUnavailable)
+    );
+    assert!(cutoff2.is_revoked());
+    assert!(revoker2.is_revoked());
+
+    // Rolling clock forward again and attempting advance_deadline MUST NEVER revive!
+    fake_unix.store(start_unix + 20, Ordering::Release);
+    assert!(!cutoff2.advance_deadline(
+        start_unix + 100,
+        Instant::now() + Duration::from_secs(60),
+        start_unix + 20,
+        Instant::now(),
+    ));
+    controller2.stop_and_join(Instant::now() + Duration::from_secs(2));
+    assert!(relay2
+        .close_until(Instant::now() + Duration::from_secs(2))
+        .complete());
+
+    upstream_stop.store(true, Ordering::Release);
+    let _ = u_thread.join();
 }

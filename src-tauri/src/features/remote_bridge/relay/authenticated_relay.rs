@@ -7,7 +7,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -20,8 +20,8 @@ pub(super) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 pub(super) const SESSION_HEADER: &str = "x-proxyenv-session";
 
 pub(super) use super::route_state::{
-    protocols_compatible_for_hot_migration, RelayGateState, RelayMode, RouteBinding,
-    RouteDrainReport,
+    protocols_compatible_for_hot_migration, unix_now_secs, AuthorizationCutoff, RelayGateState,
+    RelayMode, RouteBinding, RouteDrainReport,
 };
 
 // Only the active AI relay can issue this route. It is not an arbitrary
@@ -65,6 +65,7 @@ struct Session {
     secret: Zeroizing<[u8; 32]>,
     revoked: AtomicBool,
     enabled: AtomicBool,
+    cutoff: OnceLock<Arc<AuthorizationCutoff>>,
     next_connection: AtomicU64,
     connections: Mutex<SessionConnections>,
 }
@@ -134,6 +135,7 @@ impl Session {
             secret,
             revoked: AtomicBool::new(initial_gate == RelayGateState::Revoked),
             enabled: AtomicBool::new(initial_gate.allows_traffic()),
+            cutoff: OnceLock::new(),
             next_connection: AtomicU64::new(1),
             connections: Mutex::new(SessionConnections {
                 binding: initial_binding,
@@ -222,6 +224,9 @@ impl Session {
     fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
         self.enabled.store(false, Ordering::Release);
+        if let Some(cutoff) = self.cutoff.get() {
+            cutoff.revoke();
+        }
         if let Ok(mut state) = self.connections.lock() {
             state.gate_state = RelayGateState::Revoked;
             abort_all_tracked(&state.entries);
@@ -229,7 +234,23 @@ impl Session {
     }
 
     fn available(&self) -> bool {
-        !self.revoked.load(Ordering::Acquire) && self.enabled.load(Ordering::Acquire)
+        !self.revoked.load(Ordering::Acquire)
+            && self.enabled.load(Ordering::Acquire)
+            && self
+                .cutoff
+                .get()
+                .is_none_or(|cutoff| cutoff.is_allowed_now(unix_now_secs(), Instant::now()))
+    }
+
+    fn has_cutoff(&self) -> bool {
+        self.cutoff.get().is_some()
+    }
+
+    #[cfg(windows)]
+    fn attach_authorization_cutoff(&self, cutoff: Arc<AuthorizationCutoff>) -> BridgeResult<()> {
+        self.cutoff
+            .set(cutoff)
+            .map_err(|_| "stateUnavailable".into())
     }
 
     /// Unlocks a verification-gated Windows general proxy ONLY from
@@ -738,6 +759,14 @@ impl AuthenticatedRelay {
     }
 
     #[cfg(windows)]
+    pub(super) fn attach_authorization_cutoff(
+        &self,
+        cutoff: Arc<AuthorizationCutoff>,
+    ) -> BridgeResult<()> {
+        self.session.attach_authorization_cutoff(cutoff)
+    }
+
+    #[cfg(windows)]
     pub(super) fn unlock_verified_general_proxy(&self) -> BridgeResult<()> {
         self.session.unlock_verified_general_proxy()?;
         if let Some(gate) = self.verification_gate.as_ref() {
@@ -1101,7 +1130,7 @@ fn handle_http(
         .write_all(output.as_bytes())
         .and_then(|_| upstream_stream.write_all(&received[header_end..]))
         .map_err(|_| "relayUnavailable")?;
-    tunnel(downstream, upstream_stream)
+    tunnel(downstream, upstream_stream, &owned.session)
 }
 
 fn handle_socks5(
@@ -1150,7 +1179,7 @@ fn handle_socks5(
     if response.get(1) != Some(&0) {
         return Err("relayUnavailable");
     }
-    tunnel(downstream, upstream_stream)
+    tunnel(downstream, upstream_stream, &owned.session)
 }
 
 fn connect_upstream(upstream: &ProxyEndpoint) -> Result<TcpStream, &'static str> {
@@ -1218,16 +1247,70 @@ fn read_socks_request(stream: &mut TcpStream) -> Result<Vec<u8>, &'static str> {
     Ok(request)
 }
 
-fn tunnel(mut left: TcpStream, mut right: TcpStream) -> Result<(), &'static str> {
-    left.set_read_timeout(None)
+fn copy_while_authorized(
+    reader: &mut TcpStream,
+    writer: &mut TcpStream,
+    session: &Session,
+) -> std::io::Result<u64> {
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        if !session.available() {
+            let _ = reader.shutdown(Shutdown::Both);
+            let _ = writer.shutdown(Shutdown::Both);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "authorizationCutoff",
+            ));
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                if !session.available() {
+                    let _ = reader.shutdown(Shutdown::Both);
+                    let _ = writer.shutdown(Shutdown::Both);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "authorizationCutoff",
+                    ));
+                }
+                writer.write_all(&buf[..n])?;
+                total += n as u64;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn tunnel(
+    mut left: TcpStream,
+    mut right: TcpStream,
+    session: &Arc<Session>,
+) -> Result<(), &'static str> {
+    let poll_cutoff = session.has_cutoff();
+    let timeout = poll_cutoff.then_some(Duration::from_millis(80));
+    left.set_read_timeout(timeout)
         .map_err(|_| "relayUnavailable")?;
     right
-        .set_read_timeout(None)
+        .set_read_timeout(timeout)
         .map_err(|_| "relayUnavailable")?;
     let mut left_reader = left.try_clone().map_err(|_| "relayUnavailable")?;
     let mut right_writer = right.try_clone().map_err(|_| "relayUnavailable")?;
+    let upload_session = Arc::clone(session);
     let upload = thread::spawn(move || {
-        let result = std::io::copy(&mut left_reader, &mut right_writer);
+        let result = if poll_cutoff {
+            copy_while_authorized(&mut left_reader, &mut right_writer, &upload_session)
+        } else {
+            std::io::copy(&mut left_reader, &mut right_writer)
+        };
         // EOF closes only this direction; the peer can still send a response.
         let _ = right_writer.shutdown(Shutdown::Write);
         if result.is_err() {
@@ -1236,7 +1319,12 @@ fn tunnel(mut left: TcpStream, mut right: TcpStream) -> Result<(), &'static str>
         }
         result
     });
-    let download = std::io::copy(&mut right, &mut left).map_err(|_| "relayUnavailable");
+    let download = if poll_cutoff {
+        copy_while_authorized(&mut right, &mut left, session)
+    } else {
+        std::io::copy(&mut right, &mut left)
+    }
+    .map_err(|_| "relayUnavailable");
     let _ = left.shutdown(Shutdown::Write);
     if download.is_err() {
         let _ = left.shutdown(Shutdown::Both);
@@ -1618,7 +1706,28 @@ mod tests {
                 .set_write_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
         }
-        (client, server, thread::spawn(move || tunnel(left, right)))
+        let session = Arc::new(
+            Session::new(
+                RouteBinding {
+                    route_generation: 1,
+                    upstream: ProxyEndpoint {
+                        host: "127.0.0.1".into(),
+                        port: 7897,
+                        protocol: ProxyProtocol::Http,
+                    },
+                    mode: RelayMode::General(ProxyProtocol::Http),
+                    proxy_identity: None,
+                    active_proxy_revision: 1,
+                },
+                RelayGateState::Active,
+            )
+            .unwrap(),
+        );
+        (
+            client,
+            server,
+            thread::spawn(move || tunnel(left, right, &session)),
+        )
     }
 
     #[test]
@@ -2696,6 +2805,12 @@ mod tests {
         )
         .ends_with("upstream=CF07-A"));
         assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        for _ in 0..200 {
+            if relay.session.connections.lock().unwrap().entries.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
 
         let held = relay.hold_test_connection();
         let timed_out = relay.begin_route_migration(Instant::now()).unwrap();

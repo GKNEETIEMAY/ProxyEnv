@@ -22,6 +22,7 @@ use super::{
         production_history_dir, unix_now, AuthorityClient, EnrolledHost, EnrollmentLookup,
         EnrollmentStore,
     },
+    deadline::{clock_now, WindowsDeadlineController},
     handshake::{
         build_production_frozen_profile, verify_and_issue_host_identity,
         verify_host_trust_equivalence, verify_production_identity_file,
@@ -38,10 +39,10 @@ use super::{
                 Enrollment, Observation, OwnedPolicyLifecycle, OwnedRecord, PolicyHistory,
                 State as PolicyState,
             },
-            ClockSample, LeaseScope,
+            LeaseScope, MAX_LEASE_SECONDS,
         },
         policy_storage::PolicyStorage,
-        runtime::local::{Completion, End, COORDINATED_EXIT_BUDGET, EXIT_FALLBACK_BUDGET},
+        runtime::local::{Completion, End, COORDINATED_EXIT_BUDGET},
         PreparedForward, Verification,
     },
 };
@@ -52,6 +53,7 @@ use crate::features::{
             AuthenticatedRelay, RelayClose, RelayGateState, RelayRevoker, RouteBinding,
             RouteMigrationHandle,
         },
+        route_state::AuthorizationCutoff,
         ssh::{self, BoundTarget, HandshakePurpose},
         target_os::{
             windows::WindowsTargetProbe, WindowsAiState, WindowsApprovalState, WindowsBridgeView,
@@ -65,26 +67,14 @@ use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread::{self, JoinHandle},
+    sync::{atomic::AtomicBool, Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
 pub(in crate::features::remote_bridge) const NORMAL_CLOSE_BUDGET: Duration =
     Duration::from_millis(PROCESS_WAIT_MS as u64);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-const WATCHDOG_TICK: Duration = Duration::from_millis(200);
-const REFRESH_MARGIN_SECS: u64 = 12;
-
-fn clock_now() -> ClockSample {
-    ClockSample {
-        unix_seconds: unix_now(),
-        monotonic: Instant::now(),
-    }
-}
 
 /// Result of launching a controlled OpenSSH process and reading its local
 /// verbose stderr handshake diagnostics.
@@ -150,7 +140,7 @@ pub(super) fn spawn_real_windows_ssh_forward(
                     }
                 }
             }
-            reader_done.store(true, Ordering::Release);
+            reader_done.store(true, std::sync::atomic::Ordering::Release);
         });
 
     let handshake_deadline = deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
@@ -258,23 +248,39 @@ impl StagedWindowsSession {
         self.bound_proxy_client_identity.as_deref()
     }
 
-    /// Unlocks the verification-gated relay and starts the independent
-    /// hard-deadline watchdog. Must ONLY be called after final Store-locked
-    /// generation/proxy/update checks pass.
+    /// Attaches the lock-free `AuthorizationCutoff` to the relay, unlocks the
+    /// verification gate, and starts the decoupled hard-deadline enforcer +
+    /// status refresh controller (C-F08). Must ONLY be called after final
+    /// Store-locked generation/proxy/update checks pass.
     pub(in crate::features::remote_bridge) fn activate(self) -> BridgeResult<WindowsSessionOwner> {
+        let now = clock_now();
+        let (initial_exp_unix, initial_exp_mono) = self
+            .lifecycle
+            .current_deadline()
+            .ok_or("windowsForwardPolicyDenied")?;
+        if now.unix_seconds >= initial_exp_unix || now.monotonic >= initial_exp_mono {
+            return Err("windowsForwardPolicyExpired".into());
+        }
+        let max_unix_cap = self
+            .enrolled
+            .expires_at
+            .min(now.unix_seconds.saturating_add(MAX_LEASE_SECONDS));
+        let max_mono_cap = now.monotonic
+            + Duration::from_secs(max_unix_cap.saturating_sub(now.unix_seconds).max(1));
+        let cutoff = Arc::new(AuthorizationCutoff::new(
+            now.unix_seconds,
+            now.monotonic,
+            initial_exp_unix,
+            initial_exp_mono,
+            max_unix_cap,
+            max_mono_cap,
+        ));
+        self.relay
+            .attach_authorization_cutoff(Arc::clone(&cutoff))?;
         let revoker = self.relay.revocation_handle();
         self.relay.unlock_verified_general_proxy()?;
 
-        let invalidated = Arc::new(AtomicBool::new(false));
-        let invalidated_reason = Arc::new(Mutex::new(None::<End>));
-        let watchdog_stop = Arc::new(AtomicBool::new(false));
         let lifecycle = Arc::new(Mutex::new(self.lifecycle));
-
-        let wd_stop = Arc::clone(&watchdog_stop);
-        let wd_invalidated = Arc::clone(&invalidated);
-        let wd_reason = Arc::clone(&invalidated_reason);
-        let wd_lifecycle = Arc::clone(&lifecycle);
-        let wd_revoker = revoker.clone();
         let wd_scope = LeaseScope {
             review: self.enrolled.review_scope(),
             host: self.enrolled.host.clone(),
@@ -285,100 +291,16 @@ impl StagedWindowsSession {
             generation: self.generation,
             remote_port: self.verified_endpoint.remote_port(),
         };
-        let wd_history_dir = self.history_dir.clone();
-        let wd_lease = self.lease.clone();
-        let wd_endpoint = self.enrolled.status_endpoint;
-        let wd_issuer_key = self.enrolled.issuer.key;
-
-        let watchdog_thread = thread::Builder::new()
-            .name("routespan-win-deadline-watchdog".into())
-            .spawn(move || {
-                let mut authority = AuthorityClient::new(wd_endpoint, wd_issuer_key);
-                let mut last_clock = clock_now();
-                while !wd_stop.load(Ordering::Acquire) {
-                    if crate::features::remote_bridge::is_stopping() {
-                        wd_revoker.revoke();
-                        wd_invalidated.store(true, Ordering::Release);
-                        if let Ok(mut guard) = wd_reason.lock() {
-                            guard.get_or_insert(End::ApplicationExit);
-                        }
-                        break;
-                    }
-                    let now = clock_now();
-                    // Detect wall-clock rollback or monotonic anomaly immediately.
-                    if now.unix_seconds < last_clock.unix_seconds
-                        || now.monotonic < last_clock.monotonic
-                    {
-                        wd_revoker.revoke();
-                        wd_invalidated.store(true, Ordering::Release);
-                        if let Ok(mut guard) = wd_reason.lock() {
-                            guard.get_or_insert(End::AuthorizationUnavailable);
-                        }
-                        break;
-                    }
-                    last_clock = now;
-
-                    let cut_reason = if let Ok(mut lc) = wd_lifecycle.lock() {
-                        match lc.current_deadline() {
-                            Some((exp_unix, exp_mono))
-                                if now.unix_seconds >= exp_unix || now.monotonic >= exp_mono =>
-                            {
-                                lc.stop();
-                                Some(End::Expired)
-                            }
-                            Some((exp_unix, _))
-                                if exp_unix.saturating_sub(now.unix_seconds)
-                                    <= REFRESH_MARGIN_SECS =>
-                            {
-                                // Refresh fresh status proof before expiry without
-                                // holding Store lock. Failure immediately cuts off traffic!
-                                match PolicyStorage::open(&wd_history_dir) {
-                                    Ok(history) => {
-                                        lc.refresh(
-                                            wd_lease.borrow(),
-                                            &history,
-                                            &mut authority,
-                                            || Observation {
-                                                scope: &wd_scope,
-                                                clock: clock_now(),
-                                            },
-                                        );
-                                        match lc.state() {
-                                            PolicyState::Active(_) => None,
-                                            PolicyState::Revoked => Some(End::Revoked),
-                                            PolicyState::Expired => Some(End::Expired),
-                                            PolicyState::StorageFault => {
-                                                Some(End::HistoryUnavailable)
-                                            }
-                                            _ => Some(End::AuthorizationUnavailable),
-                                        }
-                                    }
-                                    Err(_) => {
-                                        lc.stop();
-                                        Some(End::HistoryUnavailable)
-                                    }
-                                }
-                            }
-                            Some(_) => None,
-                            None => Some(End::AuthorizationUnavailable),
-                        }
-                    } else {
-                        Some(End::AuthorizationUnavailable)
-                    };
-
-                    if let Some(reason) = cut_reason {
-                        // Lock-free immediate traffic cutoff BEFORE any Store interaction.
-                        wd_revoker.revoke();
-                        wd_invalidated.store(true, Ordering::Release);
-                        if let Ok(mut guard) = wd_reason.lock() {
-                            guard.get_or_insert(reason);
-                        }
-                        break;
-                    }
-                    thread::sleep(WATCHDOG_TICK);
-                }
-            })
-            .map_err(|_| "processFailed")?;
+        let deadline_controller = WindowsDeadlineController::start(
+            cutoff,
+            revoker.clone(),
+            Arc::clone(&lifecycle),
+            self.lease,
+            wd_scope,
+            self.history_dir.clone(),
+            self.enrolled.status_endpoint,
+            self.enrolled.issuer.key,
+        )?;
 
         Ok(WindowsSessionOwner {
             target_id: self.target_id,
@@ -399,10 +321,7 @@ impl StagedWindowsSession {
             supported_shells: self.supported_shells,
             terminal: RemoteTerminalSlot::new_unprepared(),
             transport_state: WindowsTransportState::Connected,
-            invalidated,
-            invalidated_reason,
-            watchdog_stop,
-            watchdog_thread: Some(watchdog_thread),
+            deadline_controller,
             last_shutdown: None,
         })
     }
@@ -437,10 +356,7 @@ pub(in crate::features::remote_bridge) struct WindowsSessionOwner {
     supported_shells: Vec<RemoteWindowsShell>,
     terminal: RemoteTerminalSlot,
     transport_state: WindowsTransportState,
-    invalidated: Arc<AtomicBool>,
-    invalidated_reason: Arc<Mutex<Option<End>>>,
-    watchdog_stop: Arc<AtomicBool>,
-    watchdog_thread: Option<JoinHandle<()>>,
+    deadline_controller: WindowsDeadlineController,
     last_shutdown: Option<WindowsShutdownReport>,
 }
 
@@ -464,7 +380,7 @@ impl WindowsSessionOwner {
     }
 
     pub(in crate::features::remote_bridge) fn is_active(&self) -> bool {
-        !self.invalidated.load(Ordering::Acquire)
+        self.deadline_controller.is_allowed_now()
             && !self.revoker.is_revoked()
             && self.transport_state == WindowsTransportState::Connected
             && self
@@ -486,17 +402,17 @@ impl WindowsSessionOwner {
     }
 
     pub(in crate::features::remote_bridge) fn invalidated_reason(&self) -> Option<End> {
-        self.invalidated_reason.lock().ok().and_then(|guard| *guard)
+        self.deadline_controller.invalidated_reason()
     }
 
     pub(in crate::features::remote_bridge) fn set_relay_enabled(&self, enabled: bool) {
         if let Some(relay) = self.relay.as_ref() {
-            relay.set_enabled(enabled && !self.invalidated.load(Ordering::Acquire));
+            relay.set_enabled(enabled && self.deadline_controller.is_allowed_now());
         }
     }
 
     pub(in crate::features::remote_bridge) fn relay_gate_state(&self) -> RelayGateState {
-        if self.invalidated.load(Ordering::Acquire) || self.revoker.is_revoked() {
+        if self.deadline_controller.is_invalidated() || self.revoker.is_revoked() {
             return RelayGateState::Revoked;
         }
         self.relay
@@ -505,7 +421,7 @@ impl WindowsSessionOwner {
     }
 
     pub(in crate::features::remote_bridge) fn recheck_relay_cleanup_drained(&self) -> bool {
-        if self.invalidated.load(Ordering::Acquire) || self.revoker.is_revoked() {
+        if self.deadline_controller.is_invalidated() || self.revoker.is_revoked() {
             return false;
         }
         self.relay
@@ -592,12 +508,10 @@ impl WindowsSessionOwner {
     }
 
     pub(in crate::features::remote_bridge) fn poll_health(&mut self) -> bool {
-        if self.invalidated.load(Ordering::Acquire) {
+        if self.deadline_controller.is_invalidated() {
             let reason = self
-                .invalidated_reason
-                .lock()
-                .ok()
-                .and_then(|guard| *guard)
+                .deadline_controller
+                .invalidated_reason()
                 .unwrap_or(End::AuthorizationUnavailable);
             let _ = self.close(reason, Instant::now() + NORMAL_CLOSE_BUDGET);
             return false;
@@ -763,16 +677,16 @@ impl WindowsSessionOwner {
             deadline
         };
 
-        // Step 1: Invalidate session & stop watchdog; revoke policy lifecycle.
+        // Step 1: Invalidate session, revoke lock-free cutoff & stop enforcer/refresh.
         self.transport_state = WindowsTransportState::Closing;
-        self.invalidated.store(true, Ordering::Release);
-        self.watchdog_stop.store(true, Ordering::Release);
         self.verified_endpoint = None;
-        if let Ok(mut lc) = self.lifecycle.lock() {
+        self.revoker.revoke();
+        self.deadline_controller.stop_and_join(deadline);
+        if let Ok(mut lc) = self.lifecycle.try_lock() {
             lc.stop();
         }
 
-        // Step 2: Immediately revoke local relay gate & abort active connections.
+        // Step 2: Confirm local relay gate revoked & active connections aborted.
         self.revoker.revoke();
 
         // Step 3: Stop remote managed terminal first (independent of network lane).
@@ -801,17 +715,6 @@ impl WindowsSessionOwner {
             }
             report
         });
-
-        // Join watchdog cleanly within remaining budget (or fallback 200ms).
-        if let Some(handle) = self.watchdog_thread.take() {
-            let wd_deadline = deadline.max(Instant::now() + EXIT_FALLBACK_BUDGET);
-            while !handle.is_finished() && Instant::now() < wd_deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
-        }
 
         // Step 5: Retire FrozenResources by verified file ID/handle ONLY after process drained.
         let process_drained = transport_close
@@ -876,7 +779,7 @@ impl Drop for WindowsSessionOwner {
         if self.ssh_process.is_some()
             || self.relay.is_some()
             || self.frozen.is_some()
-            || self.watchdog_thread.is_some()
+            || self.deadline_controller.has_live_threads()
         {
             let _ = self.close(End::Cancelled, Instant::now() + NORMAL_CLOSE_BUDGET);
         }

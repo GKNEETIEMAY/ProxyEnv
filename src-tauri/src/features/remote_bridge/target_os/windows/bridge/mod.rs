@@ -11,6 +11,8 @@ use std::{
 #[cfg(windows)]
 mod authority;
 #[cfg(windows)]
+mod deadline;
+#[cfg(windows)]
 mod handshake;
 #[cfg(windows)]
 pub(in crate::features::remote_bridge) mod remote_terminal;
