@@ -1070,6 +1070,7 @@ const en = {
   rbWindowsTerminalFailed: "Could not start or verify the Windows remote managed terminal.",
   rbWindowsTerminalSupervisionBlocked: "Windows managed proxy terminal is currently disabled because verified remote process supervision ownership is not yet connected. Plain manual SSH terminals are separate and do not apply RouteSpan managed proxy isolation.",
   rbWindowsSourceUnverified: "The target Windows authority could not verify the actual SSH client connection context and effective sshd policy. Forwarding stays blocked until authoritative source evidence is verified.",
+  rbWindowsAuthRefreshBusy: "Windows authorization refresh is in progress. Please retry in a moment.",
   rbPlatformClosing: "Closing", rbPlatformCleanupIncomplete: "Cleanup incomplete",
   rbRelayCleanupPending: "The previous relay was revoked. Waiting for its connections to close.",
   rbProbeLogin: "Sign in to check the platform",
@@ -1138,6 +1139,7 @@ const zh: Labels = {
   rbWindowsTerminalFailed: "未能启动或验证 Windows 远端托管终端。",
   rbWindowsTerminalSupervisionBlocked: "Windows 托管代理终端当前暂不可用：远端进程监督所有权通道尚未接通。普通手动 SSH 终端与 RouteSpan 托管代理终端相互独立，不会自动套用受管代理隔离。",
   rbWindowsSourceUnverified: "目标 Windows 权威组件无法核验真实 SSH 客户端来源上下文与对应生效 sshd 策略，转发保持阻断。",
+  rbWindowsAuthRefreshBusy: "Windows 授权状态正在刷新，请稍后重试。",
   rbPlatformClosing: "正在关闭", rbPlatformCleanupIncomplete: "清理尚未完成",
   rbRelayCleanupPending: "旧 Relay 已撤销，正在等待已有连接退出。",
   rbProbeLogin: "登录 SSH 并检查平台",
@@ -1192,6 +1194,7 @@ const ja: Labels = {
   rbWindowsTerminalFailed: "Windows リモート管理ターミナルを起動または検証できませんでした。",
   rbWindowsTerminalSupervisionBlocked: "検証済みのリモートプロセス監督チャネルが未接続のため、Windows 管理プロキシターミナルは現在無効です。通常の手動 SSH ターミナルとは別個であり、RouteSpan の管理プロキシ隔離は自動適用されません。",
   rbWindowsSourceUnverified: "対象 Windows オーソリティが実際の SSH 接続元コンテキストと有効な sshd ポリシーを検証できなかったため、転送は遮断されたままです。",
+  rbWindowsAuthRefreshBusy: "Windows 認可状態の更新中です。しばらくしてから再試行してください。",
   rbPlatformClosing: "終了中", rbPlatformCleanupIncomplete: "クリーンアップ未完了",
   rbRelayCleanupPending: "以前の Relay は失効しました。既存接続の終了を待っています。",
   rbProbeLogin: "SSH でログインして OS を確認",
@@ -1237,6 +1240,7 @@ const ko: Labels = {
   rbWindowsTerminalFailed: "Windows 원격 관리형 터미널을 시작하거나 검증하지 못했습니다.",
   rbWindowsTerminalSupervisionBlocked: "검증된 원격 프로세스 감독 소유권 채널이 아직 연결되지 않아 Windows 관리형 프록시 터미널이 현재 비활성화되어 있습니다. 일반 수동 SSH 터미널은 별개이며 RouteSpan 관리형 프록시 격리가 자동 적용되지 않습니다.",
   rbWindowsSourceUnverified: "대상 Windows 권한 서비스가 실제 SSH 클라이언트 연결 컨텍스트와 유효한 sshd 정책을 확인하지 못해 전달이 차단된 상태로 유지됩니다.",
+  rbWindowsAuthRefreshBusy: "Windows 권한 상태를 새로 고치는 중입니다. 잠시 후 다시 시도하세요.",
   rbPlatformClosing: "종료 중", rbPlatformCleanupIncomplete: "정리 미완료",
   rbRelayCleanupPending: "이전 Relay가 취소되었습니다. 기존 연결이 종료되기를 기다립니다.",
   rbProbeLogin: "SSH로 로그인해 플랫폼 확인",
@@ -1382,6 +1386,7 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (["windowsAuthRevoked", "windowsForwardPolicyRevoked"].includes(value)) return copy.rbWindowsRevokedHint;
   if (["windowsAuthExpired", "windowsForwardPolicyExpired"].includes(value)) return copy.rbWindowsExpiredHint;
   if (["windowsAuthUnsupported", "windowsHostTrustUnsupported", "windowsHostKeyMismatch", "windowsHandshakeFailed", "windowsIdentityFileUnsafe"].includes(value)) return copy.rbWindowsAuthUnsupported;
+  if (value === "windowsAuthorizationRefreshBusy") return copy.rbWindowsAuthRefreshBusy;
   if (value === "windowsForwardPolicySourceUnverified") return copy.rbWindowsSourceUnverified;
   if (["windowsListenerAuditFailed", "windowsPolicyDrift", "windowsForwardPolicyDrift"].includes(value)) return copy.rbWindowsListenerAuditFailed;
   if (["windowsForwardReceiptFailed", "windowsForwardReceiptInvalid", "windowsForwardVerificationClosed"].includes(value)) return copy.rbWindowsForwardReceiptFailed;

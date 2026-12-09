@@ -3673,3 +3673,185 @@ fn c_r05_sshd_policy_verified_source_match_drift_and_cache_isolation() {
 
     server.stop();
 }
+
+/// C-R06 (T22): When `routespan-win-status-refresh` holds `lifecycle.lock()`
+/// across slow network I/O, `WindowsSessionOwner::ensure_migration_authorized`
+/// and `commit_relay_migration` MUST NEVER block `remote_bridge::Store` (return
+/// retryable `windowsAuthorizationRefreshBusy` immediately), AND hard deadline
+/// cutoff MUST still override and cut off traffic immediately while `lifecycle`
+/// remains locked!
+#[test]
+fn c_r06_windows_refresh_lock_contention_never_blocks_store_or_hard_cutoff() {
+    use std::sync::{mpsc, Barrier};
+
+    let root = TempDirGuard::new("cr06-win-lock");
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let (bound, effective, key_path) =
+        make_bound_target_with_real_ssh_g(root.path(), "10.0.0.88", "winuser", 2222, &blob, "");
+
+    let (upstream_a, hits_a, stop_a) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let (upstream_b, hits_b, stop_b) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let proxy_ctx = make_active_proxy_context(&upstream_a, 30, "client:clash-verge:8888");
+
+    let ingress_holder = Arc::new(std::sync::Mutex::new(0u16));
+    let ingress_for_receipt = Arc::clone(&ingress_holder);
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
+    let engine = Arc::new(engine.with_test_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |_port, payload| {
+            let ingress = *ingress_for_receipt.lock().unwrap();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress))
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            stream
+                .write_all(payload)
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Ok(())
+        })),
+        Some(Arc::new(|_, _, _| Ok(()))),
+    ));
+    let mut server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+    let data_root = root.path().join("data");
+    let (client_pub, _) = init_test_client_key(&data_root);
+    let now = unix_now();
+    let payload = make_enrollment_payload_with_client(
+        "rev-cr06-01",
+        "10.0.0.88",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload).expect("enroll");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "cr06.json");
+
+    let ingress_for_spawn = Arc::clone(&ingress_holder);
+    let staged = establish_windows_network_bridge_at(
+        &data_root,
+        &bound,
+        &effective,
+        1,
+        18680,
+        30,
+        &proxy_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        move |args, _, _| {
+            let spec = &args[5];
+            let ingress_port: u16 = spec.rsplit(':').next().unwrap().parse().unwrap();
+            *ingress_for_spawn.lock().unwrap() = ingress_port;
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.88", &fp, &key_path),
+            })
+        },
+    )
+    .expect("establish staged Windows session");
+
+    let mut owner = staged.activate().expect("activate");
+    let stable_ingress = owner.ingress_port().expect("ingress port");
+
+    // Stage migration handle BEFORE holding lifecycle lock so we can test Phase-4 commit contention too.
+    let handle = owner
+        .migration_handle()
+        .expect("authorized migration handle");
+    let drain = handle
+        .begin_route_migration(Instant::now() + Duration::from_secs(2))
+        .expect("drain old generation");
+    assert!(drain.complete());
+
+    // Hold `lifecycle.lock()` on a real second thread via Barrier (simulating slow network refresh).
+    let lc_handle = owner.test_lifecycle_handle();
+    let lock_acquired = Arc::new(Barrier::new(2));
+    let (tx_release, rx_release) = mpsc::channel::<()>();
+    let b_lock = Arc::clone(&lock_acquired);
+    let holder_thread = thread::spawn(move || {
+        let _held = lc_handle
+            .lock()
+            .expect("hold lifecycle lock on refresh thread");
+        b_lock.wait();
+        let _ = rx_release.recv();
+    });
+    lock_acquired.wait();
+
+    let started = Instant::now();
+    assert_eq!(
+        owner.ensure_migration_authorized().unwrap_err(),
+        "windowsAuthorizationRefreshBusy"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "ensure_migration_authorized MUST NOT block on held lifecycle lock"
+    );
+    assert_eq!(
+        owner
+            .commit_relay_migration(
+                drain.staged_generation,
+                upstream_b.clone(),
+                Some("client:v2rayn:9999".into()),
+                31,
+            )
+            .unwrap_err(),
+        "windowsAuthorizationRefreshBusy"
+    );
+    assert_eq!(
+        hits_b.load(Ordering::SeqCst),
+        0,
+        "failed migration under refresh contention must NEVER open upstream B"
+    );
+
+    // Hard deadline cutoff fires IMMEDIATELY even while the refresh thread STILL holds `lifecycle`!
+    owner.force_cutoff_expired_for_test();
+    let started_exp = Instant::now();
+    assert_eq!(
+        owner.ensure_migration_authorized().unwrap_err(),
+        "windowsForwardPolicyExpired"
+    );
+    assert!(
+        started_exp.elapsed() < Duration::from_millis(200),
+        "hard cutoff check MUST remain lock-free while lifecycle is held"
+    );
+    // Active ingress rejects traffic immediately after hard cutoff (either refused or closed)!
+    if let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_ingress)) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).unwrap_or(0);
+        assert!(
+            !String::from_utf8_lossy(&buf[..n]).contains("PONG"),
+            "cutoff relay must block all traffic immediately"
+        );
+    }
+    assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+    let _ = tx_release.send(());
+    holder_thread.join().unwrap();
+    let (report, leftover) = owner.close(End::Expired, Instant::now() + Duration::from_secs(5));
+    assert!(leftover.is_none());
+    assert!(report.is_complete());
+    stop_a.store(true, Ordering::Release);
+    stop_b.store(true, Ordering::Release);
+    server.stop();
+}

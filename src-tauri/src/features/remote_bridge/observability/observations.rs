@@ -81,6 +81,7 @@ impl ErrorCategory {
             | "relayCleanupFailed"
             | "windowsAuthorityUnavailable"
             | "windowsAuthorityBusy"
+            | "windowsAuthorizationRefreshBusy"
             | "windowsAuthorityProtocolMismatch"
             | "windowsAuthorityAlreadyRunning"
             | "windowsAuthorityAdminUnavailable"

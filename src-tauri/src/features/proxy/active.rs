@@ -516,6 +516,15 @@ pub struct MigrationSelectionCommit {
     pub mutated: bool,
 }
 
+/// Typed error returned by `commit_migration_selection_transaction` separating
+/// `ActiveProxyStore` CAS/freshness failures from downstream Relay publish
+/// failures (C-R06).
+#[derive(Debug)]
+pub enum MigrationTransactionError<E> {
+    Selection(ProxyEnvError),
+    Publish(E),
+}
+
 /// Runs a live proxy discovery outside the Store lock and returns the verified
 /// active context, freshly observed candidates, and `applied_scan_seq` captured
 /// under the same Store lock snapshot for C-F06 Phase-4 CAS validation.
@@ -665,33 +674,126 @@ fn rollback_migration_selection_in(
     true
 }
 
-/// Atomically verifies `expected_revision`, `expected_scan_seq`, live endpoint,
-/// client identity, and instance ID under `ActiveProxyStore` lock and selects
-/// the candidate in memory without modifying local OS environment variables
-/// (DR04 + C-F06).
-pub fn commit_migration_selection(
+fn commit_migration_selection_transaction_in<T, E, FPublish>(
+    store: &mut ActiveProxyStore,
     expectation: &MigrationSelectionExpectation,
-) -> Result<MigrationSelectionCommit> {
-    with_snapshot(|store| commit_migration_selection_in(store, expectation))
+    publish_relay: FPublish,
+) -> std::result::Result<(MigrationSelectionCommit, T), MigrationTransactionError<E>>
+where
+    FPublish: FnOnce(&MigrationSelectionCommit) -> std::result::Result<T, E>,
+{
+    let commit = commit_migration_selection_in(store, expectation)
+        .map_err(MigrationTransactionError::Selection)?;
+    match publish_relay(&commit) {
+        Ok(published) => Ok((commit, published)),
+        Err(error) => {
+            if commit.mutated {
+                rollback_migration_selection_in(
+                    store,
+                    commit.context.revision,
+                    commit.previous_candidate,
+                    commit.previous_source,
+                );
+            }
+            Err(MigrationTransactionError::Publish(error))
+        }
+    }
 }
 
-/// Conditional version-checked compensation if `commit_route_migration` fails
-/// after `commit_migration_selection` succeeded. Only rolls back if no newer
-/// user selection or scan advanced `revision` (C-F06).
-pub fn rollback_migration_selection_if_current(
-    committed_revision: u64,
-    previous_candidate: Option<ProxyCandidate>,
-    previous_source: SelectionSource,
-) -> bool {
-    with_snapshot(|store| {
-        Ok(rollback_migration_selection_in(
-            store,
-            committed_revision,
-            previous_candidate,
-            previous_source,
+/// Atomically verifies `expectation`, commits the selection inside
+/// `ActiveProxyStore`, AND executes `publish_relay` WHILE STILL HOLDING the
+/// `ActiveProxyStore` mutex so no concurrent selection or scan can interleave
+/// between CAS and `Session::connections` `RouteBinding` publication (C-R06).
+///
+/// Lock hierarchy is strictly preserved:
+/// `remote_bridge::Store` -> `ActiveProxyStore` -> `Session::connections`.
+/// `publish_relay` MUST perform only bounded in-memory checks and
+/// `Session::connections` publication (zero network/process I/O).
+/// On `publish_relay` error, compensation runs inside the SAME critical section.
+pub fn commit_migration_selection_transaction<T, E, FPublish>(
+    expectation: &MigrationSelectionExpectation,
+    publish_relay: FPublish,
+) -> std::result::Result<(MigrationSelectionCommit, T), MigrationTransactionError<E>>
+where
+    FPublish: FnOnce(&MigrationSelectionCommit) -> std::result::Result<T, E>,
+{
+    let store_lock = STORE.get_or_init(|| Mutex::new(ActiveProxyStore::default()));
+    let mut store = store_lock.lock().map_err(|_| {
+        MigrationTransactionError::Selection(ProxyEnvError::Detection(
+            "active proxy state is unavailable".into(),
         ))
-    })
-    .unwrap_or(false)
+    })?;
+    commit_migration_selection_transaction_in(&mut store, expectation, publish_relay)
+}
+
+#[cfg(test)]
+pub(crate) struct TestActiveProxyStore(Mutex<ActiveProxyStore>);
+
+#[cfg(test)]
+impl TestActiveProxyStore {
+    pub(crate) fn new_with_scan(
+        candidates: Vec<ProxyCandidate>,
+        selected_id: &str,
+        source: SelectionSource,
+    ) -> (Self, ActiveProxyContext, u64) {
+        let mut store = ActiveProxyStore::default();
+        let initial = candidates
+            .iter()
+            .find(|c| c.id == selected_id)
+            .cloned()
+            .expect("selected candidate");
+        store.select(initial, source);
+        let (epoch, seq, _) = store.begin_scan();
+        assert!(store.apply_scan_if_current(epoch, seq, candidates, None, true));
+        let ctx = store.context.clone();
+        let applied_seq = store.applied_scan_seq;
+        (Self(Mutex::new(store)), ctx, applied_seq)
+    }
+
+    pub(crate) fn snapshot_with_candidates_and_seq(
+        &self,
+    ) -> (ActiveProxyContext, Vec<ProxyCandidate>, u64) {
+        let store = self.0.lock().expect("test store lock");
+        (
+            store.context.clone(),
+            store.candidates.clone(),
+            store.applied_scan_seq,
+        )
+    }
+
+    pub(crate) fn select_user(&self, candidate: ProxyCandidate) -> ActiveProxyContext {
+        let mut store = self.0.lock().expect("test store lock");
+        store.select(candidate, SelectionSource::User);
+        store.context.clone()
+    }
+
+    pub(crate) fn try_select_user(
+        &self,
+        candidate: ProxyCandidate,
+    ) -> std::result::Result<ActiveProxyContext, ()> {
+        let mut store = self.0.try_lock().map_err(|_| ())?;
+        store.select(candidate, SelectionSource::User);
+        Ok(store.context.clone())
+    }
+
+    pub(crate) fn apply_fresh_scan(&self, candidates: Vec<ProxyCandidate>) -> u64 {
+        let mut store = self.0.lock().expect("test store lock");
+        let (epoch, seq, _) = store.begin_scan();
+        let _ = store.apply_scan_if_current(epoch, seq, candidates, None, true);
+        store.applied_scan_seq
+    }
+
+    pub(crate) fn commit_transaction<T, E, FPublish>(
+        &self,
+        expectation: &MigrationSelectionExpectation,
+        publish_relay: FPublish,
+    ) -> std::result::Result<(MigrationSelectionCommit, T), MigrationTransactionError<E>>
+    where
+        FPublish: FnOnce(&MigrationSelectionCommit) -> std::result::Result<T, E>,
+    {
+        let mut store = self.0.lock().expect("test store lock");
+        commit_migration_selection_transaction_in(&mut store, expectation, publish_relay)
+    }
 }
 
 pub fn snapshot_status(selected: &[ProxyVariable]) -> Result<ProxyEnvironmentStatus> {

@@ -2435,10 +2435,13 @@ test("C-R04: Windows managed terminal supervision block is localized across four
     assert.equal(bridgeError("windowsForwardPolicyExpired", copy), copy.rbWindowsExpiredHint);
     assert.equal(bridgeError("windowsForwardPolicyDrift", copy), copy.rbWindowsListenerAuditFailed);
     assert.equal(bridgeError("windowsForwardPolicySourceUnverified", copy), copy.rbWindowsSourceUnverified);
+    assert.equal(bridgeError("windowsAuthorizationRefreshBusy", copy), copy.rbWindowsAuthRefreshBusy);
   }
   assert.equal(distinct.size, 4, "rbWindowsTerminalSupervisionBlocked must be localized in all 4 locales");
   const sourceUnverifiedSet = new Set(Object.values(remoteBridgeMessages).map(c => c.rbWindowsSourceUnverified));
   assert.equal(sourceUnverifiedSet.size, 4, "rbWindowsSourceUnverified must be localized in all 4 locales");
+  const refreshBusySet = new Set(Object.values(remoteBridgeMessages).map(c => c.rbWindowsAuthRefreshBusy));
+  assert.equal(refreshBusySet.size, 4, "rbWindowsAuthRefreshBusy must be localized in all 4 locales");
   const statusVue = readFileSync("src/features/remote-bridge/components/RemotePlatformStatus.vue", "utf8");
   assert.doesNotMatch(statusVue, /supportedShells/, "status UI must never claim terminal launchability from static supportedShells");
 });

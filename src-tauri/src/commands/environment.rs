@@ -97,10 +97,11 @@ mod tests {
 
     #[test]
     fn update_install_gate_allows_idle_and_blocks_during_install() {
+        let _serial = updates::serialize_update_gate_test();
         assert!(require_update_idle().is_ok());
         // Prepare update install lock (no active bridge) -> environment mutations must be rejected.
-        let lease =
-            updates::prepare_update_install(true).expect("prepare should succeed when idle");
+        let lease = updates::acquire_test_update_lease_when_idle(true)
+            .expect("prepare should succeed when idle");
         let blocked = require_update_idle();
         let _ = updates::release_update_install(lease);
         assert!(matches!(blocked, Err(ProxyEnvError::UpdateInProgress)));

@@ -448,10 +448,19 @@ impl WindowsSessionOwner {
 
     /// Verifies that this Windows production session still holds an active,
     /// non-revoked, non-expired authorization lease and verified remote endpoint
-    /// before permitting any upstream migration step (DR03 + DR10 + DR-T16).
+    /// before permitting any upstream migration step (DR03 + DR10 + DR-T16 + C-R06).
+    ///
+    /// Lock-order & responsiveness invariant (C-R06):
+    /// - Evaluates the lock-free `AuthorizationCutoff` FIRST so expiry, revocation,
+    ///   or clock rollback ALWAYS fails closed immediately even when a background
+    ///   status refresh holds `self.lifecycle`.
+    /// - Uses non-blocking `self.lifecycle.try_lock()` so `remote_bridge::Store`
+    ///   NEVER blocks waiting on status-refresh network I/O; if `lifecycle` is
+    ///   currently held by refresh, returns retryable `windowsAuthorizationRefreshBusy`.
     pub(in crate::features::remote_bridge) fn ensure_migration_authorized(
         &self,
     ) -> BridgeResult<()> {
+        self.deadline_controller.check_allowed_now()?;
         if !self.is_active() || self.verified_endpoint.is_none() {
             return Err(match self.invalidated_reason() {
                 Some(End::Revoked) => "windowsForwardPolicyRevoked".into(),
@@ -460,21 +469,38 @@ impl WindowsSessionOwner {
             });
         }
         let now = clock_now();
-        let lc = self.lifecycle.lock().map_err(|_| "stateUnavailable")?;
-        match lc.state() {
-            PolicyState::Active(_) => match lc.current_deadline() {
-                Some((exp_unix, exp_mono))
-                    if now.unix_seconds < exp_unix && now.monotonic < exp_mono =>
-                {
-                    Ok(())
-                }
-                _ => Err("windowsForwardPolicyExpired".into()),
+        match self.lifecycle.try_lock() {
+            Ok(lc) => match lc.state() {
+                PolicyState::Active(_) => match lc.current_deadline() {
+                    Some((exp_unix, exp_mono))
+                        if now.unix_seconds < exp_unix && now.monotonic < exp_mono =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err("windowsForwardPolicyExpired".into()),
+                },
+                PolicyState::Revoked => Err("windowsForwardPolicyRevoked".into()),
+                PolicyState::Expired => Err("windowsForwardPolicyExpired".into()),
+                PolicyState::StorageFault => Err("windowsHistoryUnavailable".into()),
+                _ => Err("windowsForwardPolicyDenied".into()),
             },
-            PolicyState::Revoked => Err("windowsForwardPolicyRevoked".into()),
-            PolicyState::Expired => Err("windowsForwardPolicyExpired".into()),
-            PolicyState::StorageFault => Err("windowsHistoryUnavailable".into()),
-            _ => Err("windowsForwardPolicyDenied".into()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Re-check lock-free cutoff in case hard expiry/revocation fired concurrently.
+                self.deadline_controller.check_allowed_now()?;
+                Err("windowsAuthorizationRefreshBusy".into())
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => Err("stateUnavailable".into()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_lifecycle_handle(&self) -> Arc<Mutex<OwnedPolicyLifecycle>> {
+        Arc::clone(&self.lifecycle)
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_cutoff_expired_for_test(&self) {
+        self.deadline_controller.force_cutoff_expired_for_test();
     }
 
     pub(in crate::features::remote_bridge) fn migration_handle(

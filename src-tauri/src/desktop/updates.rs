@@ -171,6 +171,32 @@ pub(crate) fn release_update_install(lease: u64) -> BridgeResult<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn serialize_update_gate_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+    let guard = TEST_SERIAL
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = wait_for_bridge_operations(Instant::now() + std::time::Duration::from_secs(5));
+    guard
+}
+
+#[cfg(test)]
+pub(crate) fn acquire_test_update_lease_when_idle(confirmed: bool) -> BridgeResult<u64> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let _ = wait_for_bridge_operations(deadline);
+        match prepare_update_install(confirmed) {
+            Ok(lease) => return Ok(lease),
+            Err(code) if code == "updateBusy" && Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(code) => return Err(code),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn activity(connected: bool) -> Activity {

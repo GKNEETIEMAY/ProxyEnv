@@ -79,6 +79,7 @@ fn command_error(
             | "remoteFailed"
             | "routeOutdated"
             | "stateUnavailable"
+            | "windowsAuthorizationRefreshBusy"
             | "skillBusy"
             | "logBusy"
     );

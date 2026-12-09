@@ -10,7 +10,7 @@ mod migration;
 use migration::compute_migration_candidate;
 pub use migration::migrate_network_upstream;
 #[cfg(test)]
-use migration::migrate_network_upstream_with;
+use migration::{migrate_network_upstream_with, migrate_network_upstream_with_tx};
 #[allow(dead_code)]
 #[path = "relay/codex_relay.rs"]
 mod codex_relay;

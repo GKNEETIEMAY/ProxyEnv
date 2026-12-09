@@ -1,7 +1,7 @@
 //! Controlled dynamic upstream migration orchestration for the active
-//! general-proxy lane (DR01–DR10, C-F06, C-F07).
+//! general-proxy lane (DR01–DR10, C-F06, C-F07, C-R06).
 //!
-//! Transaction & Lock-Order Invariants (C-F06):
+//! Transaction & Lock-Order Invariants (C-F06 + C-R06):
 //! - Strict global lock hierarchy across cross-Store commit:
 //!   `remote_bridge::Store` -> `ActiveProxyStore` -> `Session::connections`.
 //!   `ActiveProxyStore::refresh_store` only checks `has_active_proxy_bridge()`
@@ -10,11 +10,12 @@
 //! - Phases 2 & 3 (discovery, live endpoint probe, SSH fingerprint check, and
 //!   old-generation socket drain) run completely outside `Store` lock.
 //! - Phase 4 locks `remote_bridge::Store` FIRST, verifies session generation,
-//!   single-flight ticket, transport liveness, and Windows lease authorization
-//!   BEFORE touching `ActiveProxyStore` via CAS `commit_migration_selection`.
-//! - If `commit_route_migration` fails after `ActiveProxyStore` mutated,
-//!   version-checked conditional compensation restores the previous selection
-//!   ONLY if no newer user selection advanced `revision`.
+//!   single-flight ticket, transport liveness, and non-blocking Windows lease
+//!   authorization, and then enters `ActiveProxyStore::commit_migration_selection_transaction`
+//!   which holds `ActiveProxyStore` continuously across candidate CAS,
+//!   `Session::connections` `RouteBinding` publication, and (on failure)
+//!   immediate rollback — closing the inter-Store race window completely with
+//!   zero I/O under any lock.
 //! - Relay routing binds strictly to the finalized authoritative candidate
 //!   returned by `ActiveProxyStore`, never to an early Phase-2 clone.
 
@@ -24,8 +25,12 @@ use super::{
     EventAction, EventComponent, EventOutcome, NetworkMigrationCandidate, NetworkMigrationState,
     StateStore, Status, Summary,
 };
+#[cfg(test)]
+use crate::features::proxy::active::SelectionSource;
 use crate::features::proxy::{
-    active::{self, MigrationSelectionCommit, MigrationSelectionExpectation, SelectionSource},
+    active::{
+        self, MigrationSelectionCommit, MigrationSelectionExpectation, MigrationTransactionError,
+    },
     plan, ProxyCandidate, ProxyEndpoint, ProxyProtocol,
 };
 use std::time::{Duration, Instant};
@@ -76,13 +81,13 @@ pub(super) fn compute_migration_candidate(
 }
 
 /// Controlled dynamic upstream migration for the active general-proxy lane
-/// (DR01–DR10, C-F06, C-F07).
+/// (DR01–DR10, C-F06, C-F07, C-R06).
 pub fn migrate_network_upstream(
     candidate_id: String,
     expected_revision: u64,
     confirmed: bool,
 ) -> BridgeResult<Summary> {
-    migrate_network_upstream_with(
+    migrate_network_upstream_with_tx(
         store(),
         candidate_id,
         expected_revision,
@@ -96,19 +101,22 @@ pub fn migrate_network_upstream(
             crate::features::proxy::inspect_endpoint(endpoint)
                 .map_err(|_| "proxyUnavailable".to_owned())
         },
-        |expectation| {
-            active::commit_migration_selection(expectation).map_err(|error| match error {
-                crate::error::ProxyEnvError::ActiveProxyChanged => "activeChanged".to_owned(),
-                _ => "proxyUnavailable".to_owned(),
+        |expectation, publish| {
+            active::commit_migration_selection_transaction(expectation, publish).map_err(|err| {
+                match err {
+                    MigrationTransactionError::Selection(
+                        crate::error::ProxyEnvError::ActiveProxyChanged,
+                    ) => "activeChanged".to_owned(),
+                    MigrationTransactionError::Selection(_) => "proxyUnavailable".to_owned(),
+                    MigrationTransactionError::Publish(code) => code,
+                }
             })
-        },
-        |committed_rev, prev_cand, prev_src| {
-            active::rollback_migration_selection_if_current(committed_rev, prev_cand, prev_src);
         },
         ssh::fingerprint,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn migrate_network_upstream_with<
     FDiscover,
@@ -135,6 +143,61 @@ where
     FCommitSelection:
         FnOnce(&MigrationSelectionExpectation) -> BridgeResult<MigrationSelectionCommit>,
     FRollbackSelection: FnOnce(u64, Option<ProxyCandidate>, SelectionSource),
+    FFingerprint: FnOnce(&str) -> BridgeResult<String>,
+{
+    migrate_network_upstream_with_tx(
+        state_store,
+        candidate_id,
+        expected_revision,
+        confirmed,
+        drain_budget,
+        discover_fresh,
+        inspect_probe,
+        |expectation, publish| {
+            let selection_commit = commit_selection(expectation)?;
+            match publish(&selection_commit) {
+                Ok(published) => Ok((selection_commit, published)),
+                Err(code) => {
+                    if selection_commit.mutated {
+                        rollback_selection(
+                            selection_commit.context.revision,
+                            selection_commit.previous_candidate,
+                            selection_commit.previous_source,
+                        );
+                    }
+                    Err(code)
+                }
+            }
+        },
+        check_fingerprint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn migrate_network_upstream_with_tx<FDiscover, FInspect, FCommitTx, FFingerprint>(
+    state_store: &StateStore,
+    candidate_id: String,
+    expected_revision: u64,
+    confirmed: bool,
+    drain_budget: Duration,
+    discover_fresh: FDiscover,
+    inspect_probe: FInspect,
+    commit_transaction: FCommitTx,
+    check_fingerprint: FFingerprint,
+) -> BridgeResult<Summary>
+where
+    FDiscover: FnOnce() -> BridgeResult<(active::ActiveProxyContext, Vec<ProxyCandidate>, u64)>,
+    FInspect:
+        FnOnce(&ProxyEndpoint) -> BridgeResult<crate::features::proxy::ProxyEndpointInspection>,
+    FCommitTx: FnOnce(
+        &MigrationSelectionExpectation,
+        &mut dyn FnMut(
+            &MigrationSelectionCommit,
+        ) -> BridgeResult<(ProxyEndpoint, authenticated_relay::RouteBinding)>,
+    ) -> BridgeResult<(
+        MigrationSelectionCommit,
+        (ProxyEndpoint, authenticated_relay::RouteBinding),
+    )>,
     FFingerprint: FnOnce(&str) -> BridgeResult<String>,
 {
     if !confirmed {
@@ -476,18 +539,18 @@ where
         return fail_phase4_locked(&mut state, code);
     }
 
-    // 2) Atomically verify revision, scan_seq, endpoint, client_identity, and instance_id
-    //    and commit selection inside ActiveProxyStore (in-memory only, zero OS env edits).
-    let selection_commit = match commit_selection(&selection_expectation) {
-        Ok(commit) => commit,
-        Err(code) => return fail_phase4_locked(&mut state, code),
-    };
-
-    // 3) Derive authoritative endpoint & identity STRICTLY from ActiveProxyStore's
-    //    finalized candidate (never early Phase-2 `candidate.clone()`).
-    let authoritative_endpoint =
-        match plan::validate_and_normalize_endpoint(&active::endpoint(&selection_commit.candidate))
-        {
+    // 2) Single atomic cross-Store transaction (C-R06):
+    //    Holds `ActiveProxyStore` lock continuously across candidate CAS,
+    //    authoritative endpoint validation, `Session::connections` RouteBinding
+    //    publication, and (on failure) immediate rollback — zero I/O under lock
+    //    and zero interleave window between ActiveProxyStore and Relay!
+    let mut publish_relay = |selection_commit: &MigrationSelectionCommit| -> BridgeResult<(
+        ProxyEndpoint,
+        authenticated_relay::RouteBinding,
+    )> {
+        let authoritative_endpoint = match plan::validate_and_normalize_endpoint(&active::endpoint(
+            &selection_commit.candidate,
+        )) {
             Ok(endpoint)
                 if endpoint == next_endpoint
                     && selection_commit.candidate.client_identity == candidate.client_identity
@@ -495,51 +558,44 @@ where
             {
                 endpoint
             }
-            _ => {
-                if selection_commit.mutated {
-                    rollback_selection(
-                        selection_commit.context.revision,
-                        selection_commit.previous_candidate,
-                        selection_commit.previous_source,
-                    );
-                }
-                return fail_phase4_locked(&mut state, "activeChanged".into());
-            }
+            _ => return Err("activeChanged".into()),
         };
-    let committed_revision = selection_commit.context.revision;
-    let authoritative_identity = selection_commit.candidate.client_identity.clone();
-
-    // 4) Atomically commit RouteBinding inside Session::connections.
-    let commit_result: BridgeResult<authenticated_relay::RouteBinding> = if is_windows {
-        #[cfg(windows)]
-        {
-            match state.windows_session.as_mut() {
-                Some(session) => session.commit_relay_migration(
-                    drain.staged_generation,
-                    authoritative_endpoint.clone(),
-                    authoritative_identity.clone(),
-                    committed_revision,
-                ),
-                None => Err("bridgeUnavailable".into()),
+        let committed_revision = selection_commit.context.revision;
+        let authoritative_identity = selection_commit.candidate.client_identity.clone();
+        let binding = if is_windows {
+            #[cfg(windows)]
+            {
+                match state.windows_session.as_mut() {
+                    Some(session) => session.commit_relay_migration(
+                        drain.staged_generation,
+                        authoritative_endpoint.clone(),
+                        authoritative_identity,
+                        committed_revision,
+                    )?,
+                    None => return Err("bridgeUnavailable".into()),
+                }
             }
-        }
-        #[cfg(not(windows))]
-        {
-            Err("targetUnsupported".into())
-        }
-    } else if let Some(relay) = state.proxy_relay.as_ref() {
-        relay.commit_route_migration(
-            drain.staged_generation,
-            authoritative_endpoint.clone(),
-            authoritative_identity.clone(),
-            committed_revision,
-        )
-    } else {
-        Err("relayUnavailable".into())
+            #[cfg(not(windows))]
+            {
+                return Err("targetUnsupported".into());
+            }
+        } else if let Some(relay) = state.proxy_relay.as_ref() {
+            relay.commit_route_migration(
+                drain.staged_generation,
+                authoritative_endpoint.clone(),
+                authoritative_identity,
+                committed_revision,
+            )?
+        } else {
+            return Err("relayUnavailable".into());
+        };
+        Ok((authoritative_endpoint, binding))
     };
 
-    match commit_result {
-        Ok(binding) => {
+    match commit_transaction(&selection_expectation, &mut publish_relay) {
+        Ok((selection_commit, (authoritative_endpoint, binding))) => {
+            let committed_revision = selection_commit.context.revision;
+            let authoritative_identity = selection_commit.candidate.client_identity.clone();
             state.migration_in_flight = None;
             if let Some(proxy) = state.summary.proxy.as_mut() {
                 proxy.local = authoritative_endpoint.clone();
@@ -586,15 +642,6 @@ where
             );
             Ok(exposed_state_summary(&state))
         }
-        Err(code) => {
-            if selection_commit.mutated {
-                rollback_selection(
-                    committed_revision,
-                    selection_commit.previous_candidate,
-                    selection_commit.previous_source,
-                );
-            }
-            fail_phase4_locked(&mut state, code)
-        }
+        Err(code) => fail_phase4_locked(&mut state, code),
     }
 }

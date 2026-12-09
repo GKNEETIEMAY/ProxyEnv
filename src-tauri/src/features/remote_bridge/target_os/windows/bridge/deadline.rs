@@ -338,10 +338,38 @@ impl WindowsDeadlineController {
     }
 
     pub(super) fn is_allowed_now(&self) -> bool {
+        self.check_allowed_now().is_ok()
+    }
+
+    /// Lock-free authorization & hard-deadline check used by `ensure_migration_authorized`
+    /// without ever waiting on `lifecycle` mutex or network refresh I/O (C-R06).
+    pub(super) fn check_allowed_now(&self) -> BridgeResult<()> {
+        if self.invalidated.load(Ordering::Acquire) || self.revoker.is_revoked() {
+            return Err(match self.invalidated_reason() {
+                Some(End::Revoked) => "windowsForwardPolicyRevoked",
+                Some(End::Expired) => "windowsForwardPolicyExpired",
+                Some(End::HistoryUnavailable) => "windowsHistoryUnavailable",
+                _ => "windowsForwardPolicyDenied",
+            }
+            .into());
+        }
         let now = clock_now();
-        !self.invalidated.load(Ordering::Acquire)
-            && !self.revoker.is_revoked()
-            && self.cutoff.is_allowed_now(now.unix_seconds, now.monotonic)
+        match self.cutoff.check_now(now.unix_seconds, now.monotonic) {
+            Ok(()) => Ok(()),
+            Err(CutoffViolation::Revoked) => Err("windowsForwardPolicyRevoked".into()),
+            Err(CutoffViolation::Expired) => Err("windowsForwardPolicyExpired".into()),
+            Err(CutoffViolation::ClockRollback) => Err("windowsForwardPolicyDenied".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_cutoff_expired_for_test(&self) {
+        let _ = self.cutoff.check_now(u64::MAX, Instant::now());
+        self.revoker.revoke();
+        self.invalidated.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.invalidated_reason.lock() {
+            guard.get_or_insert(End::Expired);
+        }
     }
 
     pub(super) fn is_invalidated(&self) -> bool {

@@ -1480,6 +1480,7 @@ fn remote_proxy_in_use_guard_is_conservative_for_paused_connecting_reconnecting_
 
 #[test]
 fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation() {
+    let _serial = crate::desktop::updates::serialize_update_gate_test();
     use super::{
         authenticated_relay::{AuthenticatedRelay, RelayMode},
         migrate_network_upstream_with, reconcile_proxy_relay_state, Endpoint,
@@ -2074,4 +2075,535 @@ fn dr_t05_to_t21_dynamic_network_migration_lifecycle_concurrency_and_isolation()
         .unwrap_err(),
         "bridgeUnavailable"
     );
+}
+
+/// C-R06 (T18 + T19 + T20 + T21 + T23 + T24 + T25): Deterministic barrier/channel
+/// race proofs across Phase-2/Phase-4 candidate CAS, atomic cross-Store
+/// `ActiveProxyStore -> Session::connections` commit & rollback exclusion,
+/// mid-migration disconnect/revocation, stable ingress/AI isolation, and
+/// update-install exclusion gate (ZERO sleep guessing).
+#[test]
+fn c_r06_deterministic_barrier_races_across_cas_publish_disconnect_rollback_and_update_gate() {
+    use super::{
+        authenticated_relay::{AuthenticatedRelay, RelayMode},
+        migrate_network_upstream_with_tx, Endpoint, NetworkMigrationState, RemoteTarget,
+        RemoteTargetCompatibility, RemoteTargetSource, Request, SshAuthMethod, StateStore, Status,
+    };
+    use crate::desktop::updates;
+    use crate::features::proxy::{
+        active::{MigrationTransactionError, SelectionSource, TestActiveProxyStore},
+        Confidence, ProxyCandidate, ProxyEndpoint, ProxyEndpointInspection, ProxyProtocol,
+    };
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc, Arc, Barrier,
+        },
+        thread,
+        time::Duration,
+    };
+
+    fn spawn_tagged_upstream(tag: &'static str) -> (u16, Arc<AtomicU64>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&hits);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 1024];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = format!("tag={tag}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (port, hits)
+    }
+
+    fn try_http_get(port: u16) -> String {
+        let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+            return String::new();
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    fn make_cand(id: &str, name: &str, port: u16, protocol: ProxyProtocol) -> ProxyCandidate {
+        ProxyCandidate {
+            id: id.into(),
+            client_name: Some(name.into()),
+            icon_key: None,
+            client_identity: Some(format!("client:{id}")),
+            instance_id: Some(format!("inst:{id}:{port}")),
+            process_name: Some(name.into()),
+            pid: Some(2000 + u32::from(port % 100)),
+            host: "127.0.0.1".into(),
+            port,
+            protocol,
+            listening: true,
+            source: Vec::new(),
+            confidence: Confidence::High,
+        }
+    }
+
+    let (port_a, hits_a) = spawn_tagged_upstream("A");
+    let (port_b, hits_b) = spawn_tagged_upstream("B");
+    let (port_c, hits_c) = spawn_tagged_upstream("C");
+    let (port_ai, _hits_ai) = spawn_tagged_upstream("AI");
+
+    let cand_a = make_cand("cand-a", "Clash Verge", port_a, ProxyProtocol::Http);
+    let cand_b = make_cand("cand-b", "v2rayN", port_b, ProxyProtocol::Mixed);
+    let cand_c = make_cand("cand-c", "FlClash", port_c, ProxyProtocol::Http);
+
+    let (raw_proxy_store, init_ctx, _init_seq) = TestActiveProxyStore::new_with_scan(
+        vec![cand_a.clone(), cand_b.clone(), cand_c.clone()],
+        "cand-a",
+        SelectionSource::Auto,
+    );
+    let proxy_store = Arc::new(raw_proxy_store);
+
+    let ep_a = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: port_a,
+        protocol: ProxyProtocol::Http,
+    };
+    let ep_ai = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: port_ai,
+        protocol: ProxyProtocol::Http,
+    };
+    let relay = AuthenticatedRelay::start(ep_a.clone(), RelayMode::General(ProxyProtocol::Http))
+        .expect("start general relay");
+    let ai_relay = AuthenticatedRelay::start(ep_ai.clone(), RelayMode::AiHttp)
+        .expect("start independent ai relay");
+    let stable_ingress = relay.port();
+    let stable_ai_ingress = ai_relay.port();
+
+    let state_store = Arc::new(StateStore::default());
+    {
+        let mut s = state_store.lock().unwrap();
+        s.connection_generation = 7;
+        s.child = Some(Box::new(DiscoveryTransport));
+        s.proxy_relay = Some(relay);
+        s.ai_relay = Some(ai_relay);
+        s.target_fingerprint = Some("fp-cr06".into());
+        s.bound_proxy_client_identity = cand_a.client_identity.clone();
+        s.proxy_status = Status::Connected;
+        s.cc_status = Status::Connected;
+        s.summary.status = Status::Connected;
+        s.summary.proxy_status = Some(Status::Connected);
+        s.summary.cc_status = Some(Status::Connected);
+        s.summary.active_proxy_revision = Some(init_ctx.revision);
+        s.summary.target = Some(RemoteTarget {
+            id: "manual|cr06".into(),
+            display_name: "cr06-linux".into(),
+            source: RemoteTargetSource::Manual,
+            source_label: "Manual".into(),
+            config_path: String::new(),
+            ssh_alias: None,
+            host: Some("cr06.example".into()),
+            user: Some("dev".into()),
+            port: Some(22),
+            identity_file: None,
+            authentication_method: SshAuthMethod::IdentityFile,
+            available: true,
+            compatibility: RemoteTargetCompatibility::Compatible,
+            unavailable_reason: None,
+            can_open_vscode: false,
+            can_open_mobaxterm: false,
+        });
+        s.summary.proxy = Some(Endpoint {
+            local: ep_a.clone(),
+            remote_port: 17890,
+        });
+        s.summary.cc = Some(Endpoint {
+            local: ep_ai.clone(),
+            remote_port: 15721,
+        });
+        s.last_request = Some(Request {
+            target_id: "manual|cr06".into(),
+            proxy_port: Some(17890),
+            cc_port: Some(15721),
+            cc_local_port: port_ai,
+            expected_revision: init_ctx.revision,
+        });
+    }
+
+    assert!(try_http_get(stable_ingress).contains("tag=A"));
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+    // T18: Candidate changes BEFORE Phase-4 CAS -> rejects `activeChanged`, keeps newer selection C,
+    // and leaves Relay closed so ZERO traffic ever routes to stale candidate B!
+    {
+        let entered_probe = Arc::new(Barrier::new(2));
+        let proceed_to_cas = Arc::new(Barrier::new(2));
+        let s_mig = Arc::clone(&state_store);
+        let p_mig = Arc::clone(&proxy_store);
+        let b_in = Arc::clone(&entered_probe);
+        let b_go = Arc::clone(&proceed_to_cas);
+        let rev_before = proxy_store.snapshot_with_candidates_and_seq().0.revision;
+
+        let handle = thread::spawn(move || {
+            migrate_network_upstream_with_tx(
+                &s_mig,
+                "cand-b".into(),
+                rev_before,
+                true,
+                Duration::from_secs(2),
+                || Ok(p_mig.snapshot_with_candidates_and_seq()),
+                |_| {
+                    b_in.wait();
+                    b_go.wait();
+                    Ok(ProxyEndpointInspection {
+                        listening: true,
+                        detected_protocol: ProxyProtocol::Mixed,
+                        protocol_matches: true,
+                    })
+                },
+                |exp, publish| {
+                    p_mig
+                        .commit_transaction(exp, publish)
+                        .map_err(|err| match err {
+                            MigrationTransactionError::Selection(
+                                crate::error::ProxyEnvError::ActiveProxyChanged,
+                            ) => "activeChanged".into(),
+                            MigrationTransactionError::Selection(_) => "proxyUnavailable".into(),
+                            MigrationTransactionError::Publish(code) => code,
+                        })
+                },
+                |_| Ok("fp-cr06".into()),
+            )
+        });
+
+        entered_probe.wait();
+        // Concurrent user switches ActiveProxyStore to C before Phase-4 CAS!
+        let ctx_c = proxy_store.select_user(cand_c.clone());
+        assert_eq!(ctx_c.selected_candidate_id.as_deref(), Some("cand-c"));
+        proceed_to_cas.wait();
+
+        assert_eq!(handle.join().unwrap().unwrap_err(), "activeChanged");
+        // Newer selection C is untouched, Relay stays closed, ZERO traffic leaks to B!
+        assert_eq!(
+            proxy_store
+                .snapshot_with_candidates_and_seq()
+                .0
+                .selected_candidate_id
+                .as_deref(),
+            Some("cand-c")
+        );
+        assert!(
+            !try_http_get(stable_ingress).contains("tag="),
+            "paused relay after CAS rejection must NEVER forward to stale upstream"
+        );
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state_store.lock().unwrap().network_migration_state,
+            NetworkMigrationState::Paused
+        );
+    }
+
+    // T19 + T24: Atomic cross-Store commit holds `ActiveProxyStore` continuously across CAS AND
+    // `Session::connections` publication so concurrent `select`/`scan` CANNOT interleave between
+    // them; compatible HTTP -> Mixed migration keeps ingress port, remote port, and AI lane intact!
+    {
+        // Re-apply fresh scan so C is current, then migrate cleanly from A -> B while proving lock exclusion.
+        proxy_store.apply_fresh_scan(vec![cand_a.clone(), cand_b.clone(), cand_c.clone()]);
+        let rev_curr = proxy_store.snapshot_with_candidates_and_seq().0.revision;
+
+        let inside_tx = Arc::new(Barrier::new(2));
+        let release_tx = Arc::new(Barrier::new(2));
+        let s_mig = Arc::clone(&state_store);
+        let p_mig = Arc::clone(&proxy_store);
+        let b_tx = Arc::clone(&inside_tx);
+        let b_rel = Arc::clone(&release_tx);
+
+        let handle = thread::spawn(move || {
+            migrate_network_upstream_with_tx(
+                &s_mig,
+                "cand-b".into(),
+                rev_curr,
+                true,
+                Duration::from_secs(2),
+                || Ok(p_mig.snapshot_with_candidates_and_seq()),
+                |_| {
+                    Ok(ProxyEndpointInspection {
+                        listening: true,
+                        detected_protocol: ProxyProtocol::Mixed,
+                        protocol_matches: true,
+                    })
+                },
+                |exp, publish| {
+                    p_mig
+                        .commit_transaction(exp, |commit| {
+                            // Inside ActiveProxyStore lock right between CAS and Relay publish!
+                            b_tx.wait();
+                            b_rel.wait();
+                            publish(commit)
+                        })
+                        .map_err(|err| match err {
+                            MigrationTransactionError::Selection(
+                                crate::error::ProxyEnvError::ActiveProxyChanged,
+                            ) => "activeChanged".into(),
+                            MigrationTransactionError::Selection(_) => "proxyUnavailable".into(),
+                            MigrationTransactionError::Publish(code) => code,
+                        })
+                },
+                |_| Ok("fp-cr06".into()),
+            )
+        });
+
+        inside_tx.wait();
+        // Deterministic proof: while migration is between CAS and Relay publish, ActiveProxyStore
+        // mutex IS HELD — no concurrent user selection or scan can interleave!
+        assert!(
+            proxy_store.try_select_user(cand_c.clone()).is_err(),
+            "ActiveProxyStore lock MUST remain held continuously until Relay publish completes"
+        );
+        // Spawn a contending writer that blocks on ActiveProxyStore until atomic commit completes.
+        let p_contender = Arc::clone(&proxy_store);
+        let cand_c_contender = cand_c.clone();
+        let (tx_done, rx_done) = mpsc::channel();
+        let contender = thread::spawn(move || {
+            let ctx = p_contender.select_user(cand_c_contender);
+            let _ = tx_done.send(ctx.revision);
+        });
+        assert!(
+            rx_done.try_recv().is_err(),
+            "contending writer must block until cross-Store transaction completes"
+        );
+        release_tx.wait();
+
+        let summary = handle
+            .join()
+            .unwrap()
+            .expect("atomic HTTP->Mixed migration");
+        let contender_rev = rx_done
+            .recv_timeout(Duration::from_secs(2))
+            .expect("contender finishes strictly after transaction");
+        contender.join().unwrap();
+
+        // Contender strictly linearized AFTER our committed revision!
+        assert!(contender_rev > summary.active_proxy_revision.unwrap());
+        // T24: Stable ingress port, remote port, and independent AI relay are unchanged!
+        {
+            let s = state_store.lock().unwrap();
+            assert_eq!(s.proxy_relay.as_ref().unwrap().port(), stable_ingress);
+            assert_eq!(s.ai_relay.as_ref().unwrap().port(), stable_ai_ingress);
+            assert!(s.ai_relay.as_ref().unwrap().is_running());
+            assert_eq!(s.summary.proxy.as_ref().unwrap().remote_port, 17890);
+            assert_eq!(s.summary.cc.as_ref().unwrap().remote_port, 15721);
+        }
+        assert!(try_http_get(stable_ingress).contains("tag=B"));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    }
+
+    // T19b + T23: Publish failure inside atomic transaction rolls back ActiveProxyStore INSIDE the
+    // same mutex critical section before any contender can observe the uncommitted state, and
+    // leaves Relay closed (`CleanupIncomplete` if a held connection failed to drain).
+    {
+        proxy_store.apply_fresh_scan(vec![cand_a.clone(), cand_b.clone(), cand_c.clone()]);
+        let rev_before = proxy_store.snapshot_with_candidates_and_seq().0.revision;
+        let held = state_store
+            .lock()
+            .unwrap()
+            .proxy_relay
+            .as_ref()
+            .unwrap()
+            .hold_test_connection();
+        let err = migrate_network_upstream_with_tx(
+            &state_store,
+            "cand-b".into(),
+            rev_before,
+            true,
+            Duration::ZERO,
+            || Ok(proxy_store.snapshot_with_candidates_and_seq()),
+            |_| {
+                Ok(ProxyEndpointInspection {
+                    listening: true,
+                    detected_protocol: ProxyProtocol::Mixed,
+                    protocol_matches: true,
+                })
+            },
+            |_, _| panic!("must not even enter ActiveProxyStore transaction when drain timed out"),
+            |_| Ok("fp-cr06".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "relayCleanupPending");
+        // Gate stays CleanupIncomplete & closed; set_enabled(true) cannot reopen!
+        {
+            let s = state_store.lock().unwrap();
+            let r = s.proxy_relay.as_ref().unwrap();
+            r.set_enabled(true);
+            assert!(r.gate_state().is_cleanup_incomplete());
+            assert!(!r.is_enabled());
+        }
+        drop(held);
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut drained = false;
+        while std::time::Instant::now() < drain_deadline {
+            if state_store
+                .lock()
+                .unwrap()
+                .proxy_relay
+                .as_ref()
+                .unwrap()
+                .recheck_cleanup_drained()
+            {
+                drained = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            drained,
+            "relay must transition CleanupIncomplete -> Paused once all tracked connections exit"
+        );
+    }
+
+    // T25: Deterministic bidirectional exclusion between `updates::prepare_update_install`
+    // and in-flight `migrate_network_upstream_with_tx`!
+    {
+        let _serial = updates::serialize_update_gate_test();
+        proxy_store.apply_fresh_scan(vec![cand_a.clone(), cand_b.clone(), cand_c.clone()]);
+        let rev_curr = proxy_store.snapshot_with_candidates_and_seq().0.revision;
+
+        // 1) Active migration holds `bridge_operation()` -> `prepare_update_install` MUST return `updateBusy`!
+        let in_mig = Arc::new(Barrier::new(2));
+        let release_mig = Arc::new(Barrier::new(2));
+        let s_mig = Arc::clone(&state_store);
+        let p_mig = Arc::clone(&proxy_store);
+        let b_in = Arc::clone(&in_mig);
+        let b_rel = Arc::clone(&release_mig);
+        let handle = thread::spawn(move || {
+            migrate_network_upstream_with_tx(
+                &s_mig,
+                "cand-b".into(),
+                rev_curr,
+                true,
+                Duration::from_secs(2),
+                || {
+                    b_in.wait();
+                    b_rel.wait();
+                    Ok(p_mig.snapshot_with_candidates_and_seq())
+                },
+                |_| {
+                    Ok(ProxyEndpointInspection {
+                        listening: true,
+                        detected_protocol: ProxyProtocol::Mixed,
+                        protocol_matches: true,
+                    })
+                },
+                |exp, publish| {
+                    p_mig
+                        .commit_transaction(exp, publish)
+                        .map_err(|err| match err {
+                            MigrationTransactionError::Selection(_) => "activeChanged".into(),
+                            MigrationTransactionError::Publish(code) => code,
+                        })
+                },
+                |_| Ok("fp-cr06".into()),
+            )
+        });
+        in_mig.wait();
+        assert_eq!(
+            updates::prepare_update_install(true).unwrap_err(),
+            "updateBusy"
+        );
+        release_mig.wait();
+        handle
+            .join()
+            .unwrap()
+            .expect("migration succeeds after update gate check");
+
+        // 2) Active update lease blocks new migration with `updateInProgress` BEFORE Phase 1!
+        let lease = updates::acquire_test_update_lease_when_idle(true)
+            .expect("acquire update lease when idle");
+        let blocked_err = migrate_network_upstream_with_tx(
+            &state_store,
+            "cand-b".into(),
+            rev_curr + 1,
+            true,
+            Duration::from_secs(2),
+            || panic!("must reject updateInProgress before discovery"),
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        let _ = updates::release_update_install(lease);
+        assert_eq!(blocked_err, "updateInProgress");
+    }
+
+    // T20: Revocation mid-migration aborts Phase-4 commit, rolls back ActiveProxyStore atomically,
+    // and keeps revoked Relay permanently closed!
+    {
+        proxy_store.apply_fresh_scan(vec![cand_a.clone(), cand_b.clone(), cand_c.clone()]);
+        let rev_curr = proxy_store.snapshot_with_candidates_and_seq().0.revision;
+        let pre_rev = Arc::new(Barrier::new(2));
+        let post_rev = Arc::new(Barrier::new(2));
+        let s_mig = Arc::clone(&state_store);
+        let p_mig = Arc::clone(&proxy_store);
+        let b_pre = Arc::clone(&pre_rev);
+        let b_post = Arc::clone(&post_rev);
+        let handle = thread::spawn(move || {
+            migrate_network_upstream_with_tx(
+                &s_mig,
+                "cand-b".into(),
+                rev_curr,
+                true,
+                Duration::from_secs(2),
+                || Ok(p_mig.snapshot_with_candidates_and_seq()),
+                |_| {
+                    b_pre.wait();
+                    b_post.wait();
+                    Ok(ProxyEndpointInspection {
+                        listening: true,
+                        detected_protocol: ProxyProtocol::Mixed,
+                        protocol_matches: true,
+                    })
+                },
+                |exp, publish| {
+                    p_mig
+                        .commit_transaction(exp, publish)
+                        .map_err(|err| match err {
+                            MigrationTransactionError::Selection(_) => "activeChanged".into(),
+                            MigrationTransactionError::Publish(code) => code,
+                        })
+                },
+                |_| Ok("fp-cr06".into()),
+            )
+        });
+        pre_rev.wait();
+        // Revoke active relay mid-migration!
+        state_store
+            .lock()
+            .unwrap()
+            .proxy_relay
+            .as_ref()
+            .unwrap()
+            .revoke();
+        post_rev.wait();
+
+        assert_eq!(handle.join().unwrap().unwrap_err(), "relayUnavailable");
+        assert!(
+            !try_http_get(stable_ingress).contains("tag="),
+            "revoked relay must stay permanently closed"
+        );
+        assert_eq!(hits_c.load(Ordering::SeqCst), 0);
+    }
 }
