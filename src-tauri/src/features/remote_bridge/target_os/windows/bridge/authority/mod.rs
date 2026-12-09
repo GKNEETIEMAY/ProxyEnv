@@ -31,9 +31,11 @@ pub use client::load_verified_client_auth_key;
 pub use client::AuthorityClient;
 #[cfg(test)]
 pub(super) use policy::{
-    hash_sshd_config_with_includes, parse_effective_sshd_output, parse_sc_qc_binary_path,
-    parse_sc_queryex_running_pid, permit_listen_allows_range,
-    verify_effective_sshd_policy_evidence, SshdPolicyInspection,
+    config_has_conditional_match_blocks, hash_sshd_config_with_includes,
+    parse_effective_sshd_output, parse_sc_qc_binary_path, parse_sc_queryex_running_pid,
+    permit_listen_allows_range, verify_authorized_keys_forwarding_policy,
+    verify_effective_sshd_policy_evidence, SshSourceContextEvidence, SshdPolicyInspection,
+    VerifiedSshConnectionContext,
 };
 #[cfg(test)]
 pub(super) use protocol::sign_privileged_request;

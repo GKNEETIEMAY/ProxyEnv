@@ -6,13 +6,14 @@
 
 use super::{
     authority::{
-        hash_sshd_config_with_includes, init_client_auth_key, load_verified_client_auth_key,
-        parse_effective_sshd_output, parse_sc_qc_binary_path, parse_sc_queryex_running_pid,
-        permit_listen_allows_range, run_authority_cli, sign_privileged_request, unix_now,
+        config_has_conditional_match_blocks, hash_sshd_config_with_includes, init_client_auth_key,
+        load_verified_client_auth_key, parse_effective_sshd_output, parse_sc_qc_binary_path,
+        parse_sc_queryex_running_pid, permit_listen_allows_range, run_authority_cli,
+        sign_privileged_request, unix_now, verify_authorized_keys_forwarding_policy,
         verify_effective_sshd_policy_evidence, AuthorityClient, AuthorityEngine, AuthorityServer,
         AuthorityWireRequest, AuthorityWireResponse, EnrollmentLookup, EnrollmentStore,
-        OwnerEnrollmentPayload, PrivilegedWireOp, SignedEnrollmentBundle, SshdPolicyInspection,
-        TrustedIssuerEntry, TrustedIssuersFile,
+        OwnerEnrollmentPayload, PrivilegedWireOp, SignedEnrollmentBundle, SshSourceContextEvidence,
+        SshdPolicyInspection, TrustedIssuerEntry, TrustedIssuersFile, VerifiedSshConnectionContext,
     },
     deadline::WindowsDeadlineController,
     handshake::{
@@ -525,7 +526,7 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
     let engine = Arc::new(engine.with_test_hooks(
         None,
         None,
-        Some(Arc::new(move |_| {
+        Some(Arc::new(move |_, _, _| {
             if drift_hook.load(Ordering::Acquire) {
                 Err("windowsPolicyDrift".into())
             } else {
@@ -621,7 +622,7 @@ fn c_t03_to_t06_authority_freshness_drift_revocation_and_lockfree_watchdog_cutof
             let _ = stream.shutdown(std::net::Shutdown::Both);
             Ok(())
         })),
-        Some(Arc::new(|_| Ok(()))),
+        Some(Arc::new(|_, _, _| Ok(()))),
     ));
     let server2 = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -976,7 +977,7 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
             })
         })),
         None,
-        Some(Arc::new(|_| Ok(()))),
+        Some(Arc::new(|_, _, _| Ok(()))),
     ));
     let server_wild = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1051,7 +1052,7 @@ fn c_t13_t14_listener_audit_and_forwarded_receipt_validation() {
             let _ = s.shutdown(std::net::Shutdown::Both);
             Ok(())
         })),
-        Some(Arc::new(|_| Ok(()))),
+        Some(Arc::new(|_, _, _| Ok(()))),
     ));
     let server_bad_rcpt = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1566,7 +1567,7 @@ fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed
             let _ = stream.shutdown(std::net::Shutdown::Both);
             Ok(())
         })),
-        Some(Arc::new(|_| Ok(()))),
+        Some(Arc::new(|_, _, _| Ok(()))),
     ));
     let server = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -2204,7 +2205,7 @@ fn c_f01_production_policy_verifier_fails_closed_and_detects_sshd_drift() {
     let prod_lease_err = auth_client
         .request_lease(&lease_scope, 60, Instant::now() + Duration::from_secs(5))
         .expect_err("default production AuthorityEngine must NEVER approve unverified sshd");
-    assert_eq!(prod_lease_err, "windowsForwardPolicyDrift");
+    assert_eq!(prod_lease_err, "windowsForwardPolicySourceUnverified");
 
     // Status query for active (non-revoked) review MUST also fail closed under default verifier!
     let rev_key = HistoryKey {
@@ -2286,71 +2287,100 @@ fn c_f01_production_policy_verifier_fails_closed_and_detects_sshd_drift() {
         "editing an Include file must change sshd_config_digest"
     );
 
-    // 4. Effective `sshd -T` parser & `PermitListen` range verification.
-    let (gw, fwd, permit, denied) = parse_effective_sshd_output(
-        "port 2222\ngatewayports no\nallowtcpforwarding remote\npermitlisten 127.0.0.1:18000 127.0.0.1:18500\n",
+    // 4. Effective `sshd -T` parser & strict `PermitListen` range verification.
+    let parsed = parse_effective_sshd_output(
+        "port 2222\ngatewayports no\ndisableforwarding no\nallowtcpforwarding remote\npermitlisten 127.0.0.1:18000 127.0.0.1:18500\n",
         "winuser",
+        "192.168.10.20",
     );
-    assert_eq!(gw, "no");
-    assert_eq!(fwd, "remote");
-    assert!(!denied);
-    assert!(permit_listen_allows_range(&permit, 18500, 18500));
-    assert!(!permit_listen_allows_range(&permit, 18000, 19000));
+    assert_eq!(parsed.gateway_ports, "no");
+    assert_eq!(parsed.disable_forwarding, "no");
+    assert_eq!(parsed.allow_tcp_forwarding, "remote");
+    assert!(!parsed.account_denied);
+    assert!(!parsed.group_policy_unverified);
+    assert!(!parsed.authorized_keys_command_unverified);
+    assert!(permit_listen_allows_range(
+        &parsed.permit_listen,
+        18500,
+        18500
+    ));
+    assert!(!permit_listen_allows_range(
+        &parsed.permit_listen,
+        18000,
+        19000
+    ));
     assert!(!permit_listen_allows_range("none", 18500, 18500));
     assert!(!permit_listen_allows_range("0.0.0.0:*", 18500, 18500));
     assert!(permit_listen_allows_range("127.0.0.1:*", 18000, 19000));
-    assert!(permit_listen_allows_range("any", 18000, 19000));
+    // C-R05: OpenSSH default `PermitListen any` MUST NOT be auto-approved!
+    assert!(!permit_listen_allows_range("any", 18000, 19000));
 
-    let (_, _, _, denied_user) = parse_effective_sshd_output(
-        "gatewayports no\nallowtcpforwarding remote\ndenyusers winuser\n",
+    let denied_parsed = parse_effective_sshd_output(
+        "gatewayports no\ndisableforwarding no\nallowtcpforwarding remote\ndenyusers winuser\n",
         "winuser",
+        "192.168.10.20",
     );
     assert!(
-        denied_user,
+        denied_parsed.account_denied,
         "DenyUsers matching enrolled account must be flagged"
     );
 
     // 5. Full evidence drift matrix against `verify_effective_sshd_policy_evidence`.
+    let verified_ctx = VerifiedSshConnectionContext {
+        service_instance_id: "pid:4820:ct:133700000000000000".into(),
+        target_addr: "10.0.0.61".into(),
+        ssh_port: 2222,
+        account: "winuser".into(),
+        source_addr: "192.168.10.20".into(),
+        generation: 1,
+    };
     let baseline = SshdPolicyInspection {
         sshd_path: r"C:\Windows\System32\OpenSSH\sshd.exe".into(),
         sshd_config_path: main_cfg.to_string_lossy().into_owned(),
         sshd_binary_sha256: payload.sshd_service_digest.clone(),
         sshd_config_sha256: payload.sshd_config_digest.clone(),
+        service_instance_id: Some(verified_ctx.service_instance_id.clone()),
+        target_addr: verified_ctx.target_addr.clone(),
+        source_addr: verified_ctx.source_addr.clone(),
         ssh_port: 2222,
         service_running: true,
         running_binary_verified: true,
         gateway_ports: "no".into(),
+        disable_forwarding: "no".into(),
         allow_tcp_forwarding: "remote".into(),
         permit_listen: "127.0.0.1:*".into(),
+        account_access_denied: false,
+        authorized_keys_forwarding_verified: true,
         policy_compliant: true,
     };
-    assert!(verify_effective_sshd_policy_evidence(&payload, &baseline).is_ok());
+    assert!(verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &baseline).is_ok());
 
     let mut stopped = baseline.clone();
     stopped.service_running = false;
     assert_eq!(
-        verify_effective_sshd_policy_evidence(&payload, &stopped).unwrap_err(),
+        verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &stopped).unwrap_err(),
         "windowsForwardPolicyDrift"
     );
 
     let mut unverified_bin = baseline.clone();
     unverified_bin.running_binary_verified = false;
     assert_eq!(
-        verify_effective_sshd_policy_evidence(&payload, &unverified_bin).unwrap_err(),
+        verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &unverified_bin)
+            .unwrap_err(),
         "windowsForwardPolicyDrift"
     );
 
     let mut wrong_bin = baseline.clone();
     wrong_bin.sshd_binary_sha256 = "f".repeat(64);
     assert_eq!(
-        verify_effective_sshd_policy_evidence(&payload, &wrong_bin).unwrap_err(),
+        verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &wrong_bin).unwrap_err(),
         "windowsForwardPolicyDrift"
     );
 
     let mut wrong_cfg = baseline.clone();
     wrong_cfg.sshd_config_sha256 = "e".repeat(64);
     assert_eq!(
-        verify_effective_sshd_policy_evidence(&payload, &wrong_cfg).unwrap_err(),
+        verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &wrong_cfg).unwrap_err(),
         "windowsForwardPolicyDrift"
     );
 
@@ -2358,7 +2388,7 @@ fn c_f01_production_policy_verifier_fails_closed_and_detects_sshd_drift() {
         let mut gw = baseline.clone();
         gw.gateway_ports = bad_gw.into();
         assert_eq!(
-            verify_effective_sshd_policy_evidence(&payload, &gw).unwrap_err(),
+            verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &gw).unwrap_err(),
             "windowsForwardPolicyDrift"
         );
     }
@@ -2367,29 +2397,32 @@ fn c_f01_production_policy_verifier_fails_closed_and_detects_sshd_drift() {
         let mut fwd = baseline.clone();
         fwd.allow_tcp_forwarding = bad_fwd.into();
         assert_eq!(
-            verify_effective_sshd_policy_evidence(&payload, &fwd).unwrap_err(),
+            verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &fwd).unwrap_err(),
             "windowsForwardPolicyDrift"
         );
     }
 
-    let mut bad_permit = baseline.clone();
-    bad_permit.permit_listen = "none".into();
-    assert_eq!(
-        verify_effective_sshd_policy_evidence(&payload, &bad_permit).unwrap_err(),
-        "windowsForwardPolicyDrift"
-    );
+    for bad_permit_val in ["none", "any", "0.0.0.0:18500", "18500"] {
+        let mut bad_permit = baseline.clone();
+        bad_permit.permit_listen = bad_permit_val.into();
+        assert_eq!(
+            verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &bad_permit)
+                .unwrap_err(),
+            "windowsForwardPolicyDrift"
+        );
+    }
 
     let mut bad_port = baseline.clone();
     bad_port.ssh_port = 22;
     assert_eq!(
-        verify_effective_sshd_policy_evidence(&payload, &bad_port).unwrap_err(),
+        verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &bad_port).unwrap_err(),
         "windowsForwardPolicyDrift"
     );
 
     let mut non_compliant = baseline;
     non_compliant.policy_compliant = false;
     assert_eq!(
-        verify_effective_sshd_policy_evidence(&payload, &non_compliant).unwrap_err(),
+        verify_effective_sshd_policy_evidence(&payload, &verified_ctx, &non_compliant).unwrap_err(),
         "windowsForwardPolicyDrift"
     );
 }
@@ -2448,7 +2481,7 @@ fn c_f03_authenticated_scope_anti_replay_and_real_job_process_tree_supervision()
             receipt_calls_hook.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })),
-        Some(Arc::new(|_| Ok(()))),
+        Some(Arc::new(|_, _, _| Ok(()))),
     ));
     let server = AuthorityServer::start(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -3105,7 +3138,7 @@ fn c_r04_windows_managed_terminal_blocked_without_verified_supervision_and_netwo
             let _ = stream.shutdown(std::net::Shutdown::Both);
             Ok(())
         })),
-        Some(Arc::new(move |_| {
+        Some(Arc::new(move |_, _, _| {
             policy_calls_hook.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })),
@@ -3230,5 +3263,413 @@ fn c_r04_windows_managed_terminal_blocked_without_verified_supervision_and_netwo
     assert!(leftover.is_none());
     assert!(report.is_complete());
     stop_upstream.store(true, Ordering::Release);
+    server.stop();
+}
+
+/// C-R05 (T15 + T16 + T17): Effective `sshd` policy verification binds to
+/// server-verified connection context (`service_instance_id`, `target_addr`,
+/// `ssh_port`, `account`, `source_addr`, `generation`), rejects unverified or
+/// drifted sources, `DisableForwarding yes`, `PermitListen any`, group/key
+/// restrictions, and recursive `Include` Match blocks, and NEVER reuses the
+/// 3-second policy cache across different sources, service instances,
+/// generations, or leases.
+#[test]
+fn c_r05_sshd_policy_verified_source_match_drift_and_cache_isolation() {
+    let root = TempDirGuard::new("cr05-policy-ctx");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let now = unix_now();
+
+    // T16a: CLI `inspect-sshd` requires explicit `--source-addr` and `--target-addr` (no silent 127.0.0.1 default!).
+    assert_eq!(
+        run_authority_cli(&["inspect-sshd".into(), "--account".into(), "winuser".into()])
+            .unwrap_err(),
+        "missing --source-addr"
+    );
+    assert_eq!(
+        run_authority_cli(&[
+            "inspect-sshd".into(),
+            "--account".into(),
+            "winuser".into(),
+            "--source-addr".into(),
+            "192.168.10.20".into(),
+        ])
+        .unwrap_err(),
+        "missing --target-addr"
+    );
+
+    // T15a: Conditional `Match` detection across main `sshd_config` and recursive `Include` drop-ins.
+    let cfg_dir = root.path().join("sshd-match");
+    let drop_dir = cfg_dir.join("sshd_config.d");
+    fs::create_dir_all(&drop_dir).unwrap();
+    let plain_cfg = cfg_dir.join("plain_sshd_config");
+    fs::write(
+        &plain_cfg,
+        "Port 2222\nGatewayPorts no\nDisableForwarding no\nAllowTcpForwarding remote\nPermitListen 127.0.0.1:18500\n",
+    )
+    .unwrap();
+    assert!(
+        !config_has_conditional_match_blocks(&plain_cfg).expect("scan plain config"),
+        "plain unconditional config has no Match blocks"
+    );
+    let include_match = drop_dir.join("20-match-addr.conf");
+    fs::write(
+        &include_match,
+        "Match Address 10.99.0.0/16\n    DisableForwarding yes\n    AllowTcpForwarding no\n",
+    )
+    .unwrap();
+    let main_with_include = cfg_dir.join("sshd_config");
+    fs::write(
+        &main_with_include,
+        "Port 2222\nInclude sshd_config.d/*.conf\nGatewayPorts no\n",
+    )
+    .unwrap();
+    assert!(
+        config_has_conditional_match_blocks(&main_with_include).expect("scan included match"),
+        "Match Address inside Include drop-in must be detected"
+    );
+
+    // T15b: `parse_effective_sshd_output` enforces DisableForwarding, AllowUsers/DenyUsers,
+    // AllowGroups/DenyGroups fail-closed, AuthorizedKeysCommand fail-closed, and missing PermitListen -> none.
+    let allowed_src_policy = parse_effective_sshd_output(
+        "port 2222\ngatewayports no\ndisableforwarding no\nallowtcpforwarding remote\npermitlisten 127.0.0.1:18500\nallowusers winuser@192.168.10.*\n",
+        "winuser",
+        "192.168.10.20",
+    );
+    assert!(!allowed_src_policy.account_denied);
+    assert_eq!(allowed_src_policy.disable_forwarding, "no");
+    assert!(permit_listen_allows_range(
+        &allowed_src_policy.permit_listen,
+        18500,
+        18500
+    ));
+
+    let blocked_src_allowusers = parse_effective_sshd_output(
+        "port 2222\ngatewayports no\ndisableforwarding no\nallowtcpforwarding remote\npermitlisten 127.0.0.1:18500\nallowusers winuser@192.168.10.*\n",
+        "winuser",
+        "10.99.0.5",
+    );
+    assert!(
+        blocked_src_allowusers.account_denied,
+        "source outside AllowUsers user@addr pattern must be denied"
+    );
+
+    let disable_fwd = parse_effective_sshd_output(
+        "port 2222\ngatewayports no\ndisableforwarding yes\nallowtcpforwarding remote\npermitlisten 127.0.0.1:18500\n",
+        "winuser",
+        "192.168.10.20",
+    );
+    assert_eq!(disable_fwd.disable_forwarding, "yes");
+
+    let omitted_permit = parse_effective_sshd_output(
+        "port 2222\ngatewayports no\ndisableforwarding no\nallowtcpforwarding remote\n",
+        "winuser",
+        "192.168.10.20",
+    );
+    assert_eq!(
+        omitted_permit.permit_listen, "none",
+        "missing permitlisten must fail closed to none, never default to any"
+    );
+    assert!(parse_effective_sshd_output(
+        "gatewayports no\ndisableforwarding no\nallowtcpforwarding remote\nallowgroups ssh-users\n",
+        "winuser",
+        "192.168.10.20",
+    )
+    .group_policy_unverified);
+    assert!(parse_effective_sshd_output(
+        "gatewayports no\ndisableforwarding no\nallowtcpforwarding remote\nauthorizedkeyscommand C:\\keys.exe\n",
+        "winuser",
+        "192.168.10.20",
+    )
+    .authorized_keys_command_unverified);
+
+    // T15c: Per-key `authorized_keys` forwarding restrictions fail closed.
+    let key_body = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyBodyForTestingOnly winuser@client";
+    assert!(verify_authorized_keys_forwarding_policy(
+        &format!("from=\"192.168.10.*\",permitlisten=\"127.0.0.1:18500\" {key_body}\n"),
+        "192.168.10.20",
+        18500,
+        18500,
+    )
+    .is_ok());
+    for restricted_line in [
+        format!("restrict {key_body}\n"),
+        format!("no-port-forwarding {key_body}\n"),
+        format!("from=\"10.0.0.1\" {key_body}\n"),
+        format!("from=\"!192.168.10.20,*\" {key_body}\n"),
+        format!("permitlisten=\"127.0.0.1:19999\" {key_body}\n"),
+        format!("permitlisten=\"any\" {key_body}\n"),
+    ] {
+        assert_eq!(
+            verify_authorized_keys_forwarding_policy(
+                &restricted_line,
+                "192.168.10.20",
+                18500,
+                18500
+            )
+            .unwrap_err(),
+            "windowsForwardPolicyDrift",
+            "restricted authorized_keys line must fail closed: {restricted_line}"
+        );
+    }
+
+    // T16b: `verify_effective_sshd_policy_evidence` rejects source drift, target drift,
+    // service instance restart, DisableForwarding=yes, PermitListen any, denied account,
+    // and unverified authorized_keys.
+    let data_root = root.path().join("data");
+    let (client_pub, client_key) = init_test_client_key(&data_root);
+    let payload = make_enrollment_payload_with_client(
+        "rev-cr05-01",
+        "10.0.0.85",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        "127.0.0.1:47895".parse().unwrap(),
+        now - 10,
+        now + 3600,
+    );
+    let ctx = VerifiedSshConnectionContext {
+        service_instance_id: "pid:5001:ct:1001".into(),
+        target_addr: "10.0.0.85".into(),
+        ssh_port: 2222,
+        account: "winuser".into(),
+        source_addr: "192.168.10.20".into(),
+        generation: 1,
+    };
+    let good_inspection = SshdPolicyInspection {
+        sshd_path: r"C:\Windows\System32\OpenSSH\sshd.exe".into(),
+        sshd_config_path: plain_cfg.to_string_lossy().into_owned(),
+        sshd_binary_sha256: payload.sshd_service_digest.clone(),
+        sshd_config_sha256: payload.sshd_config_digest.clone(),
+        service_instance_id: Some("pid:5001:ct:1001".into()),
+        target_addr: "10.0.0.85".into(),
+        source_addr: "192.168.10.20".into(),
+        ssh_port: 2222,
+        service_running: true,
+        running_binary_verified: true,
+        gateway_ports: "no".into(),
+        disable_forwarding: "no".into(),
+        allow_tcp_forwarding: "remote".into(),
+        permit_listen: "127.0.0.1:*".into(),
+        account_access_denied: false,
+        authorized_keys_forwarding_verified: true,
+        policy_compliant: true,
+    };
+    assert!(verify_effective_sshd_policy_evidence(&payload, &ctx, &good_inspection).is_ok());
+
+    let mut drifted_src = good_inspection.clone();
+    drifted_src.source_addr = "127.0.0.1".into();
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &ctx, &drifted_src).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut drifted_target = good_inspection.clone();
+    drifted_target.target_addr = "127.0.0.1".into();
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &ctx, &drifted_target).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut restarted_inst = good_inspection.clone();
+    restarted_inst.service_instance_id = Some("pid:5001:ct:2002".into());
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &ctx, &restarted_inst).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut disabled_fwd = good_inspection.clone();
+    disabled_fwd.disable_forwarding = "yes".into();
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &ctx, &disabled_fwd).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut unverified_keys = good_inspection.clone();
+    unverified_keys.authorized_keys_forwarding_verified = false;
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &ctx, &unverified_keys).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    let mut denied_acct = good_inspection;
+    denied_acct.account_access_denied = true;
+    assert_eq!(
+        verify_effective_sshd_policy_evidence(&payload, &ctx, &denied_acct).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    // T17: Real 3-second policy cache MUST hit on identical verified context AND MUST MISS
+    // across different source_addr, service_instance_id, generation, lease_sha256, or Unverified!
+    let active_evidence = Arc::new(std::sync::Mutex::new(SshSourceContextEvidence::Verified(
+        VerifiedSshConnectionContext {
+            service_instance_id: "pid:9001:ct:77".into(),
+            target_addr: "10.0.0.85".into(),
+            ssh_port: 2222,
+            account: "winuser".into(),
+            source_addr: "192.168.10.20".into(),
+            generation: 1,
+        },
+    )));
+    let verifier_calls = Arc::new(AtomicUsize::new(0));
+    let evidence_for_provider = Arc::clone(&active_evidence);
+    let calls_for_verifier = Arc::clone(&verifier_calls);
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority-cache")).expect("init cache engine");
+    let engine = Arc::new(
+        engine
+            .with_test_hooks(
+                None,
+                None,
+                Some(Arc::new(move |_enrollment, _gen, evidence| {
+                    calls_for_verifier.fetch_add(1, Ordering::SeqCst);
+                    match evidence {
+                        SshSourceContextEvidence::Verified(c)
+                            if c.source_addr == "192.168.10.20" =>
+                        {
+                            Ok(())
+                        }
+                        SshSourceContextEvidence::Verified(_) => {
+                            Err("windowsForwardPolicyDrift".into())
+                        }
+                        SshSourceContextEvidence::Unverified { .. } => {
+                            Err("windowsForwardPolicySourceUnverified".into())
+                        }
+                    }
+                })),
+            )
+            .with_test_source_context_provider(
+                Arc::new(move |_enrollment, gen| {
+                    let mut current = evidence_for_provider.lock().unwrap().clone();
+                    if let SshSourceContextEvidence::Verified(ref mut c) = current {
+                        c.generation = gen;
+                    }
+                    current
+                }),
+                true,
+            ),
+    );
+    let mut server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start cache test server");
+    let mut enrolled_payload = payload;
+    enrolled_payload.status_endpoint = server.addr().to_string();
+    engine
+        .enroll(enrolled_payload)
+        .expect("enroll cache review");
+
+    let mut client = AuthorityClient::new_authenticated(server.addr(), pub_key, client_key);
+    let make_scope = |generation: u64| LeaseScope {
+        review: ReviewScope {
+            review: "rev-cr05-01".into(),
+            revision: 1,
+            deployment: 1,
+        },
+        host: "10.0.0.85".into(),
+        account: "winuser".into(),
+        ssh_port: 2222,
+        host_key_sha256: sha,
+        config_fingerprint: "fp-cr05".into(),
+        generation,
+        remote_port: 18500,
+    };
+
+    // 1. Two identical requests for (src=192.168.10.20, inst=pid:9001:ct:77, gen=1) hit cache (1 call).
+    client
+        .request_lease(&make_scope(1), 60, Instant::now() + Duration::from_secs(5))
+        .expect("initial verified lease");
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 1);
+    client
+        .request_lease(&make_scope(1), 60, Instant::now() + Duration::from_secs(5))
+        .expect("cached verified lease");
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Different generation (gen=2) MUST MISS cache!
+    client
+        .request_lease(&make_scope(2), 60, Instant::now() + Duration::from_secs(5))
+        .expect("gen 2 lease");
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Different service instance ID (sshd restarted) MUST MISS cache!
+    *active_evidence.lock().unwrap() =
+        SshSourceContextEvidence::Verified(VerifiedSshConnectionContext {
+            service_instance_id: "pid:9002:ct:88".into(),
+            target_addr: "10.0.0.85".into(),
+            ssh_port: 2222,
+            account: "winuser".into(),
+            source_addr: "192.168.10.20".into(),
+            generation: 1,
+        });
+    client
+        .request_lease(&make_scope(1), 60, Instant::now() + Duration::from_secs(5))
+        .expect("restarted instance re-verified");
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 3);
+
+    // 4. Different source_addr (Match Address denied subnet 10.99.0.5) MUST MISS cache AND fail closed!
+    *active_evidence.lock().unwrap() =
+        SshSourceContextEvidence::Verified(VerifiedSshConnectionContext {
+            service_instance_id: "pid:9002:ct:88".into(),
+            target_addr: "10.0.0.85".into(),
+            ssh_port: 2222,
+            account: "winuser".into(),
+            source_addr: "10.99.0.5".into(),
+            generation: 1,
+        });
+    assert_eq!(
+        client
+            .request_lease(&make_scope(1), 60, Instant::now() + Duration::from_secs(5))
+            .unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 4);
+
+    // 5. Unverified source context MUST NEVER hit cache and MUST fail closed!
+    *active_evidence.lock().unwrap() = SshSourceContextEvidence::Unverified {
+        reason: "no_sshd_peer_evidence",
+    };
+    assert_eq!(
+        client
+            .request_lease(&make_scope(1), 60, Instant::now() + Duration::from_secs(5))
+            .unwrap_err(),
+        "windowsForwardPolicySourceUnverified"
+    );
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 5);
+
+    // 6. Status queries bound to different `lease_sha256` MUST NOT reuse cache across leases!
+    *active_evidence.lock().unwrap() =
+        SshSourceContextEvidence::Verified(VerifiedSshConnectionContext {
+            service_instance_id: "pid:9002:ct:88".into(),
+            target_addr: "10.0.0.85".into(),
+            ssh_port: 2222,
+            account: "winuser".into(),
+            source_addr: "192.168.10.20".into(),
+            generation: 0,
+        });
+    let key = HistoryKey {
+        issuer_key: pub_key,
+        review: make_scope(1).review,
+    };
+    client
+        .query(&super::safety::policy::lifecycle::StatusRequest {
+            key: &key,
+            challenge: [0x31; 32],
+            lease_sha256: [0xA1; 32],
+            deadline: Instant::now() + Duration::from_secs(5),
+        })
+        .expect("status for lease A");
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 6);
+    client
+        .query(&super::safety::policy::lifecycle::StatusRequest {
+            key: &key,
+            challenge: [0x32; 32],
+            lease_sha256: [0xB2; 32],
+            deadline: Instant::now() + Duration::from_secs(5),
+        })
+        .expect("status for lease B misses lease A cache");
+    assert_eq!(verifier_calls.load(Ordering::SeqCst), 7);
+
     server.stop();
 }

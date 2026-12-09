@@ -52,6 +52,7 @@ impl ErrorCategory {
             | "windowsForwardPolicyRevoked"
             | "windowsForwardPolicyExpired"
             | "windowsForwardPolicyDrift"
+            | "windowsForwardPolicySourceUnverified"
             | "windowsAuthorityUnauthorized"
             | "windowsAuthorityReplay"
             | "windowsSupervisionOwnershipRequired"

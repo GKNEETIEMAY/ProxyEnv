@@ -13,6 +13,7 @@ use super::super::{
         ListenerReport,
     },
 };
+use super::policy::SshSourceContextEvidence;
 #[cfg(windows)]
 use super::policy::{enumerate_local_loopback_listeners, verify_production_sshd_policy_drift};
 use super::{
@@ -54,8 +55,31 @@ const REVOKE_TERMINATION_BUDGET: Duration = Duration::from_secs(3);
 pub type ListenerAuditProvider =
     Arc<dyn Fn(&ReviewScope, String, u64, u16) -> BridgeResult<ListenerReport> + Send + Sync>;
 pub type ReceiptSender = Arc<dyn Fn(u16, &[u8]) -> BridgeResult<()> + Send + Sync>;
-pub type PolicyDriftVerifier =
-    Arc<dyn Fn(&OwnerEnrollmentPayload) -> BridgeResult<()> + Send + Sync>;
+pub type PolicyDriftVerifier = Arc<
+    dyn Fn(&OwnerEnrollmentPayload, u64, &SshSourceContextEvidence) -> BridgeResult<()>
+        + Send
+        + Sync,
+>;
+pub type SshSourceContextProvider =
+    Arc<dyn Fn(&OwnerEnrollmentPayload, u64) -> SshSourceContextEvidence + Send + Sync>;
+
+/// Complete composite key for short-lived effective `sshd` policy cache (C-R05).
+/// Prevents cross-reuse across different source addresses, target addresses,
+/// accounts, SSH ports, service instances, config digests, generations, or leases.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PolicyCacheKey {
+    review_id: String,
+    revision: u64,
+    deployment: u64,
+    account: String,
+    ssh_port: u16,
+    target_addr: String,
+    source_addr: String,
+    service_instance_id: String,
+    sshd_config_digest: String,
+    generation: u64,
+    lease_binding: String,
+}
 
 pub(super) struct RevokeOutcome {
     pub sequence: u64,
@@ -96,12 +120,13 @@ pub struct AuthorityEngine {
     state: Mutex<AuthorityPersistentState>,
     supervision: SupervisionManager,
     replay_cache: Mutex<ReplayCache>,
-    policy_cache: Mutex<HashMap<String, Instant>>,
+    policy_cache: Mutex<HashMap<PolicyCacheKey, Instant>>,
     listener_provider: ListenerAuditProvider,
     receipt_sender: ReceiptSender,
     policy_drift_verifier: PolicyDriftVerifier,
+    source_context_provider: SshSourceContextProvider,
     #[cfg(test)]
-    uses_custom_policy_verifier: bool,
+    policy_cache_enabled: bool,
 }
 
 impl AuthorityEngine {
@@ -172,20 +197,26 @@ impl AuthorityEngine {
                 .map_err(|_| "windowsForwardReceiptInvalid")?;
             Ok(())
         });
-        // C-F01: Production ALWAYS uses real OS `sshd` service/binary/config
-        // drift inspection (never `Ok(())`). Fails closed on missing sshd,
-        // insufficient privileges, stopped service, or drifted effective policy.
-        let policy_drift_verifier: PolicyDriftVerifier = Arc::new(|enrollment| {
-            #[cfg(windows)]
-            {
-                verify_production_sshd_policy_drift(enrollment)
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = enrollment;
-                Err("targetUnsupported".into())
-            }
-        });
+        // C-F01 + C-R05: Production ALWAYS uses real OS `sshd` service/binary/config
+        // drift inspection bound to a server-verified SSH connection context (never
+        // `Ok(())` and never hardcoded `"127.0.0.1"`). Fails closed when server-side
+        // actual SSH peer context cannot be proven.
+        let policy_drift_verifier: PolicyDriftVerifier =
+            Arc::new(|enrollment, generation, source_context| {
+                #[cfg(windows)]
+                {
+                    verify_production_sshd_policy_drift(enrollment, generation, source_context)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (enrollment, generation, source_context);
+                    Err("targetUnsupported".into())
+                }
+            });
+        let source_context_provider: SshSourceContextProvider =
+            Arc::new(|_, _| SshSourceContextEvidence::Unverified {
+                reason: "server_sshd_peer_context_not_wired",
+            });
         Self {
             state_store: Mutex::new(state_store),
             key_pair,
@@ -197,8 +228,9 @@ impl AuthorityEngine {
             listener_provider,
             receipt_sender,
             policy_drift_verifier,
+            source_context_provider,
             #[cfg(test)]
-            uses_custom_policy_verifier: false,
+            policy_cache_enabled: true,
         }
     }
 
@@ -220,8 +252,19 @@ impl AuthorityEngine {
         }
         if let Some(verifier) = policy_drift_verifier {
             self.policy_drift_verifier = verifier;
-            self.uses_custom_policy_verifier = true;
+            self.policy_cache_enabled = false;
         }
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_test_source_context_provider(
+        mut self,
+        provider: SshSourceContextProvider,
+        enable_policy_cache: bool,
+    ) -> Self {
+        self.source_context_provider = provider;
+        self.policy_cache_enabled = enable_policy_cache;
         self
     }
 
@@ -244,51 +287,86 @@ impl AuthorityEngine {
     }
 
     /// Checks policy drift OUTSIDE the `state` mutex with a short bounded cache
-    /// (`POLICY_CACHE_TTL`). Any drift error clears the cache entry and
-    /// immediately cuts off supervised processes for that review.
-    fn check_policy_drift(&self, enrollment: &OwnerEnrollmentPayload) -> BridgeResult<()> {
-        let cache_key = format!(
-            "{}:{}:{}",
-            enrollment.review_id, enrollment.revision, enrollment.deployment
-        );
+    /// (`POLICY_CACHE_TTL`) strictly keyed by verified server-side connection
+    /// context `(review, account, ssh_port, target_addr, source_addr,
+    /// service_instance_id, sshd_config_digest, generation, lease_binding)`.
+    /// Unverified source contexts NEVER hit or populate the cache (C-R05).
+    fn check_policy_drift(
+        &self,
+        enrollment: &OwnerEnrollmentPayload,
+        generation: u64,
+        lease_binding: &str,
+    ) -> BridgeResult<()> {
+        let source_context = (self.source_context_provider)(enrollment, generation);
+        let cache_key = match &source_context {
+            SshSourceContextEvidence::Verified(ctx) => {
+                if let Err(code) = ctx.validate_for_enrollment(enrollment, generation) {
+                    self.invalidate_policy_cache_and_supervision(enrollment);
+                    return Err(code);
+                }
+                Some(PolicyCacheKey {
+                    review_id: enrollment.review_id.clone(),
+                    revision: enrollment.revision,
+                    deployment: enrollment.deployment,
+                    account: ctx.account.to_ascii_lowercase(),
+                    ssh_port: ctx.ssh_port,
+                    target_addr: ctx.target_addr.to_ascii_lowercase(),
+                    source_addr: ctx.source_addr.to_ascii_lowercase(),
+                    service_instance_id: ctx.service_instance_id.clone(),
+                    sshd_config_digest: enrollment.sshd_config_digest.to_ascii_lowercase(),
+                    generation,
+                    lease_binding: lease_binding.to_owned(),
+                })
+            }
+            SshSourceContextEvidence::Unverified { .. } => None,
+        };
         #[cfg(test)]
-        let use_cache = !self.uses_custom_policy_verifier;
+        let use_cache = self.policy_cache_enabled;
         #[cfg(not(test))]
         let use_cache = true;
         if use_cache {
-            if let Ok(cache) = self.policy_cache.lock() {
-                if cache
-                    .get(&cache_key)
-                    .is_some_and(|checked_at| checked_at.elapsed() < POLICY_CACHE_TTL)
-                {
-                    return Ok(());
+            if let Some(ref key) = cache_key {
+                if let Ok(cache) = self.policy_cache.lock() {
+                    if cache
+                        .get(key)
+                        .is_some_and(|checked_at| checked_at.elapsed() < POLICY_CACHE_TTL)
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
-        match (self.policy_drift_verifier)(enrollment) {
+        match (self.policy_drift_verifier)(enrollment, generation, &source_context) {
             Ok(()) => {
                 if use_cache {
-                    if let Ok(mut cache) = self.policy_cache.lock() {
-                        cache.insert(cache_key, Instant::now());
+                    if let Some(key) = cache_key {
+                        if let Ok(mut cache) = self.policy_cache.lock() {
+                            cache.retain(|_, checked_at| checked_at.elapsed() < POLICY_CACHE_TTL);
+                            cache.insert(key, Instant::now());
+                        }
                     }
                 }
                 Ok(())
             }
             Err(code) => {
-                if let Ok(mut cache) = self.policy_cache.lock() {
-                    cache.remove(&cache_key);
-                }
-                let scope = ReviewScope {
-                    review: enrollment.review_id.clone(),
-                    revision: enrollment.revision,
-                    deployment: enrollment.deployment,
-                };
-                let _ = self
-                    .supervision
-                    .terminate_all_for_review(&scope, Instant::now() + REVOKE_TERMINATION_BUDGET);
+                self.invalidate_policy_cache_and_supervision(enrollment);
                 Err(code)
             }
         }
+    }
+
+    fn invalidate_policy_cache_and_supervision(&self, enrollment: &OwnerEnrollmentPayload) {
+        if let Ok(mut cache) = self.policy_cache.lock() {
+            cache.retain(|key, _| key.review_id != enrollment.review_id);
+        }
+        let scope = ReviewScope {
+            review: enrollment.review_id.clone(),
+            revision: enrollment.revision,
+            deployment: enrollment.deployment,
+        };
+        let _ = self
+            .supervision
+            .terminate_all_for_review(&scope, Instant::now() + REVOKE_TERMINATION_BUDGET);
     }
 
     pub fn enroll(&self, payload: OwnerEnrollmentPayload) -> BridgeResult<SignedEnrollmentBundle> {
@@ -463,7 +541,7 @@ impl AuthorityEngine {
                 };
                 // Check policy drift OUTSIDE the state mutex!
                 if !initial_revoked {
-                    self.check_policy_drift(&enrollment)?;
+                    self.check_policy_drift(&enrollment, 0, &lease_sha256_hex)?;
                 }
                 // Re-read authoritative state AFTER drift check so concurrent
                 // revocation linearizes strictly ahead of status signing.
@@ -538,7 +616,7 @@ impl AuthorityEngine {
                 if revoked {
                     return Err("windowsForwardPolicyRevoked".into());
                 }
-                self.check_policy_drift(&enrollment)?;
+                self.check_policy_drift(&enrollment, scope.generation, "")?;
                 let expected_key = decode_hex_32(&enrollment.host_key_sha256_hex)?;
                 if !enrollment.host.eq_ignore_ascii_case(&scope.host)
                     || !enrollment.account.eq_ignore_ascii_case(&scope.account)
@@ -584,14 +662,14 @@ impl AuthorityEngine {
                 if port < enrollment.remote_port_min || port > enrollment.remote_port_max {
                     return Err("invalidPort".into());
                 }
-                self.check_policy_drift(&enrollment)?;
+                self.check_policy_drift(&enrollment, generation, "")?;
                 let report = (self.listener_provider)(&review, nonce_hex, generation, port)?;
                 let record = sign_record(&self.key_pair, LISTENER_AUDIT_DOMAIN, &report)?;
                 Ok(AuthorityWireResponse::ListenerAudit(record))
             }
             PrivilegedWireOp::SendReceipt {
                 review: _,
-                generation: _,
+                generation,
                 remote_port,
                 receipt_hex,
             } => {
@@ -603,7 +681,7 @@ impl AuthorityEngine {
                 {
                     return Err("invalidPort".into());
                 }
-                self.check_policy_drift(&enrollment)?;
+                self.check_policy_drift(&enrollment, generation, "")?;
                 let receipt =
                     hex::decode(&receipt_hex).map_err(|_| "windowsForwardReceiptInvalid")?;
                 if receipt.is_empty() || receipt.len() > 256 {
@@ -635,7 +713,7 @@ impl AuthorityEngine {
                 {
                     return Err("invalidPort".into());
                 }
-                self.check_policy_drift(&enrollment)?;
+                self.check_policy_drift(&enrollment, generation, "")?;
                 let capped_deadline = deadline_unix
                     .min(enrollment.expires_at)
                     .min(now.saturating_add(MAX_LEASE_SECONDS));

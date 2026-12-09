@@ -4,7 +4,7 @@
 //! never inside ordinary RouteSpan UI or under the unprivileged SSH bridge user.
 //! Supports:
 //! - `init-key --state-dir <dir>`
-//! - `inspect-sshd --account <user> --source-addr <ip>`
+//! - `inspect-sshd --account <user> --source-addr <client_ip> --target-addr <listen_ip>`
 //! - `enroll --state-dir <dir> --input <enrollment-payload.json> --output <bundle.json>`
 //! - `revoke --state-dir <dir> --review-id <id>`
 //! - `serve --state-dir <dir> --bind <ip:port>`

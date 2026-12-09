@@ -27,7 +27,7 @@ Usage: routespan-win-authority <command> [flags]
 Commands:
   init-key        --state-dir <DIR>
   init-client-key --data-dir <DIR>
-  inspect-sshd    --account <USER> [--source-addr <IP>] [--ssh-port <PORT>] [--sshd-exe <PATH>] [--sshd-config <PATH>]
+  inspect-sshd    --account <USER> --source-addr <CLIENT_IP> --target-addr <LISTEN_IP> [--ssh-port <PORT>] [--sshd-exe <PATH>] [--sshd-config <PATH>] [--authorized-keys <PATH>]
   enroll          --state-dir <DIR> --input <JSON> --output <BUNDLE_JSON>
   revoke          --state-dir <DIR> --review-id <ID>
   serve           --state-dir <DIR> [--bind <IP:PORT>]
@@ -102,28 +102,31 @@ pub fn run_authority_cli(args: &[String]) -> BridgeResult<()> {
                 &[
                     "--account",
                     "--source-addr",
+                    "--target-addr",
                     "--ssh-port",
                     "--sshd-exe",
                     "--sshd-config",
+                    "--authorized-keys",
                 ],
             )?;
             let account = flags.get("--account").ok_or("missing --account")?;
-            let source_addr = flags
-                .get("--source-addr")
-                .map(String::as_str)
-                .unwrap_or("127.0.0.1");
+            let source_addr = flags.get("--source-addr").ok_or("missing --source-addr")?;
+            let target_addr = flags.get("--target-addr").ok_or("missing --target-addr")?;
             let ssh_port = match flags.get("--ssh-port") {
                 Some(raw) => raw.parse::<u16>().map_err(|_| "invalidPort")?,
                 None => 22,
             };
             let exe_override = flags.get("--sshd-exe").map(PathBuf::from);
             let cfg_override = flags.get("--sshd-config").map(PathBuf::from);
+            let auth_keys_override = flags.get("--authorized-keys").map(PathBuf::from);
             let inspection = inspect_local_sshd_policy_with_options(SshdInspectOptions {
                 account,
                 source_addr,
+                target_addr,
                 ssh_port,
                 sshd_exe_override: exe_override.as_deref(),
                 sshd_config_override: cfg_override.as_deref(),
+                authorized_keys_override: auth_keys_override.as_deref(),
                 remote_port_range: None,
             })?;
             println!(
