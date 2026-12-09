@@ -21,14 +21,22 @@ use super::{
         policy::ReviewScope,
     },
 };
+#[cfg(test)]
+use crate::features::remote_bridge::base64_bytes;
 use crate::features::{
     proxy::ProxyProtocol,
     remote_bridge::{
-        base64_bytes,
         target_os::{windows::WindowsShell, WindowsTerminalState},
         BridgeResult,
     },
 };
+
+/// C-R04 production capability gate: Windows managed remote terminal stays
+/// explicitly blocked (`BLOCKED_IMPLEMENTATION` + `BLOCKED_APPROVAL`) until
+/// interactive remote SSH PTY I/O and target-user Win32 Job supervision share
+/// one verifiable process tree under the target SSH account identity.
+pub(in crate::features::remote_bridge) const WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE: bool =
+    false;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -110,6 +118,7 @@ impl RemoteWindowsShell {
 
 /// Exact child-scoped proxy environment mapping derived from a
 /// `VerifiedRemoteEndpoint` (mirrors `ProcessEnvironment::prepare` rules).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RemoteProxyEnvPlan {
     pub http_proxy: Option<String>,
@@ -118,6 +127,7 @@ pub(super) struct RemoteProxyEnvPlan {
     pub required_no_proxy: [&'static str; 3],
 }
 
+#[cfg(test)]
 impl RemoteProxyEnvPlan {
     pub(super) fn from_verified(endpoint: &VerifiedRemoteEndpoint) -> Self {
         let authority = format!("127.0.0.1:{}", endpoint.remote_port);
@@ -168,6 +178,7 @@ pub(in crate::features::remote_bridge) fn validate_remote_working_directory(
     Ok(trimmed)
 }
 
+#[cfg(test)]
 pub(super) fn expected_managed_receipt(nonce_hex: &str, shell: RemoteWindowsShell) -> String {
     format!("ROUTESPAN-MANAGED/1 {} {}", nonce_hex, shell.as_str())
 }
@@ -175,6 +186,7 @@ pub(super) fn expected_managed_receipt(nonce_hex: &str, shell: RemoteWindowsShel
 /// Builds the fixed, allowlisted remote command for launching a managed shell
 /// with process-scoped proxy variables and a bound startup receipt.
 /// Never modifies registry, `setx`, WinHTTP, system proxy, Git config, or profiles.
+#[cfg(test)]
 pub(super) fn build_remote_shell_command(
     shell: RemoteWindowsShell,
     endpoint: &VerifiedRemoteEndpoint,
@@ -262,6 +274,7 @@ pub(super) fn build_remote_shell_command(
 pub(super) struct ManagedTerminalAttempt {
     pub nonce_hex: String,
     pub shell: RemoteWindowsShell,
+    #[allow(dead_code)]
     pub supervision: ShellSupervisionReceipt,
 }
 
@@ -275,6 +288,17 @@ pub(super) struct RemoteTerminalSlot {
 }
 
 impl RemoteTerminalSlot {
+    pub(super) fn new_unavailable() -> Self {
+        Self {
+            process: None,
+            attempt: None,
+            state: WindowsTerminalState::Unavailable,
+            last_close: None,
+            remote_cleanup_incomplete: false,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new_unprepared() -> Self {
         Self {
             process: None,
@@ -297,6 +321,7 @@ impl RemoteTerminalSlot {
         self.remote_cleanup_incomplete
     }
 
+    #[cfg(test)]
     pub(super) fn can_launch(&self) -> bool {
         if self.remote_cleanup_incomplete {
             return false;
@@ -317,6 +342,7 @@ impl RemoteTerminalSlot {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn begin_attempt(
         &mut self,
         shell: RemoteWindowsShell,
@@ -338,6 +364,7 @@ impl RemoteTerminalSlot {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn confirm_receipt(
         &mut self,
         nonce_hex: &str,

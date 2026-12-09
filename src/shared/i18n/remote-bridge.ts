@@ -1060,7 +1060,7 @@ const en = {
   rbManagedTerminal: "Managed terminal", rbPlatformAwaitAuthorization: "Awaiting authorization",
   rbPlatformVerifyingListener: "Verifying loopback listener", rbPlatformAuthExpired: "Authorization expired",
   rbPlatformAuthRevoked: "Authorization revoked",
-  rbWindowsApprovedHint: "This Windows host is owner-approved for network-only bridging. AI capability remains unavailable on Windows in v0.3.0.",
+  rbWindowsApprovedHint: "This Windows host is owner-approved for network-only bridging. Managed proxy terminal and AI remain unavailable on Windows in v0.3.0 (ordinary manual SSH terminals are separate).",
   rbWindowsExpiredHint: "Owner authorization for this Windows host has expired. Re-authorize through the target owner authority before connecting.",
   rbWindowsRevokedHint: "Owner authorization for this Windows host has been revoked. Traffic is stopped until the device owner re-authorizes it.",
   rbWindowsAiUnsupported: "Windows AI routing is not enabled in v0.3.0. Disable the AI capability and use network-only bridging.",
@@ -1068,6 +1068,7 @@ const en = {
   rbWindowsListenerAuditFailed: "Could not verify that the remote Windows listener is bound strictly to loopback (127.0.0.1 / ::1). Forwarding stayed closed.",
   rbWindowsForwardReceiptFailed: "Could not verify the end-to-end forwarded receipt over the Windows SSH tunnel. Upstream proxy access stayed closed.",
   rbWindowsTerminalFailed: "Could not start or verify the Windows remote managed terminal.",
+  rbWindowsTerminalSupervisionBlocked: "Windows managed proxy terminal is currently disabled because verified remote process supervision ownership is not yet connected. Plain manual SSH terminals are separate and do not apply RouteSpan managed proxy isolation.",
   rbPlatformClosing: "Closing", rbPlatformCleanupIncomplete: "Cleanup incomplete",
   rbRelayCleanupPending: "The previous relay was revoked. Waiting for its connections to close.",
   rbProbeLogin: "Sign in to check the platform",
@@ -1126,7 +1127,7 @@ const zh: Labels = {
   rbManagedTerminal: "托管终端", rbPlatformAwaitAuthorization: "等待授权",
   rbPlatformVerifyingListener: "正在校验回环监听", rbPlatformAuthExpired: "授权已过期",
   rbPlatformAuthRevoked: "授权已撤销",
-  rbWindowsApprovedHint: "该 Windows 主机已取得所有者授权，可建立仅网络桥接；v0.3.0 暂不开放 Windows AI 能力。",
+  rbWindowsApprovedHint: "该 Windows 主机已取得所有者授权，可建立仅网络桥接；v0.3.0 暂不开放 Windows 托管代理终端与 AI 能力（普通手动 SSH 终端与之独立）。",
   rbWindowsExpiredHint: "该 Windows 主机的所有者授权已过期。请先由目标设备所有者重新签发授权后再连接。",
   rbWindowsRevokedHint: "该 Windows 主机的所有者授权已被撤销，流量已阻断。需由设备所有者重新授权后方可恢复。",
   rbWindowsAiUnsupported: "v0.3.0 暂不支持 Windows AI 路由。请关闭 AI 能力后使用仅网络桥接。",
@@ -1134,6 +1135,7 @@ const zh: Labels = {
   rbWindowsListenerAuditFailed: "无法证明远端 Windows 监听仅绑定于回环地址（127.0.0.1 / ::1），桥接保持阻断未放行流量。",
   rbWindowsForwardReceiptFailed: "未能通过真实 Windows SSH 转发通道验证端到端回执，上游代理访问保持阻断。",
   rbWindowsTerminalFailed: "未能启动或验证 Windows 远端托管终端。",
+  rbWindowsTerminalSupervisionBlocked: "Windows 托管代理终端当前暂不可用：远端进程监督所有权通道尚未接通。普通手动 SSH 终端与 RouteSpan 托管代理终端相互独立，不会自动套用受管代理隔离。",
   rbPlatformClosing: "正在关闭", rbPlatformCleanupIncomplete: "清理尚未完成",
   rbRelayCleanupPending: "旧 Relay 已撤销，正在等待已有连接退出。",
   rbProbeLogin: "登录 SSH 并检查平台",
@@ -1178,7 +1180,7 @@ const ja: Labels = {
   rbManagedTerminal: "管理ターミナル", rbPlatformAwaitAuthorization: "許可待ち",
   rbPlatformVerifyingListener: "ループバック待受を検証中", rbPlatformAuthExpired: "認可の有効期限切れ",
   rbPlatformAuthRevoked: "認可が取り消されました",
-  rbWindowsApprovedHint: "この Windows ホストはネットワーク専用ブリッジとして所有者認可済みです。v0.3.0 では Windows AI 機能は利用できません。",
+  rbWindowsApprovedHint: "この Windows ホストはネットワーク専用ブリッジとして所有者認可済みです。v0.3.0 では Windows 管理プロキシターミナルおよび AI 機能は利用できません（通常の SSH ターミナルとは別個です）。",
   rbWindowsExpiredHint: "この Windows ホストの所有者認可は期限切れです。接続前にターゲット所有者の認可を再取得してください。",
   rbWindowsRevokedHint: "この Windows ホストの所有者認可は取り消されました。所有者が再認可するまで通信は遮断されます。",
   rbWindowsAiUnsupported: "v0.3.0 では Windows の AI ルートは未対応です。AI 機能をオフにしてネットワーク専用ブリッジをご利用ください。",
@@ -1186,6 +1188,7 @@ const ja: Labels = {
   rbWindowsListenerAuditFailed: "リモート Windows の待受がループバック（127.0.0.1 / ::1）のみであることを検証できなかったため、転送を開放しませんでした。",
   rbWindowsForwardReceiptFailed: "Windows SSH トンネル経由のエンドツーエンド検証レシートを確認できなかったため、上流プロキシ接続は遮断されたままです。",
   rbWindowsTerminalFailed: "Windows リモート管理ターミナルを起動または検証できませんでした。",
+  rbWindowsTerminalSupervisionBlocked: "検証済みのリモートプロセス監督チャネルが未接続のため、Windows 管理プロキシターミナルは現在無効です。通常の手動 SSH ターミナルとは別個であり、RouteSpan の管理プロキシ隔離は自動適用されません。",
   rbPlatformClosing: "終了中", rbPlatformCleanupIncomplete: "クリーンアップ未完了",
   rbRelayCleanupPending: "以前の Relay は失効しました。既存接続の終了を待っています。",
   rbProbeLogin: "SSH でログインして OS を確認",
@@ -1221,7 +1224,7 @@ const ko: Labels = {
   rbManagedTerminal: "관리형 터미널", rbPlatformAwaitAuthorization: "권한 승인 대기",
   rbPlatformVerifyingListener: "루프백 수신 검증 중", rbPlatformAuthExpired: "권한 만료됨",
   rbPlatformAuthRevoked: "권한 취소됨",
-  rbWindowsApprovedHint: "이 Windows 호스트는 네트워크 전용 브리지에 대해 소유자 승인을 받았습니다. v0.3.0에서는 Windows AI 기능이 제공되지 않습니다.",
+  rbWindowsApprovedHint: "이 Windows 호스트는 네트워크 전용 브리지에 대해 소유자 승인을 받았습니다. v0.3.0에서는 Windows 관리형 프록시 터미널과 AI 기능이 제공되지 않습니다(일반 수동 SSH 터미널과 별개입니다).",
   rbWindowsExpiredHint: "이 Windows 호스트의 소유자 권한이 만료되었습니다. 연결하기 전에 대상 소유자 권한을 다시 발급받으세요.",
   rbWindowsRevokedHint: "이 Windows 호스트의 소유자 권한이 취소되어 트래픽이 차단되었습니다. 소유자가 다시 승인할 때까지 연결할 수 없습니다.",
   rbWindowsAiUnsupported: "v0.3.0에서는 Windows AI 라우팅을 지원하지 않습니다. AI 기능을 끄고 네트워크 전용 브리지를 사용하세요.",
@@ -1229,6 +1232,7 @@ const ko: Labels = {
   rbWindowsListenerAuditFailed: "원격 Windows 수신 포트가 루프백(127.0.0.1 / ::1)에만 바인딩되었는지 확인하지 못해 전달을 차단했습니다.",
   rbWindowsForwardReceiptFailed: "Windows SSH 터널을 통한 종단 간 검증 영수증을 확인하지 못해 업스트림 프록시 접근이 차단되었습니다.",
   rbWindowsTerminalFailed: "Windows 원격 관리형 터미널을 시작하거나 검증하지 못했습니다.",
+  rbWindowsTerminalSupervisionBlocked: "검증된 원격 프로세스 감독 소유권 채널이 아직 연결되지 않아 Windows 관리형 프록시 터미널이 현재 비활성화되어 있습니다. 일반 수동 SSH 터미널은 별개이며 RouteSpan 관리형 프록시 격리가 자동 적용되지 않습니다.",
   rbPlatformClosing: "종료 중", rbPlatformCleanupIncomplete: "정리 미완료",
   rbRelayCleanupPending: "이전 Relay가 취소되었습니다. 기존 연결이 종료되기를 기다립니다.",
   rbProbeLogin: "SSH로 로그인해 플랫폼 확인",
@@ -1372,12 +1376,13 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (value === "windowsBridgeUnavailable") return copy.rbWindowsBridgeUnavailable;
   if (["windowsAiUnsupported", "windowsAiUnavailable"].includes(value)) return copy.rbWindowsAiUnsupported;
   if (["windowsAuthRevoked", "windowsForwardPolicyRevoked"].includes(value)) return copy.rbWindowsRevokedHint;
-  if (value === "windowsAuthExpired") return copy.rbWindowsExpiredHint;
+  if (["windowsAuthExpired", "windowsForwardPolicyExpired"].includes(value)) return copy.rbWindowsExpiredHint;
   if (["windowsAuthUnsupported", "windowsHostTrustUnsupported", "windowsHostKeyMismatch", "windowsHandshakeFailed", "windowsIdentityFileUnsafe"].includes(value)) return copy.rbWindowsAuthUnsupported;
-  if (["windowsListenerAuditFailed", "windowsPolicyDrift"].includes(value)) return copy.rbWindowsListenerAuditFailed;
+  if (["windowsListenerAuditFailed", "windowsPolicyDrift", "windowsForwardPolicyDrift"].includes(value)) return copy.rbWindowsListenerAuditFailed;
   if (["windowsForwardReceiptFailed", "windowsForwardReceiptInvalid", "windowsForwardVerificationClosed"].includes(value)) return copy.rbWindowsForwardReceiptFailed;
-  if (["windowsAuthorityUnavailable", "windowsHistoryUnavailable", "windowsFrozenResourceFailed", "windowsTransportLost", "windowsForwardPolicyUnreviewed", "windowsForwardPolicyDenied", "windowsBridgeAwaitingAuthorization", "windowsBridgeContextChanged"].includes(value)) return copy.rbWindowsBridgeUnavailable;
+  if (["windowsAuthorityUnavailable", "windowsAuthorityUnauthorized", "windowsAuthorityReplay", "windowsAuthorityBusy", "windowsAuthorityProtocolMismatch", "windowsHistoryUnavailable", "windowsFrozenResourceFailed", "windowsTransportLost", "windowsForwardPolicyUnreviewed", "windowsForwardPolicyDenied", "windowsBridgeAwaitingAuthorization", "windowsBridgeContextChanged"].includes(value)) return copy.rbWindowsBridgeUnavailable;
   if (["windowsCleanupIncomplete", "windowsManagedTerminalCleanupIncomplete"].includes(value)) return copy.rbPlatformCleanupIncomplete;
+  if (value === "windowsSupervisionOwnershipRequired") return copy.rbWindowsTerminalSupervisionBlocked;
   if (["windowsTerminalShellUnsupported", "windowsWorkingDirInvalid", "windowsWorkingDirectoryInvalid", "windowsManagedTerminalBusy", "windowsManagedTerminalUnavailable", "windowsManagedTerminalReceiptInvalid", "windowsManagedTerminalExited", "windowsTerminalFailed", "windowsTerminalVerificationFailed"].includes(value)) return copy.rbWindowsTerminalFailed;
   if (value === "dependencyMissing") return copy.rbDependencyMissingError;
   if (value === "cliMissing") return copy.rbCliMissingError;

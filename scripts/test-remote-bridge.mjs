@@ -2417,3 +2417,25 @@ test("C-R03: Windows SSH setup commands, privilege separation, copy isolation, a
     assert.equal(new Set(values).size, 4, `untranslated ${key}`);
   }
 });
+
+test("C-R04: Windows managed terminal supervision block is localized across four locales and does not expose static shells as ready", async () => {
+  const ts = await import("typescript");
+  const localeSource = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
+  const localeJs = ts.transpileModule(localeSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { remoteBridgeMessages, bridgeError } = await import(
+    `data:text/javascript;base64,${Buffer.from(localeJs).toString("base64")}`
+  );
+  const distinct = new Set();
+  for (const [locale, copy] of Object.entries(remoteBridgeMessages)) {
+    const msg = bridgeError("windowsSupervisionOwnershipRequired", copy);
+    assert.equal(msg, copy.rbWindowsTerminalSupervisionBlocked, `${locale} supervision block mapping`);
+    assert.ok(msg.trim().length > 20, `${locale} supervision block message must be descriptive`);
+    assert.notEqual(msg, copy.rbFailed, `${locale} must not fall back to generic error`);
+    distinct.add(msg);
+    assert.equal(bridgeError("windowsForwardPolicyExpired", copy), copy.rbWindowsExpiredHint);
+    assert.equal(bridgeError("windowsForwardPolicyDrift", copy), copy.rbWindowsListenerAuditFailed);
+  }
+  assert.equal(distinct.size, 4, "rbWindowsTerminalSupervisionBlocked must be localized in all 4 locales");
+  const statusVue = readFileSync("src/features/remote-bridge/components/RemotePlatformStatus.vue", "utf8");
+  assert.doesNotMatch(statusVue, /supportedShells/, "status UI must never claim terminal launchability from static supportedShells");
+});

@@ -28,7 +28,8 @@ use super::{
         verify_host_trust_equivalence, verify_production_identity_file,
     },
     remote_terminal::{
-        build_remote_shell_command, RemoteTerminalSlot, RemoteWindowsShell, VerifiedRemoteEndpoint,
+        RemoteTerminalSlot, RemoteWindowsShell, VerifiedRemoteEndpoint,
+        WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE,
     },
     safety::{
         frozen::FrozenProfile,
@@ -319,7 +320,7 @@ impl StagedWindowsSession {
             bound_proxy_revision: self.bound_proxy_revision,
             bound_proxy_client_identity: self.bound_proxy_client_identity,
             supported_shells: self.supported_shells,
-            terminal: RemoteTerminalSlot::new_unprepared(),
+            terminal: RemoteTerminalSlot::new_unavailable(),
             transport_state: WindowsTransportState::Connected,
             deadline_controller,
             last_shutdown: None,
@@ -543,107 +544,56 @@ impl WindowsSessionOwner {
         } else {
             WindowsApprovalState::Approved
         };
+        let terminal_available = WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE
+            && self.is_active()
+            && !self.terminal.remote_cleanup_incomplete();
         WindowsBridgeView {
             transport: self.transport_state,
-            terminal: self.terminal.state(),
+            terminal: if WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE {
+                self.terminal.state()
+            } else {
+                WindowsTerminalState::Unavailable
+            },
             // Windows AI production wiring belongs strictly to Work Package D.
             ai: WindowsAiState::Unavailable,
             approval_state: Some(approval_state),
             remote_port: self.remote_port(),
-            supported_shells: Some(
+            // Static shell enumeration never implies managed terminal availability (C-R04).
+            supported_shells: terminal_available.then(|| {
                 self.supported_shells
                     .iter()
                     .map(|shell| shell.as_str().to_owned())
-                    .collect(),
-            ),
-            active_shell: self
-                .terminal
-                .active_shell()
-                .map(|shell| shell.as_str().to_owned()),
+                    .collect()
+            }),
+            active_shell: WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE
+                .then(|| {
+                    self.terminal
+                        .active_shell()
+                        .map(|shell| shell.as_str().to_owned())
+                })
+                .flatten(),
         }
     }
 
-    /// Launches a real remote managed shell over a dedicated SSH process bound
-    /// to this active session's `VerifiedRemoteEndpoint` and target-side
-    /// authority supervision (C07 + C08).
+    /// Production Windows managed terminal launch (C-R04).
+    ///
+    /// Explicitly fails closed (`BLOCKED_IMPLEMENTATION` + `BLOCKED_APPROVAL`)
+    /// BEFORE spawning any process or issuing any external authority RPC while
+    /// interactive remote SSH PTY I/O and target-user Win32 Job supervision do
+    /// not yet share one verifiable process tree under the target SSH account.
+    /// Rejecting managed terminal launch never disrupts an active network lane.
     pub(in crate::features::remote_bridge) fn launch_managed_terminal(
         &mut self,
-        shell: RemoteWindowsShell,
-        working_dir: Option<&str>,
+        _shell: RemoteWindowsShell,
+        _working_dir: Option<&str>,
     ) -> BridgeResult<String> {
         if !self.is_active() {
             return Err("bridgeUnavailable".into());
         }
-        if !self.terminal.can_launch() {
-            return Err("windowsManagedTerminalBusy".into());
+        if !WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE {
+            return Err("windowsSupervisionOwnershipRequired".into());
         }
-        let endpoint = self.verified_endpoint.clone().ok_or("bridgeUnavailable")?;
-        let deadline_unix = self
-            .lifecycle
-            .lock()
-            .ok()
-            .and_then(|lc| lc.current_deadline().map(|(unix, _)| unix))
-            .ok_or("windowsForwardPolicyDenied")?;
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "stateUnavailable")?;
-        let nonce_hex = hex::encode(nonce);
-        let remote_command = build_remote_shell_command(shell, &endpoint, working_dir, &nonce_hex)?;
-
-        // Re-validate frozen profile before spawning the terminal SSH child.
-        let config_path = self
-            .frozen
-            .as_mut()
-            .ok_or("sshConfigUnsafe")?
-            .checked_profile()
-            .map_err(|_| "sshConfigUnsafe")?
-            .config_path
-            .clone();
-
-        let mut authority = AuthorityClient::new_authenticated(
-            self.enrolled.status_endpoint,
-            self.enrolled.issuer.key,
-            Arc::clone(&self.client_auth_key),
-        );
-        let supervision = authority.register_shell_supervision(
-            &self.enrolled.review_scope(),
-            self.generation,
-            &nonce_hex,
-            shell.as_str(),
-            deadline_unix,
-            None,
-            Instant::now() + Duration::from_secs(5),
-        )?;
-
-        let argv = vec![
-            "-F".to_owned(),
-            config_path,
-            "-tt".to_owned(),
-            "-oClearAllForwardings=yes".to_owned(),
-            "routespan-forward".to_owned(),
-            remote_command,
-        ];
-        let mut process = OwnedProcess::spawn_system_ssh(&argv).map_err(|_| {
-            let _ = authority.terminate_shell_supervision(
-                &self.enrolled.review_scope(),
-                self.generation,
-                &nonce_hex,
-                Instant::now() + Duration::from_secs(2),
-            );
-            "processFailed".to_owned()
-        })?;
-        if process.resume().is_err() {
-            let _ = process.close_until(Instant::now() + Duration::from_secs(2));
-            let _ = authority.terminate_shell_supervision(
-                &self.enrolled.review_scope(),
-                self.generation,
-                &nonce_hex,
-                Instant::now() + Duration::from_secs(2),
-            );
-            return Err("processFailed".into());
-        }
-        self.terminal
-            .begin_attempt(shell, nonce_hex.clone(), supervision, process)?;
-        Ok(nonce_hex)
+        Err("windowsSupervisionOwnershipRequired".into())
     }
 
     pub(in crate::features::remote_bridge) fn close_managed_terminal(
@@ -798,11 +748,18 @@ pub(in crate::features::remote_bridge) fn inspect_target_windows_view(
         Some(store.inspect_endpoint_approval(host, account, port, unix_now()))
     })()
     .unwrap_or(EnrollmentLookup::Unreviewed);
+    project_enrollment_windows_view(approval)
+}
 
+pub(super) fn project_enrollment_windows_view(approval: EnrollmentLookup) -> WindowsBridgeView {
     let (transport, terminal, approval_state) = match approval {
         EnrollmentLookup::Approved => (
             WindowsTransportState::NotPrepared,
-            WindowsTerminalState::Unprepared,
+            if WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE {
+                WindowsTerminalState::Unprepared
+            } else {
+                WindowsTerminalState::Unavailable
+            },
             WindowsApprovalState::Approved,
         ),
         EnrollmentLookup::Expired => (

@@ -219,6 +219,7 @@ impl AuthorityClient {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn register_shell_supervision(
         &mut self,

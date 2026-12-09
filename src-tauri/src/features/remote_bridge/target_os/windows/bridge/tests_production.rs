@@ -3060,3 +3060,175 @@ fn c_f08_decoupled_deadline_enforcer_cuts_off_active_tunnel_despite_blocked_refr
     upstream_stop.store(true, Ordering::Release);
     let _ = u_thread.join();
 }
+
+/// C-R04 (T12 + T14): Production Windows managed terminal launch is explicitly
+/// gated fail-closed (`windowsSupervisionOwnershipRequired`) BEFORE spawning
+/// any process or calling any external authority RPC, `WindowsBridgeView`
+/// truthfully projects `terminal: Unavailable` and `supported_shells: None`
+/// (even on an approved active session), and an active Windows network bridge
+/// remains healthy and continues forwarding traffic unaffected.
+#[test]
+fn c_r04_windows_managed_terminal_blocked_without_verified_supervision_and_network_unaffected() {
+    let root = TempDirGuard::new("cr04-term-gate");
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let (bound, effective, key_path) =
+        make_bound_target_with_real_ssh_g(root.path(), "10.0.0.74", "winuser", 2222, &blob, "");
+
+    let (upstream, hits, stop_upstream) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let proxy_ctx = make_active_proxy_context(&upstream, 21, "client:clash-verge:4444");
+
+    let ingress_holder = Arc::new(std::sync::Mutex::new(0u16));
+    let ingress_for_receipt = Arc::clone(&ingress_holder);
+    let policy_calls = Arc::new(AtomicUsize::new(0));
+    let policy_calls_hook = Arc::clone(&policy_calls);
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
+    let engine = Arc::new(engine.with_test_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |_port, payload| {
+            let ingress = *ingress_for_receipt.lock().unwrap();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress))
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            stream
+                .write_all(payload)
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Ok(())
+        })),
+        Some(Arc::new(move |_| {
+            policy_calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+    ));
+    let mut server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+    let data_root = root.path().join("data");
+    let (client_pub, _) = init_test_client_key(&data_root);
+    let now = unix_now();
+    let payload = make_enrollment_payload_with_client(
+        "rev-cr04-01",
+        "10.0.0.74",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload).expect("enroll");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "cr04.json");
+
+    // Pre-connect view on an approved target still reports terminal Unavailable & no launchable shells.
+    let approved_view = super::transport::project_enrollment_windows_view(
+        super::authority::EnrollmentLookup::Approved,
+    );
+    assert_eq!(approved_view.transport, WindowsTransportState::NotPrepared);
+    assert_eq!(approved_view.terminal, WindowsTerminalState::Unavailable);
+    assert_eq!(approved_view.supported_shells, None);
+    assert_eq!(approved_view.active_shell, None);
+
+    let ingress_for_spawn = Arc::clone(&ingress_holder);
+    let staged = establish_windows_network_bridge_at(
+        &data_root,
+        &bound,
+        &effective,
+        1,
+        18640,
+        21,
+        &proxy_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        move |args, _, _| {
+            let spec = &args[5];
+            let ingress_port: u16 = spec.rsplit(':').next().unwrap().parse().unwrap();
+            *ingress_for_spawn.lock().unwrap() = ingress_port;
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.74", &fp, &key_path),
+            })
+        },
+    )
+    .expect("establish staged Windows session");
+
+    let mut owner = staged.activate().expect("activate session");
+    let stable_ingress = owner.ingress_port().expect("ingress port");
+
+    // Active session view truthfully reports Connected transport but Unavailable managed terminal.
+    let view_before = owner.view();
+    assert_eq!(view_before.transport, WindowsTransportState::Connected);
+    assert_eq!(view_before.terminal, WindowsTerminalState::Unavailable);
+    assert_eq!(view_before.ai, WindowsAiState::Unavailable);
+    assert_eq!(view_before.supported_shells, None);
+    assert_eq!(view_before.active_shell, None);
+
+    // Confirm network bridge works BEFORE blocked terminal attempts.
+    {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_ingress)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("PONG"));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Every shell launch fails closed BEFORE issuing any authority RPC or spawning any process.
+    let calls_before = policy_calls.load(Ordering::SeqCst);
+    for shell in [
+        RemoteWindowsShell::Cmd,
+        RemoteWindowsShell::WindowsPowerShell51,
+        RemoteWindowsShell::PowerShell7,
+    ] {
+        assert_eq!(
+            owner.launch_managed_terminal(shell, None).unwrap_err(),
+            "windowsSupervisionOwnershipRequired"
+        );
+    }
+    assert_eq!(
+        policy_calls.load(Ordering::SeqCst),
+        calls_before,
+        "blocked managed terminal launch must NOT issue external authority RPCs"
+    );
+
+    // T14: Active network relay & session stay completely healthy and unaffected!
+    assert!(owner.is_active());
+    let view_after = owner.view();
+    assert_eq!(view_after.transport, WindowsTransportState::Connected);
+    assert_eq!(view_after.terminal, WindowsTerminalState::Unavailable);
+    assert_eq!(view_after.supported_shells, None);
+    assert_eq!(view_after.active_shell, None);
+    {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, stable_ingress)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("PONG"));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    let (report, leftover) = owner.close(End::Cancelled, Instant::now() + Duration::from_secs(5));
+    assert!(leftover.is_none());
+    assert!(report.is_complete());
+    stop_upstream.store(true, Ordering::Release);
+    server.stop();
+}
