@@ -168,6 +168,16 @@ try {
     `data:text/javascript;base64,${Buffer.from(helperCompiled).toString("base64")}`
   );
 
+  const setupSource = readFileSync(new URL("../src/features/remote-bridge/windows-ssh-setup.ts", import.meta.url), "utf8");
+  const setupCompiled = ts.transpileModule(setupSource, {
+    compilerOptions: { module: ts.ModuleKind.ESNext },
+  }).outputText;
+  const {
+    WINDOWS_SSH_INSTALL_SERVER_COMMAND,
+    WINDOWS_SSH_CHECK_FIREWALL_COMMAND,
+    WINDOWS_SSH_MANUAL_VERIFY_COMMAND,
+  } = await import(`data:text/javascript;base64,${Buffer.from(setupCompiled).toString("base64")}`);
+
   await page.setViewportSize({ width: 880, height: 720 });
   await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
 
@@ -195,11 +205,39 @@ try {
 
   const copyBtn = helpDialog.locator(".win-conn-help-copy");
   await copyBtn.click();
-  await helpDialog.getByText("已复制", { exact: true }).waitFor();
+  await copyBtn.getByText("已复制", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_CONNECTION_QUERY_COMMAND);
+
+  // Admin OpenSSH setup & client manual verification accordions start collapsed (highlighting standard query first).
+  const adminAccordion = helpDialog.locator('details[data-accordion="admin-setup"]');
+  const clientAccordion = helpDialog.locator('details[data-accordion="client-verify"]');
+  assert.equal(await adminAccordion.evaluate(el => el.open), false);
+  assert.equal(await clientAccordion.evaluate(el => el.open), false);
+
+  // Expand admin setup accordion and verify independent per-card copy for install & firewall commands.
+  await adminAccordion.locator("summary").click();
+  assert.equal(await adminAccordion.evaluate(el => el.open), true);
+  assert.equal(await adminAccordion.locator("[data-command-card]").count(), 5);
+  const installCopy = helpDialog.locator('button[data-command-id="installServer"]');
+  await installCopy.click();
+  await installCopy.getByText("已复制", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_SSH_INSTALL_SERVER_COMMAND);
+  const fwCopy = helpDialog.locator('button[data-command-id="checkFirewall"]');
+  await fwCopy.click();
+  await fwCopy.getByText("已复制", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_SSH_CHECK_FIREWALL_COMMAND);
+
+  // Expand client manual verification accordion and verify copy.
+  await clientAccordion.locator("summary").click();
+  assert.equal(await clientAccordion.evaluate(el => el.open), true);
+  const verifyCopy = helpDialog.locator('button[data-command-id="manualVerify"]');
+  await verifyCopy.click();
+  await verifyCopy.getByText("已复制", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_SSH_MANUAL_VERIFY_COMMAND);
+
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-desktop-light.png") });
 
-  // Top-right X close button is immediately visible without scrolling and closes only the help dialog.
+  // Top-right X close button is immediately visible without scrolling and resets accordions/copy state on reopen.
   const closeIconBtn = helpDialog.locator(".win-conn-help-close-icon");
   assert.equal(await closeIconBtn.isVisible(), true);
   await closeIconBtn.click();
@@ -209,6 +247,8 @@ try {
   // Reopen and verify Escape closes only the stacked help dialog and preserves the underlying connection dialog.
   await helpTrigger.click();
   assert.equal(await helpDialog.evaluate(el => el.open), true);
+  assert.equal(await adminAccordion.evaluate(el => el.open), false);
+  assert.equal(await copyBtn.innerText(), "复制查询命令");
   await page.keyboard.press("Escape");
   assert.equal(await helpDialog.evaluate(el => el.open), false);
   assert.equal(await addDialog.evaluate(el => el.open), true);

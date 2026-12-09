@@ -1,29 +1,69 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import type { RemoteBridgeCopy } from "../../../shared/i18n/remote-bridge";
 import { useNotification } from "../../../shared/state/notifications";
-import { copyText } from "../../../shared/utils/clipboard";
+import { useCommandCopy } from "../composables/useCommandCopy";
 import {
   WINDOWS_CONNECTION_QUERY_COMMAND,
   WINDOWS_SSH_ADDRESS_EXAMPLES,
 } from "../windows-connection-help";
+import {
+  WINDOWS_SSH_ADMIN_SETUP_SPECS,
+  WINDOWS_SSH_CLIENT_VERIFY_SPEC,
+  type WindowsCommandMode,
+  type WindowsCommandPrivilege,
+  type WindowsSetupCommandSpec,
+} from "../windows-ssh-setup";
+import WindowsCommandCard from "./WindowsCommandCard.vue";
 
 const props = defineProps<{ copy: RemoteBridgeCopy }>();
 
 const dialog = ref<HTMLDialogElement>();
 const body = ref<HTMLElement>();
 const heading = ref<HTMLElement>();
-const copied = ref(false);
-const copyFailed = ref(false);
-let generation = 0;
-let timer: ReturnType<typeof setTimeout> | undefined;
+const adminSetupExpanded = ref(false);
+const clientVerifyExpanded = ref(false);
 let previousFocus: HTMLElement | null = null;
+
+const { copy: copyCommand, isCopied, copyFailed, reset: resetCopy } = useCommandCopy();
 
 useNotification(
   () => (copyFailed.value ? props.copy.rbWinConnHelpCopyError : ""),
   "error",
   "remote-win-conn-help",
 );
+
+function privilegeLabel(privilege: WindowsCommandPrivilege): string {
+  return ({
+    user: props.copy.rbWinSshSetupBadgeUser,
+    admin: props.copy.rbWinSshSetupBadgeAdmin,
+    client: props.copy.rbWinSshSetupBadgeClient,
+  })[privilege];
+}
+
+function modeLabel(mode: WindowsCommandMode): string {
+  return ({
+    readonly: props.copy.rbWinSshSetupBadgeReadonly,
+    change: props.copy.rbWinSshSetupBadgeChange,
+    optional: props.copy.rbWinSshSetupBadgeOptional,
+  })[mode];
+}
+
+const adminCards = computed(() => WINDOWS_SSH_ADMIN_SETUP_SPECS.map((spec: WindowsSetupCommandSpec) => {
+  const labels: Record<WindowsSetupCommandSpec["id"], { title: string; note: string }> = {
+    checkCapability: { title: props.copy.rbWinSshSetupCapTitle, note: props.copy.rbWinSshSetupCapNote },
+    installServer: { title: props.copy.rbWinSshSetupInstallTitle, note: props.copy.rbWinSshSetupInstallNote },
+    startService: { title: props.copy.rbWinSshSetupStartTitle, note: props.copy.rbWinSshSetupStartNote },
+    enableAutoStart: { title: props.copy.rbWinSshSetupAutostartTitle, note: props.copy.rbWinSshSetupAutostartNote },
+    checkFirewall: { title: props.copy.rbWinSshSetupFirewallTitle, note: props.copy.rbWinSshSetupFirewallNote },
+    manualVerify: { title: props.copy.rbWinSshSetupVerifyTitle, note: props.copy.rbWinSshSetupVerifyNote },
+  };
+  return {
+    ...spec,
+    title: labels[spec.id].title,
+    note: labels[spec.id].note,
+  };
+}));
 
 function splitLead(text: string, stripStepPrefix = false): { lead: string; detail: string } {
   const cleaned = stripStepPrefix ? text.replace(/^\d+\.\s*/, "") : text;
@@ -44,11 +84,10 @@ function splitLead(text: string, stripStepPrefix = false): { lead: string; detai
 }
 
 function open() {
-  generation++;
   previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  copied.value = false;
-  copyFailed.value = false;
-  clearTimeout(timer);
+  resetCopy();
+  adminSetupExpanded.value = false;
+  clientVerifyExpanded.value = false;
   if (!dialog.value?.open) {
     dialog.value?.showModal();
   }
@@ -59,10 +98,7 @@ function open() {
 }
 
 function close() {
-  generation++;
-  clearTimeout(timer);
-  copied.value = false;
-  copyFailed.value = false;
+  resetCopy();
   if (dialog.value?.open) {
     dialog.value.close();
   }
@@ -74,29 +110,6 @@ function onBackdropClick(event: MouseEvent) {
     close();
   }
 }
-
-async function copyQueryCommand() {
-  const revision = generation;
-  copyFailed.value = false;
-  try {
-    await copyText(WINDOWS_CONNECTION_QUERY_COMMAND);
-    if (revision !== generation) return;
-    copied.value = true;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      copied.value = false;
-    }, 2000);
-  } catch {
-    if (revision === generation) {
-      copyFailed.value = true;
-    }
-  }
-}
-
-onBeforeUnmount(() => {
-  generation++;
-  clearTimeout(timer);
-});
 
 defineExpose({ open, close });
 </script>
@@ -151,32 +164,20 @@ defineExpose({ open, close });
         </div>
       </section>
 
-      <section class="win-conn-help-card" :aria-label="copy.rbWinConnHelpCommandTitle">
-        <div class="win-conn-help-code-toolbar">
-          <div class="win-conn-help-code-heading">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="m6 8 5 4-5 4M12 16h6" />
-            </svg>
-            <h3>{{ copy.rbWinConnHelpCommandTitle }}</h3>
-          </div>
-          <button
-            class="win-conn-help-copy"
-            :class="{ 'is-copied': copied }"
-            type="button"
-            @click="copyQueryCommand"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path v-if="copied" d="m5 12 4 4L19 6" />
-              <template v-else>
-                <rect x="8" y="8" width="12" height="13" rx="2" />
-                <path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
-              </template>
-            </svg>
-            <span>{{ copied ? copy.rbCopied : copy.rbWinConnHelpCopyCommand }}</span>
-          </button>
-        </div>
-        <pre class="win-conn-help-code"><code>{{ WINDOWS_CONNECTION_QUERY_COMMAND }}</code></pre>
-      </section>
+      <WindowsCommandCard
+        command-id="queryConnection"
+        :title="copy.rbWinConnHelpCommandTitle"
+        :command="WINDOWS_CONNECTION_QUERY_COMMAND"
+        privilege="user"
+        :privilege-label="privilegeLabel('user')"
+        mode="readonly"
+        :mode-label="modeLabel('readonly')"
+        :copy-label="copy.rbWinConnHelpCopyCommand"
+        :copied-label="copy.rbCopied"
+        :copied="isCopied('queryConnection')"
+        primary
+        @copy="copyCommand('queryConnection', WINDOWS_CONNECTION_QUERY_COMMAND)"
+      />
 
       <section class="win-conn-help-section" :aria-label="copy.rbWinConnHelpReadTitle">
         <h3 class="win-conn-help-section-title">{{ copy.rbWinConnHelpReadTitle }}</h3>
@@ -201,6 +202,75 @@ defineExpose({ open, close });
           </div>
         </div>
       </section>
+
+      <details
+        class="win-conn-help-accordion"
+        data-accordion="admin-setup"
+        :open="adminSetupExpanded"
+        @toggle="adminSetupExpanded = ($event.target as HTMLDetailsElement).open"
+      >
+        <summary class="win-conn-help-accordion-summary">
+          <div class="win-conn-help-accordion-copy">
+            <strong>{{ copy.rbWinSshSetupAdminAccordionTitle }}</strong>
+            <span>{{ copy.rbWinSshSetupAdminAccordionHint }}</span>
+          </div>
+          <svg class="win-conn-help-chevron" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </summary>
+        <div class="win-conn-help-accordion-body">
+          <p class="win-conn-help-admin-warning">{{ copy.rbWinSshSetupAdminIdentityNote }}</p>
+          <WindowsCommandCard
+            v-for="card in adminCards"
+            :key="card.id"
+            :command-id="card.id"
+            :title="card.title"
+            :command="card.command"
+            :note="card.note"
+            :privilege="card.privilege"
+            :privilege-label="privilegeLabel(card.privilege)"
+            :mode="card.mode"
+            :mode-label="modeLabel(card.mode)"
+            :copy-label="copy.rbWinSshSetupCopyStep"
+            :copied-label="copy.rbCopied"
+            :copied="isCopied(card.id)"
+            @copy="copyCommand(card.id, card.command)"
+          />
+        </div>
+      </details>
+
+      <details
+        class="win-conn-help-accordion"
+        data-accordion="client-verify"
+        :open="clientVerifyExpanded"
+        @toggle="clientVerifyExpanded = ($event.target as HTMLDetailsElement).open"
+      >
+        <summary class="win-conn-help-accordion-summary">
+          <div class="win-conn-help-accordion-copy">
+            <strong>{{ copy.rbWinSshSetupClientAccordionTitle }}</strong>
+            <span>{{ copy.rbWinSshSetupClientAccordionHint }}</span>
+          </div>
+          <svg class="win-conn-help-chevron" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </summary>
+        <div class="win-conn-help-accordion-body">
+          <WindowsCommandCard
+            :command-id="WINDOWS_SSH_CLIENT_VERIFY_SPEC.id"
+            :title="copy.rbWinSshSetupVerifyTitle"
+            :command="WINDOWS_SSH_CLIENT_VERIFY_SPEC.command"
+            :note="copy.rbWinSshSetupVerifyNote"
+            :privilege="WINDOWS_SSH_CLIENT_VERIFY_SPEC.privilege"
+            :privilege-label="privilegeLabel(WINDOWS_SSH_CLIENT_VERIFY_SPEC.privilege)"
+            :mode="WINDOWS_SSH_CLIENT_VERIFY_SPEC.mode"
+            :mode-label="modeLabel(WINDOWS_SSH_CLIENT_VERIFY_SPEC.mode)"
+            :copy-label="copy.rbWinSshSetupCopyStep"
+            :copied-label="copy.rbCopied"
+            :copied="isCopied(WINDOWS_SSH_CLIENT_VERIFY_SPEC.id)"
+            @copy="copyCommand(WINDOWS_SSH_CLIENT_VERIFY_SPEC.id, WINDOWS_SSH_CLIENT_VERIFY_SPEC.command)"
+          />
+        </div>
+      </details>
 
       <section class="win-conn-help-section" :aria-label="copy.rbWinConnHelpAuthTitle">
         <h3 class="win-conn-help-section-title">{{ copy.rbWinConnHelpAuthTitle }}</h3>
@@ -470,111 +540,96 @@ defineExpose({ open, close });
   overflow-wrap: anywhere;
 }
 
-.win-conn-help-card {
+.win-conn-help-accordion {
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: var(--g-card-bg);
 }
 
-.win-conn-help-code-toolbar {
+.win-conn-help-accordion-summary {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px 10px 14px;
-  border-bottom: 1px solid var(--line);
+  gap: 12px;
+  padding: 12px 14px;
   background: var(--surface);
+  cursor: pointer;
+  list-style: none;
 }
 
-.win-conn-help-code-heading {
-  display: inline-flex;
+.win-conn-help-accordion-summary::-webkit-details-marker {
+  display: none;
+}
+
+.win-conn-help-accordion-summary:hover {
+  background: color-mix(in srgb, var(--surface) 88%, var(--g-blue-surface));
+}
+
+.win-conn-help-accordion-summary:focus-visible {
+  outline: 2px solid var(--g-blue);
+  outline-offset: -2px;
+}
+
+.win-conn-help-accordion-copy {
+  display: grid;
   min-width: 0;
-  align-items: center;
-  gap: 8px;
+  gap: 3px;
+}
+
+.win-conn-help-accordion-copy strong {
   color: var(--ink);
-}
-
-.win-conn-help-code-heading svg {
-  width: 16px;
-  height: 16px;
-  flex: none;
-  fill: none;
-  stroke: var(--g-blue);
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.win-conn-help-code-heading h3 {
-  margin: 0;
   font-size: 13px;
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
-.win-conn-help-copy {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 5px 14px;
-  border: 1px solid var(--g-blue-border);
-  border-radius: 999px;
-  background: var(--g-blue-surface);
-  color: var(--g-blue);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.2;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+.win-conn-help-accordion-copy span {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
-.win-conn-help-copy:hover {
-  border-color: var(--g-blue);
-  background: color-mix(in srgb, var(--g-blue-surface) 75%, var(--g-blue) 12%);
-}
-
-.win-conn-help-copy:focus-visible {
-  outline: 2px solid var(--g-blue);
-  outline-offset: 2px;
-}
-
-.win-conn-help-copy svg {
-  width: 14px;
-  height: 14px;
+.win-conn-help-chevron {
+  width: 18px;
+  height: 18px;
   flex: none;
   fill: none;
-  stroke: currentColor;
+  stroke: var(--muted);
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
+  transition: transform 0.16s ease;
 }
 
-.win-conn-help-copy.is-copied,
-.win-conn-help-copy.is-copied:hover {
-  border-color: var(--g-green-border);
-  background: var(--g-green-surface);
-  color: var(--g-green);
+.win-conn-help-accordion[open] > .win-conn-help-accordion-summary {
+  border-bottom: 1px solid var(--line);
 }
 
-.win-conn-help-code {
-  max-width: 100%;
-  max-height: 164px;
+.win-conn-help-accordion[open] > .win-conn-help-accordion-summary .win-conn-help-chevron {
+  transform: rotate(180deg);
+}
+
+.win-conn-help-accordion-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 12px;
+  padding: 12px 14px 14px;
+}
+
+.win-conn-help-admin-warning {
   margin: 0;
-  padding: 12px 14px;
-  overflow: auto;
-  background: var(--g-code-bg);
-  color: var(--ink);
-  font: 11.5px/1.6 "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
-  white-space: pre-wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--g-warn-border);
+  border-left: 3px solid var(--g-warn);
+  border-radius: 10px;
+  background: var(--g-warn-surface);
+  color: color-mix(in srgb, var(--ink) 85%, var(--g-warn));
+  font-size: 11.5px;
+  line-height: 1.55;
   overflow-wrap: anywhere;
-  word-break: break-word;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
 }
 
 .win-conn-help-section {
@@ -806,11 +861,6 @@ defineExpose({ open, close });
     padding: 16px;
   }
 
-  .win-conn-help-code-toolbar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
   .win-conn-help-footer {
     padding: 12px 16px 14px;
   }
@@ -822,7 +872,7 @@ defineExpose({ open, close });
 
 @media (prefers-reduced-motion: reduce) {
   .win-conn-help-close-icon,
-  .win-conn-help-copy,
+  .win-conn-help-chevron,
   .win-conn-help-done {
     transition: none;
   }

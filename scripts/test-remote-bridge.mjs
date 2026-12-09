@@ -2294,3 +2294,126 @@ test("C-T29 and DR-T22: Dynamic Relay UI/IPC contract and 4-locale migration/Win
     assert.ok(messages.includes(`"${code}"`), `${code} must be mapped in bridgeError()`);
   }
 });
+
+test("C-R03: Windows SSH setup commands, privilege separation, copy isolation, and 4-locale coverage", async () => {
+  const setupSrc = readFileSync("src/features/remote-bridge/windows-ssh-setup.ts", "utf8");
+  const setupJs = ts.transpileModule(setupSrc, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const setup = await import(`data:text/javascript;base64,${Buffer.from(setupJs).toString("base64")}`);
+
+  const querySrc = readFileSync("src/features/remote-bridge/windows-connection-help.ts", "utf8");
+  const queryJs = ts.transpileModule(querySrc, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { WINDOWS_CONNECTION_QUERY_COMMAND } = await import(
+    `data:text/javascript;base64,${Buffer.from(queryJs).toString("base64")}`
+  );
+
+  // Step E distinguishes NotFound vs Unconfirmed when sshd is not returned.
+  assert.match(WINDOWS_CONNECTION_QUERY_COMMAND, /NoServiceFoundForGivenName/);
+  assert.match(WINDOWS_CONNECTION_QUERY_COMMAND, /NotFound/);
+  assert.match(WINDOWS_CONNECTION_QUERY_COMMAND, /Unconfirmed/);
+
+  // Steps A–D + F exact safety boundaries.
+  assert.equal(setup.WINDOWS_SSH_ADMIN_SETUP_SPECS.map(s => s.id).join(","), "checkCapability,installServer,startService,enableAutoStart,checkFirewall");
+  assert.equal(setup.WINDOWS_SSH_CLIENT_VERIFY_SPEC.id, "manualVerify");
+  assert.equal(setup.WINDOWS_SSH_CLIENT_VERIFY_SPEC.privilege, "client");
+
+  assert.match(setup.WINDOWS_SSH_CHECK_CAPABILITY_COMMAND, /^Get-WindowsCapability -Online -Name 'OpenSSH\.Server~~~~0\.0\.1\.0'$/);
+  assert.match(setup.WINDOWS_SSH_INSTALL_SERVER_COMMAND, /\$cap\.State -eq 'NotPresent'/);
+  assert.match(setup.WINDOWS_SSH_INSTALL_SERVER_COMMAND, /Add-WindowsCapability -Online -Name \$cap\.Name -ErrorAction Stop/);
+  assert.match(setup.WINDOWS_SSH_INSTALL_SERVER_COMMAND, /\$cap\.State -ne 'Installed'/);
+  assert.match(setup.WINDOWS_SSH_INSTALL_SERVER_COMMAND, /throw "OpenSSH Server capability state:/);
+
+  // Service start (C1) and auto-start (C2) are strictly separate steps.
+  assert.match(setup.WINDOWS_SSH_START_SERVICE_COMMAND, /Start-Service -Name sshd -ErrorAction Stop/);
+  assert.doesNotMatch(setup.WINDOWS_SSH_START_SERVICE_COMMAND, /Set-Service/);
+  assert.match(setup.WINDOWS_SSH_AUTOSTART_SERVICE_COMMAND, /Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop/);
+  assert.equal(setup.WINDOWS_SSH_ADMIN_SETUP_SPECS.find(s => s.id === "enableAutoStart")?.mode, "optional");
+
+  // Step D is read-only firewall & sshd listening diagnostics (no rule creation/disabling).
+  assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP'/);
+  assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetFirewallPortFilter/);
+  assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetFirewallAddressFilter/);
+  assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetTCPConnection -State Listen/);
+
+  // Step F is client-side manual connectivity verification.
+  assert.match(setup.WINDOWS_SSH_MANUAL_VERIFY_COMMAND, /Test-NetConnection -ComputerName 192\.168\.1\.24 -Port 22/);
+  assert.match(setup.WINDOWS_SSH_MANUAL_VERIFY_COMMAND, /ssh -p 22 alice@192\.168\.1\.24/);
+
+  // No setup command ever disables firewall, creates broad rules, edits registry/sshd_config, downloads scripts, or auto-elevates.
+  const allCommands = [
+    WINDOWS_CONNECTION_QUERY_COMMAND,
+    ...setup.WINDOWS_SSH_ADMIN_SETUP_SPECS.map(s => s.command),
+    setup.WINDOWS_SSH_CLIENT_VERIFY_SPEC.command,
+  ].join("\n").toLowerCase();
+  for (const forbidden of [
+    "disable-netfirewall", "set-netfirewall", "new-netfirewall", "netsh", "invoke-webrequest",
+    "invoke-restmethod", "curl ", "set-itemproperty", "reg add", "set-content", "add-content",
+    "out-file", "start-process", "runas", "convertfrom-securestring", "get-credential", "new-localuser",
+  ]) {
+    assert.ok(!allCommands.includes(forbidden), `setup commands must not contain forbidden pattern: ${forbidden}`);
+  }
+  const setupAndVerifyCommands = [
+    ...setup.WINDOWS_SSH_ADMIN_SETUP_SPECS.map(s => s.command),
+    setup.WINDOWS_SSH_CLIENT_VERIFY_SPEC.command,
+  ].join("\n").toLowerCase();
+  assert.ok(!setupAndVerifyCommands.includes("sshd_config"), "admin/verify commands must not touch sshd_config");
+
+  // Behavioral test of useCommandCopy: per-card isolation, reset cancellation, and error handling.
+  const vue = await import("vue");
+  const copySrc = readFileSync("src/features/remote-bridge/composables/useCommandCopy.ts", "utf8")
+    .replace('import { onBeforeUnmount, ref } from "vue";', "")
+    .replace('import { copyText } from "../../../shared/utils/clipboard";', "")
+    .replace("export function useCommandCopy(copyFn: (value: string) => Promise<void> = copyText, feedbackMs = 2000)", "function useCommandCopy(copyFn, feedbackMs = 2000)");
+  const copyJs = ts.transpileModule(copySrc, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const timers = [];
+  const cleared = new Set();
+  const useCommandCopy = new Function(
+    "onBeforeUnmount", "ref", "setTimeout", "clearTimeout",
+    `${copyJs}\nreturn useCommandCopy;`,
+  )(() => {}, vue.ref, (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms }); return id; }, id => cleared.add(id));
+
+  let resolveSlow;
+  let shouldFail = false;
+  const copiedValues = [];
+  const copier = useCommandCopy(value => {
+    if (shouldFail) return Promise.reject(new Error("denied"));
+    if (value === "slow") return new Promise(resolve => { resolveSlow = () => { copiedValues.push(value); resolve(); }; });
+    copiedValues.push(value);
+    return Promise.resolve();
+  });
+  await copier.copy("a", "cmd-a");
+  await copier.copy("b", "cmd-b");
+  assert.equal(copier.isCopied("a"), true);
+  assert.equal(copier.isCopied("b"), true);
+  // Closing dialog via reset clears state and drops in-flight slow copy completion.
+  const pendingSlow = copier.copy("c", "slow");
+  copier.reset();
+  assert.equal(copier.isCopied("a"), false);
+  assert.equal(copier.isCopied("b"), false);
+  resolveSlow();
+  await pendingSlow;
+  assert.equal(copier.isCopied("c"), false, "stale copy after dialog close must not set copied state");
+  shouldFail = true;
+  await copier.copy("d", "cmd-d");
+  assert.equal(copier.copyFailed.value, true);
+
+  // All 4 locales define distinct, non-empty strings for every new Windows SSH setup key.
+  const localeSource = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
+  const localeJs = ts.transpileModule(localeSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { remoteBridgeMessages } = await import(`data:text/javascript;base64,${Buffer.from(localeJs).toString("base64")}`);
+  for (const key of [
+    "rbWinSshSetupBadgeUser", "rbWinSshSetupBadgeAdmin", "rbWinSshSetupBadgeClient",
+    "rbWinSshSetupBadgeReadonly", "rbWinSshSetupBadgeChange", "rbWinSshSetupBadgeOptional",
+    "rbWinSshSetupAdminAccordionTitle", "rbWinSshSetupAdminAccordionHint", "rbWinSshSetupAdminIdentityNote",
+    "rbWinSshSetupCapTitle", "rbWinSshSetupCapNote",
+    "rbWinSshSetupInstallTitle", "rbWinSshSetupInstallNote",
+    "rbWinSshSetupStartTitle", "rbWinSshSetupStartNote",
+    "rbWinSshSetupAutostartTitle", "rbWinSshSetupAutostartNote",
+    "rbWinSshSetupFirewallTitle", "rbWinSshSetupFirewallNote",
+    "rbWinSshSetupClientAccordionTitle", "rbWinSshSetupClientAccordionHint",
+    "rbWinSshSetupVerifyTitle", "rbWinSshSetupVerifyNote", "rbWinSshSetupCopyStep",
+  ]) {
+    const values = Object.values(remoteBridgeMessages).map(copy => copy[key]);
+    assert.ok(values.every(v => typeof v === "string" && v.trim().length > 0), `empty ${key}`);
+    assert.equal(new Set(values).size, 4, `untranslated ${key}`);
+  }
+});
