@@ -84,6 +84,36 @@ const extensionEn = {
   rbMigrateProxyCleanupIncomplete:'Previous network connections did not finish closing within the budget. The network lane stays paused to prevent mixed traffic until cleanup completes.',
   rbMigrateProxyBusy:'Another network migration or reconnection is already in progress. Wait for it to finish before retrying.',
   rbMigrateProxySucceeded:'Network proxy upstream migrated; SSH transport and remote port remained unchanged.',
+  rbMigrateAiTitle:'CC Switch AI routing upstream changed.',
+  rbMigrateAiSameInstallHint:'CC Switch moved to 127.0.0.1:{port}{version}. The SSH transport and remote AI port remain connected. Confirm to migrate AI routing to the new port (in-flight AI requests may be interrupted).',
+  rbMigrateAiDiffInstallHint:'A different CC Switch installation was detected on 127.0.0.1:{port}{version}. Confirm explicitly to switch AI routing to this installation (in-flight AI requests may be interrupted).',
+  rbMigrateAiAction:'Migrate AI routing',
+  rbMigrateAiSwitchAction:'Switch CC Switch instance',
+  rbMigrateAiSwitching:'Migrating the AI routing upstream… Existing AI connections are closing while the SSH transport and remote port remain connected.',
+  rbMigrateAiPaused:'AI routing is paused while waiting for a verified compatible CC Switch service. Network proxy traffic is unaffected.',
+  rbMigrateAiCleanupIncomplete:'Previous AI connections did not finish closing within the budget. AI routing stays paused to prevent mixed traffic until cleanup completes.',
+  rbMigrateAiIncompatible:'This CC Switch version or routing mode is incompatible with the verified routing contract. AI routing stays paused.',
+  rbMigrateAiSucceeded:'AI routing upstream migrated; SSH transport and remote port remained unchanged.',
+  rbPendingConfigRecoveryTitle:'Remote configuration recovery pending.',
+  rbPendingConfigRecoveryHint:'Some managed remote AI configuration changes could not be rolled back cleanly ({tools}). Inspect or restore them once the remote host is reachable.',
+  rbCcNotInstalled:'CC Switch was not found on this device.',
+  rbCcNotRunning:'CC Switch is installed, but its local process is not running.',
+  rbCcVersionUnknown:'Detected an unverified CC Switch version. RouteSpan keeps AI routing closed until this version is audited.',
+  rbCcVersionIncompatible:'This CC Switch version is older than the supported routing contract. Upgrade CC Switch to use AI routing.',
+  rbCcPortOccupied:'The selected local port is owned by another program, not a verified CC Switch instance.',
+  rbCcUntrustedProcess:'Could not verify the local CC Switch binary identity. AI routing remains closed.',
+  rbCcNonLoopbackUnsupported:'CC Switch is listening on a non-loopback address (0.0.0.0 / LAN). Bind it to 127.0.0.1 only before bridging.',
+  rbCcIpv6Unsupported:'IPv6-only CC Switch listeners are not supported. Bind CC Switch to 127.0.0.1.',
+  rbCcInstanceAmbiguous:'Multiple CC Switch instances are running. Keep a single target instance active or choose one explicitly.',
+  rbCcDirectModeOnly:'CC Switch is running in direct mode. Enable Routing Service in CC Switch to use bridged AI routing.',
+  rbCcAggregationUnsupported:'CC Switch aggregation mode is not supported by RouteSpan yet. Switch to standard routing mode.',
+  rbCcHealthTimeout:'Local CC Switch health check timed out.',
+  rbCcHealthInvalid:'Local CC Switch returned an unexpected health response.',
+  rbCcInstanceSwitchRequired:'The candidate belongs to a different CC Switch installation. Explicit confirmation is required to switch instances.',
+  rbAiPathForbidden:'This request path or method is outside the verified AI routing allowlist.',
+  rbAiTokenInvalid:'AI session authentication failed or expired. Reconnect or reapply managed tool configuration.',
+  rbAiConfigRecoveryPending:'Previous remote AI configuration cleanup is still pending recovery.',
+  rbToolVersionUnknown:'The installed CLI version is outside the verified compatibility matrix.',
 };
 type ExtensionLabels = { [K in keyof typeof extensionEn]: string };
 const extensionZh: ExtensionLabels = {
@@ -172,6 +202,36 @@ const extensionZh: ExtensionLabels = {
   rbMigrateProxyCleanupIncomplete:'旧代次网络连接未在限定时间内完成清退。为避免新旧流量混用，网络通道保持暂停，待清理完成后再操作。',
   rbMigrateProxyBusy:'当前已有网络迁移或重连正在进行，请等待完成后重试。',
   rbMigrateProxySucceeded:'已迁移远程网络代理上游，SSH 传输与远端入口保持不变。',
+  rbMigrateAiTitle:'CC Switch AI 路由上游已变化。',
+  rbMigrateAiSameInstallHint:'CC Switch 已变更监听端口至 127.0.0.1:{port}{version}。SSH 传输与远端 AI 入口保持不变；确认后可热迁移 AI 路由（进行中的 AI 请求可能中断）。',
+  rbMigrateAiDiffInstallHint:'在 127.0.0.1:{port}{version} 检测到不同的 CC Switch 安装实例。如需切换至该实例，请显式确认（进行中的 AI 请求可能中断）。',
+  rbMigrateAiAction:'迁移 AI 路由',
+  rbMigrateAiSwitchAction:'切换 CC Switch 实例',
+  rbMigrateAiSwitching:'正在迁移 AI 路由上游… 正在关闭旧代次 AI 连接，SSH 传输与远端入口保持不变。',
+  rbMigrateAiPaused:'AI 路由已暂停，正在等待经过验证且兼容的 CC Switch 服务；网络代理通道不受影响。',
+  rbMigrateAiCleanupIncomplete:'旧代次 AI 连接未在限定时间内完成清退。为避免新旧流量混用，AI 路由保持暂停，待清理完成后再操作。',
+  rbMigrateAiIncompatible:'当前 CC Switch 版本或路由模式不在已验证兼容契约内，AI 路由保持暂停。',
+  rbMigrateAiSucceeded:'已迁移 AI 路由上游，SSH 传输与远端入口保持不变。',
+  rbPendingConfigRecoveryTitle:'存在待恢复的远端配置记录。',
+  rbPendingConfigRecoveryHint:'部分受托管的远端 AI 配置变更未能完整回滚（{tools}）。请在远端可达后检查或执行恢复。',
+  rbCcNotInstalled:'本机未检测到 CC Switch 安装。',
+  rbCcNotRunning:'已检测到 CC Switch 安装，但本地进程尚未运行。',
+  rbCcVersionUnknown:'检测到尚未验证的 CC Switch 版本。为保证安全，RouteSpan 暂不放行 AI 路由。',
+  rbCcVersionIncompatible:'当前 CC Switch 版本低于受支持的路由契约，请升级后再启用 AI 路由。',
+  rbCcPortOccupied:'所选本地端口正被其它程序占用，而非经过验证的 CC Switch 实例。',
+  rbCcUntrustedProcess:'无法核验本地 CC Switch 可执行文件身份，AI 路由保持关闭。',
+  rbCcNonLoopbackUnsupported:'CC Switch 正在非回环地址（0.0.0.0 或局域网）监听。请将其限制在 127.0.0.1 后再桥接。',
+  rbCcIpv6Unsupported:'暂不支持仅 IPv6 监听的 CC Switch 服务，请改用 127.0.0.1 监听。',
+  rbCcInstanceAmbiguous:'检测到多个正在运行的 CC Switch 实例，请仅保留一个目标实例或显式选择。',
+  rbCcDirectModeOnly:'CC Switch 当前处于直连模式。请在 CC Switch 中开启本地路由服务后再使用桥接。',
+  rbCcAggregationUnsupported:'RouteSpan 暂不支持 CC Switch 聚合模式，请切换回标准路由模式。',
+  rbCcHealthTimeout:'本地 CC Switch 健康检查超时。',
+  rbCcHealthInvalid:'本地 CC Switch 返回了非预期的健康检查响应。',
+  rbCcInstanceSwitchRequired:'候选端口属于不同的 CC Switch 安装实例，需要显式确认后才能切换。',
+  rbAiPathForbidden:'请求路径或方法不在已验证的 AI 路由白名单内，已拒绝。',
+  rbAiTokenInvalid:'AI 会话鉴权无效或已失效，请重新连接或重新应用受托管工具配置。',
+  rbAiConfigRecoveryPending:'上一次远端 AI 配置变更仍有待恢复记录。',
+  rbToolVersionUnknown:'检测到的 CLI 版本超出已验证兼容矩阵，已默认拒绝。',
 };
 const extensionJa: ExtensionLabels = {
   rbUpdateInProgress: "更新の準備中です。設定 → バージョン情報でインストールを中止すると、ブリッジを変更できます。",
@@ -259,6 +319,36 @@ const extensionJa: ExtensionLabels = {
   rbMigrateProxyCleanupIncomplete:'旧世代の接続終了が制限時間内に完了しませんでした。混在を防ぐためネットワークレーンは一時停止のままです。',
   rbMigrateProxyBusy:'別のネットワーク移行または再接続が進行中です。完了後に再試行してください。',
   rbMigrateProxySucceeded:'ネットワークプロキシの上流を移行しました。SSH 転送とリモート入口は変更されていません。',
+  rbMigrateAiTitle:'CC Switch の AI ルート上流が変更されました。',
+  rbMigrateAiSameInstallHint:'CC Switch のポートが 127.0.0.1:{port}{version} に変更されました。SSH 転送とリモート AI 入口は維持されます。確認して AI ルートを移行できます（進行中の AI 要求は中断される場合があります）。',
+  rbMigrateAiDiffInstallHint:'127.0.0.1:{port}{version} で別の CC Switch インストールを検出しました。切り替えるには明示的に確認してください（進行中の AI 要求は中断される場合があります）。',
+  rbMigrateAiAction:'AI ルートを移行',
+  rbMigrateAiSwitchAction:'CC Switch インスタンスを切替',
+  rbMigrateAiSwitching:'AI ルートの上流を移行中… 旧世代の AI 接続を閉じています。SSH 転送とリモート入口は維持されます。',
+  rbMigrateAiPaused:'検証済みかつ互換性のある CC Switch サービスを待つ間、AI ルートを一時停止しています。ネットワークプロキシには影響しません。',
+  rbMigrateAiCleanupIncomplete:'旧世代の AI 接続終了が制限時間内に完了しませんでした。混在を防ぐため AI ルートは一時停止のままです。',
+  rbMigrateAiIncompatible:'この CC Switch バージョンまたはモードは検証済み契約と互換性がありません。AI ルートは一時停止のままです。',
+  rbMigrateAiSucceeded:'AI ルートの上流を移行しました。SSH 転送とリモート入口は変更されていません。',
+  rbPendingConfigRecoveryTitle:'リモート設定の復旧が保留中です。',
+  rbPendingConfigRecoveryHint:'管理対象のリモート AI 設定の一部を完全にロールバックできませんでした（{tools}）。接続回復後に確認または復元してください。',
+  rbCcNotInstalled:'この端末に CC Switch のインストールが見つかりません。',
+  rbCcNotRunning:'CC Switch はインストールされていますが、ローカルプロセスが起動していません。',
+  rbCcVersionUnknown:'未検証の CC Switch バージョンを検出しました。安全のため AI ルートは閉じたままにします。',
+  rbCcVersionIncompatible:'この CC Switch バージョンは対応契約より古いため、アップグレードが必要です。',
+  rbCcPortOccupied:'選択したローカルポートは検証済み CC Switch ではなく別のプログラムが使用しています。',
+  rbCcUntrustedProcess:'ローカル CC Switch 実行ファイルの身元を確認できないため、AI ルートを閉じました。',
+  rbCcNonLoopbackUnsupported:'CC Switch がループバック以外のアドレス（0.0.0.0 / LAN）で待ち受けています。127.0.0.1 のみに制限してください。',
+  rbCcIpv6Unsupported:'IPv6 のみの CC Switch リスナーは未対応です。127.0.0.1 を使用してください。',
+  rbCcInstanceAmbiguous:'複数の CC Switch インスタンスが実行中です。対象を 1 つに絞るか明示的に選択してください。',
+  rbCcDirectModeOnly:'CC Switch は直結モードです。ブリッジを利用するにはローカルルーティングサービスを有効にしてください。',
+  rbCcAggregationUnsupported:'CC Switch の集約モードはまだ未対応です。標準ルーティングモードへ切り替えてください。',
+  rbCcHealthTimeout:'ローカル CC Switch のヘルスチェックがタイムアウトしました。',
+  rbCcHealthInvalid:'ローカル CC Switch から予期しないヘルス応答が返されました。',
+  rbCcInstanceSwitchRequired:'候補は別の CC Switch インストールに属しているため、明示的な確認が必要です。',
+  rbAiPathForbidden:'要求パスまたはメソッドが検証済み AI ルート許可リスト外のため拒否しました。',
+  rbAiTokenInvalid:'AI セッション認証が無効または失効しています。再接続するかツール設定を再適用してください。',
+  rbAiConfigRecoveryPending:'前回のリモート AI 設定クリーンアップが復旧待ちです。',
+  rbToolVersionUnknown:'検出された CLI バージョンは検証済み互換マトリクス外です。',
 };
 const extensionKo: ExtensionLabels = {
   rbUpdateInProgress: "업데이트 준비 중입니다. 설정 → 정보에서 설치를 취소하면 브리지를 변경할 수 있습니다.",
@@ -346,6 +436,36 @@ const extensionKo: ExtensionLabels = {
   rbMigrateProxyCleanupIncomplete:'이전 세대 연결 정리가 제한 시간 내에 끝나지 않았습니다. 트래픽 혼용을 막기 위해 네트워크 레인은 일시 중지 상태를 유지합니다.',
   rbMigrateProxyBusy:'다른 네트워크 마이그레이션 또는 재연결이 이미 진행 중입니다. 완료 후 다시 시도하세요.',
   rbMigrateProxySucceeded:'네트워크 프록시 업스트림을 마이그레이션했습니다. SSH 전송과 원격 포트는 유지되었습니다.',
+  rbMigrateAiTitle:'CC Switch AI 라우팅 업스트림이 변경되었습니다.',
+  rbMigrateAiSameInstallHint:'CC Switch 포트가 127.0.0.1:{port}{version}로 변경되었습니다. SSH 전송과 원격 AI 포트는 유지됩니다. 확인 후 AI 라우팅을 마이그레이션할 수 있습니다(진행 중인 AI 요청이 중단될 수 있습니다).',
+  rbMigrateAiDiffInstallHint:'127.0.0.1:{port}{version}에서 다른 CC Switch 설치 인스턴스가 감지되었습니다. 전환하려면 명시적으로 확인하세요(진행 중인 AI 요청이 중단될 수 있습니다).',
+  rbMigrateAiAction:'AI 라우팅 마이그레이션',
+  rbMigrateAiSwitchAction:'CC Switch 인스턴스 전환',
+  rbMigrateAiSwitching:'AI 라우팅 업스트림을 마이그레이션하는 중… 이전 세대 AI 연결을 닫고 있으며 SSH 전송과 원격 포트는 유지됩니다.',
+  rbMigrateAiPaused:'검증된 호환 CC Switch 서비스를 기다리는 동안 AI 라우팅이 일시 중지되었습니다. 네트워크 프록시 트래픽은 영향을 받지 않습니다.',
+  rbMigrateAiCleanupIncomplete:'이전 세대 AI 연결 정리가 제한 시간 내에 끝나지 않았습니다. 트래픽 혼용을 막기 위해 AI 라우팅은 일시 중지 상태를 유지합니다.',
+  rbMigrateAiIncompatible:'이 CC Switch 버전 또는 라우팅 모드는 검증된 계약과 호환되지 않아 AI 라우팅이 일시 중지됩니다.',
+  rbMigrateAiSucceeded:'AI 라우팅 업스트림을 마이그레이션했습니다. SSH 전송과 원격 포트는 유지되었습니다.',
+  rbPendingConfigRecoveryTitle:'원격 설정 복구가 보류 중입니다.',
+  rbPendingConfigRecoveryHint:'일부 관리형 원격 AI 설정 변경을 완전히 롤백하지 못했습니다({tools}). 원격 호스트가 연결되면 확인하거나 복원하세요.',
+  rbCcNotInstalled:'이 장치에서 CC Switch 설치를 찾지 못했습니다.',
+  rbCcNotRunning:'CC Switch가 설치되어 있지만 로컬 프로세스가 실행 중이 아닙니다.',
+  rbCcVersionUnknown:'검증되지 않은 CC Switch 버전이 감지되었습니다. 안전을 위해 AI 라우팅이 닫힌 상태를 유지합니다.',
+  rbCcVersionIncompatible:'이 CC Switch 버전은 지원되는 라우팅 계약보다 오래되었습니다. 업그레이드 후 다시 시도하세요.',
+  rbCcPortOccupied:'선택한 로컬 포트는 검증된 CC Switch가 아닌 다른 프로그램이 사용 중입니다.',
+  rbCcUntrustedProcess:'로컬 CC Switch 실행 파일 신원을 확인할 수 없어 AI 라우팅을 닫았습니다.',
+  rbCcNonLoopbackUnsupported:'CC Switch가 비루프백 주소(0.0.0.0 / LAN)에서 수신 중입니다. 127.0.0.1로만 제한한 뒤 브리지하세요.',
+  rbCcIpv6Unsupported:'IPv6 전용 CC Switch 리스너는 지원되지 않습니다. 127.0.0.1을 사용하세요.',
+  rbCcInstanceAmbiguous:'여러 CC Switch 인스턴스가 실행 중입니다. 대상 인스턴스 하나만 유지하거나 명시적으로 선택하세요.',
+  rbCcDirectModeOnly:'CC Switch가 직접 모드입니다. 브리지 AI 라우팅을 사용하려면 로컬 라우팅 서비스를 켜세요.',
+  rbCcAggregationUnsupported:'CC Switch 집계 모드는 아직 지원되지 않습니다. 표준 라우팅 모드로 전환하세요.',
+  rbCcHealthTimeout:'로컬 CC Switch 상태 확인 시간이 초과되었습니다.',
+  rbCcHealthInvalid:'로컬 CC Switch에서 예상치 못한 상태 응답이 반환되었습니다.',
+  rbCcInstanceSwitchRequired:'후보 포트가 다른 CC Switch 설치에 속하므로 명시적 확인이 필요합니다.',
+  rbAiPathForbidden:'요청 경로 또는 메서드가 검증된 AI 라우팅 허용 목록에 없어 거부되었습니다.',
+  rbAiTokenInvalid:'AI 세션 인증이 유효하지 않거나 만료되었습니다. 다시 연결하거나 관리 도구 설정을 재적용하세요.',
+  rbAiConfigRecoveryPending:'이전 원격 AI 설정 정리가 복구 대기 중입니다.',
+  rbToolVersionUnknown:'설치된 CLI 버전이 검증된 호환성 매트릭스 범위를 벗어났습니다.',
 };
 const flowEn = {
   rbSimpleView: "Overview", rbAdvancedView: "Advanced", rbViewMode: "Bridge detail level", rbToolsTitle: "AI tools", rbSkillsSummary: "{synced} of {total} synchronized", rbTargetAvailable: "Available", rbTargetUnavailableShort: "Unavailable", rbConnections: "Remote connections", rbCapabilitySelection: "Connection capabilities", rbCapabilitySelectionHint: "Choose what this SSH bridge should provide. Available capabilities are enabled by default.", rbOpenTerminal: "Open terminal", rbDiagnostics: "Diagnostics",
@@ -1333,6 +1453,24 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (value === "invalidConnectionDestination") return copy.rbConnectionDestinationInvalid;
   if (value === "invalidConnectionPort") return copy.rbConnectionPortInvalid;
   if (value === "ccUnavailable") return copy.rbCcError;
+  if (value === "ccNotInstalled") return copy.rbCcNotInstalled;
+  if (value === "ccNotRunning") return copy.rbCcNotRunning;
+  if (value === "ccVersionUnknown") return copy.rbCcVersionUnknown;
+  if (value === "ccVersionIncompatible") return copy.rbCcVersionIncompatible;
+  if (value === "ccPortOccupied") return copy.rbCcPortOccupied;
+  if (value === "ccUntrustedProcess") return copy.rbCcUntrustedProcess;
+  if (value === "ccNonLoopbackUnsupported") return copy.rbCcNonLoopbackUnsupported;
+  if (value === "ccIpv6Unsupported") return copy.rbCcIpv6Unsupported;
+  if (value === "ccInstanceAmbiguous") return copy.rbCcInstanceAmbiguous;
+  if (value === "ccDirectModeOnly") return copy.rbCcDirectModeOnly;
+  if (value === "ccAggregationUnsupported") return copy.rbCcAggregationUnsupported;
+  if (value === "ccHealthTimeout") return copy.rbCcHealthTimeout;
+  if (value === "ccHealthInvalid") return copy.rbCcHealthInvalid;
+  if (value === "ccInstanceSwitchRequired") return copy.rbCcInstanceSwitchRequired;
+  if (value === "aiPathForbidden") return copy.rbAiPathForbidden;
+  if (value === "aiTokenInvalid") return copy.rbAiTokenInvalid;
+  if (value === "aiConfigRecoveryPending") return copy.rbAiConfigRecoveryPending;
+  if (value === "toolVersionUnknown") return copy.rbToolVersionUnknown;
   if (value === "localRouteInactive") return copy.rbLocalRouteInactiveHint;
   if (value === "bridgeUnavailable") return copy.rbBridgeUnavailableError;
   if (value === "toolNotConfigured") return copy.rbConfigureBeforeLaunch;

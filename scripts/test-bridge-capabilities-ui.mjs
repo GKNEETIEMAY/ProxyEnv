@@ -16,6 +16,7 @@ try {
   await page.addInitScript(() => {
     window.isTauri = true;
     window.capabilityCalls = [];
+    window.aiMigrateCalls = [];
     window.skillCalls = [];
     window.toolCalls = [];
     window.environmentCalls = 0;
@@ -98,6 +99,14 @@ try {
           const enabled = command === "remote_bridge_enable_skill";
           resolve({ id: args.id, tool: "codex", name: "release-notes", hash: "review-1", fileCount: 3, totalSize: 4100, state: enabled ? "synced" : "notSynced", enabled });
         }; });
+      }
+      if (command === "remote_bridge_migrate_ai") {
+        window.aiMigrateCalls.push(args);
+        window.bridgeFixture.cc = { local: { host: "127.0.0.1", port: args.targetPort ?? 15722, protocol: "http" }, remotePort: 31472 };
+        window.bridgeFixture.ccStatus = "connected";
+        window.bridgeFixture.aiMigrationState = "idle";
+        window.bridgeFixture.aiMigrationCandidate = null;
+        return structuredClone(window.bridgeFixture);
       }
       if (command === "remote_bridge_set_capability") {
         window.capabilityCalls.push(args);
@@ -632,6 +641,50 @@ try {
   await page.locator('dialog[open] #remote-confirm-title').waitFor();
   assert.equal(await page.evaluate(() => window.bridgeFixture.status), 'connected', 'Clicking disconnect still requires confirmation');
   await page.locator('dialog[open]').getByRole('button', {name:'取消',exact:true}).click();
+  // D-T41: AI upstream migration banner, CleanupIncomplete notice, and PendingConfigRecovery (no secrets/paths, narrow + dark/light safe).
+  await page.evaluate(() => {
+    window.bridgeFixture.aiMigrationState = "paused";
+    window.bridgeFixture.aiMigrationCandidate = {
+      instanceId: "inst-b",
+      installIdentity: "install-a",
+      localPort: 15722,
+      version: "4.0.51",
+      contractId: "v4_0_51",
+      sameInstallIdentity: true,
+      compatible: true,
+      serviceRevision: 3,
+      scanSeq: 3,
+    };
+    window.bridgeFixture.pendingConfigRecoveries = [
+      { targetId: "manual-preview", tool: "codex", configPath: "/home/secret/.codex/config.toml", reason: "rollbackFailed", generation: 1 },
+    ];
+  });
+  const aiBanner = page.locator('.remote-ai-migration-banner');
+  await aiBanner.waitFor({ state: 'visible' });
+  const recoveryBanner = page.locator('.remote-config-recovery-banner');
+  await recoveryBanner.waitFor({ state: 'visible' });
+  const aiBannerText = await aiBanner.innerText();
+  const recoveryText = await recoveryBanner.innerText();
+  assert.ok(aiBannerText.includes('127.0.0.1:15722') && aiBannerText.includes('v4.0.51'), 'AI banner renders port and version');
+  assert.ok(recoveryText.includes('Codex') && !recoveryText.includes('/home/secret'), 'Recovery banner shows tool name without leaking paths');
+  for (const [width, height, theme] of [[560, 620, 'dark'], [880, 720, 'light']]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(value => document.documentElement.dataset.theme = value, theme);
+    assert.equal(await aiBanner.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true, 'AI migration banner fits viewport');
+    assert.equal(await recoveryBanner.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true, 'Recovery banner fits viewport');
+  }
+  await page.locator('.remote-migrate-ai-action').click();
+  await page.waitForFunction(() => window.aiMigrateCalls.length === 1);
+  const aiCall = await page.evaluate(() => window.aiMigrateCalls[0]);
+  assert.deepEqual(aiCall, { candidateInstanceId: 'inst-b', targetPort: 15722, expectedRevision: 3, confirmed: true, allowInstanceSwitch: false });
+  await page.evaluate(() => {
+    window.bridgeFixture.aiMigrationState = 'cleanupIncomplete';
+    window.bridgeFixture.aiMigrationCandidate = null;
+    window.bridgeFixture.pendingConfigRecoveries = [];
+  });
+  await page.waitForFunction(() => document.querySelector('.remote-ai-migration-banner')?.getAttribute('role') === 'alert');
+  assert.equal(await page.locator('.remote-migrate-ai-action').count(), 0, 'CleanupIncomplete keeps AI migration blocked');
+  console.log("AI upstream UI (D-T41): controlled AI migration banner, pending config recovery privacy, CleanupIncomplete gate and narrow/dark layout passed.");
   console.log("Capability UI: independent enable/disable, controlled loading, duplicate click prevention and failure rollback passed.");
   console.log("AI tool UI: independent checking indicators and enable/disable locks in Overview only, warning recovery and reconnect passed.");
   console.log("Advanced UI: independent egress/request proof, explicit diagnostic runs, capability/support gates, failure handling, stale-proof reset, real credential action, existing report dialog and timings passed.");

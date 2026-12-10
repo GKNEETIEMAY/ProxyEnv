@@ -2445,3 +2445,59 @@ test("C-R04: Windows managed terminal supervision block is localized across four
   const statusVue = readFileSync("src/features/remote-bridge/components/RemotePlatformStatus.vue", "utf8");
   assert.doesNotMatch(statusVue, /supportedShells/, "status UI must never claim terminal launchability from static supportedShells");
 });
+
+test("D-T41: AI upstream migration IPC, D13 error mappings across four locales, and stale async generation guard", async () => {
+  const ts = await import("typescript");
+  const stateTs = readFileSync("src/features/remote-bridge/state.ts", "utf8");
+  const pageVue = readFileSync("src/features/remote-bridge/components/RemoteBridgePage.vue", "utf8");
+  const bannerVue = readFileSync("src/features/remote-bridge/components/AiUpstreamBanner.vue", "utf8");
+  const commandsRs = readFileSync("src-tauri/src/commands/remote_bridge.rs", "utf8");
+  const localeSource = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
+
+  // IPC contract matches Rust command parameters & never sends secrets/tokens from UI.
+  assert.match(stateTs, /remote_bridge_migrate_ai/);
+  assert.match(stateTs, /summarySeq/);
+  assert.match(stateTs, /ccSeq/);
+  assert.match(stateTs, /staleScan/);
+  assert.match(commandsRs, /pub async fn remote_bridge_migrate_ai\(/);
+  assert.match(pageVue, /<AiUpstreamBanner/);
+  assert.match(pageVue, /aiMigrationSeq/);
+  assert.doesNotMatch(bannerVue, /configPath|sessionToken|x-proxyenv-session/i, "AI banner must never render raw config paths or session tokens");
+
+  // Every D13 error code and AI migration label has distinct non-empty translations in all 4 locales.
+  const localeJs = ts.transpileModule(localeSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { remoteBridgeMessages, bridgeError } = await import(
+    `data:text/javascript;base64,${Buffer.from(localeJs).toString("base64")}`
+  );
+  const requiredKeys = [
+    "rbMigrateAiTitle", "rbMigrateAiSameInstallHint", "rbMigrateAiDiffInstallHint",
+    "rbMigrateAiAction", "rbMigrateAiSwitchAction", "rbMigrateAiSwitching",
+    "rbMigrateAiPaused", "rbMigrateAiCleanupIncomplete", "rbMigrateAiIncompatible",
+    "rbMigrateAiSucceeded", "rbPendingConfigRecoveryTitle", "rbPendingConfigRecoveryHint",
+    "rbCcNotInstalled", "rbCcNotRunning", "rbCcVersionUnknown", "rbCcVersionIncompatible",
+    "rbCcPortOccupied", "rbCcUntrustedProcess", "rbCcNonLoopbackUnsupported",
+    "rbCcIpv6Unsupported", "rbCcInstanceAmbiguous", "rbCcDirectModeOnly",
+    "rbCcAggregationUnsupported", "rbCcHealthTimeout", "rbCcHealthInvalid",
+    "rbCcInstanceSwitchRequired", "rbAiPathForbidden", "rbAiTokenInvalid",
+    "rbAiConfigRecoveryPending", "rbToolVersionUnknown",
+  ];
+  for (const key of requiredKeys) {
+    const values = Object.values(remoteBridgeMessages).map(copy => copy[key]);
+    assert.ok(values.every(v => typeof v === "string" && v.trim().length > 0), `empty ${key}`);
+    assert.equal(new Set(values).size, 4, `untranslated ${key}`);
+  }
+  const d13Codes = [
+    "ccNotInstalled", "ccNotRunning", "ccVersionUnknown", "ccVersionIncompatible",
+    "ccPortOccupied", "ccUntrustedProcess", "ccNonLoopbackUnsupported", "ccIpv6Unsupported",
+    "ccInstanceAmbiguous", "ccDirectModeOnly", "ccAggregationUnsupported",
+    "ccHealthTimeout", "ccHealthInvalid", "ccInstanceSwitchRequired",
+    "aiPathForbidden", "aiTokenInvalid", "aiConfigRecoveryPending", "toolVersionUnknown",
+  ];
+  for (const [locale, copy] of Object.entries(remoteBridgeMessages)) {
+    for (const code of d13Codes) {
+      const msg = bridgeError(code, copy);
+      assert.notEqual(msg, copy.rbFailed, `${locale} ${code} must not fall back to generic error`);
+      assert.ok(msg.trim().length > 8, `${locale} ${code} must be descriptive`);
+    }
+  }
+});

@@ -288,6 +288,14 @@ pub struct Report {
     pub cc_detected: bool,
     pub cc_port: Option<u16>,
     pub cc_status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cc_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cc_compatibility: Option<cc_compatibility::CcCompatibilityStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_migration_state: Option<AiMigrationState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_config_recoveries: Option<usize>,
     pub codex_configured: bool,
     pub claude_configured: bool,
     pub codex_extension: Option<String>,
@@ -3879,7 +3887,7 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
 
 pub fn retry_reconnect() -> BridgeResult<Summary> {
     let mut state = lock()?;
-    if state.migration_in_flight.is_some() {
+    if state.migration_in_flight.is_some() || state.ai_migration_in_flight.is_some() {
         return Err("migrationInProgress".into());
     }
     refresh(&mut state);

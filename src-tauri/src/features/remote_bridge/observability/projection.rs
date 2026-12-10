@@ -31,6 +31,17 @@ pub(super) fn project_report(state: &Store) -> Report {
         cc_detected: state.cc_detected,
         cc_port: s.cc.as_ref().map(|e| e.remote_port),
         cc_status: s.cc.as_ref().map(|_| state.cc_status),
+        cc_version: state
+            .cc_service
+            .current_observation()
+            .and_then(|obs| obs.version.clone()),
+        cc_compatibility: state
+            .cc_service
+            .current_observation()
+            .and_then(|obs| obs.compatibility),
+        ai_migration_state: s.ai_migration_state,
+        pending_config_recoveries: (!state.pending_config_recoveries.is_empty())
+            .then_some(state.pending_config_recoveries.len()),
         codex_configured: s.codex_configured,
         claude_configured: s.claude_configured,
         codex_extension: safe_extension_status(s.codex_extension.as_deref()),

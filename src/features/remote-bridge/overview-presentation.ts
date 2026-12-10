@@ -7,15 +7,32 @@ import { getRemoteToolAdapter } from "./tool-adapters";
 export const bridgeEndpointLabel = (host: string, port: number) => `${host.includes(":") ? `[${host}]` : host}:${port}`;
 
 export function ccServiceLabel(copy: RemoteBridgeCopy, detection: CcDetection | null): string {
+  if (detection?.errorCode) {
+    switch (detection.errorCode) {
+      case "ccNotInstalled": return copy.rbCcNotInstalled;
+      case "ccNotRunning": return copy.rbCcNotRunning;
+      case "ccVersionUnknown": return copy.rbCcVersionUnknown;
+      case "ccVersionIncompatible": return copy.rbCcVersionIncompatible;
+      case "ccPortOccupied": return copy.rbCcPortOccupied;
+      case "ccUntrustedProcess": return copy.rbCcUntrustedProcess;
+      case "ccNonLoopbackUnsupported": return copy.rbCcNonLoopbackUnsupported;
+      case "ccIpv6Unsupported": return copy.rbCcIpv6Unsupported;
+      case "ccInstanceAmbiguous": return copy.rbCcInstanceAmbiguous;
+      case "ccDirectModeOnly": return copy.rbCcDirectModeOnly;
+      case "ccAggregationUnsupported": return copy.rbCcAggregationUnsupported;
+      case "ccHealthTimeout": return copy.rbCcHealthTimeout;
+      case "ccHealthInvalid": return copy.rbCcHealthInvalid;
+    }
+  }
   switch (detection?.service) {
     case "notRunning": return copy.rbCcServiceNotRunning;
     case "notListening": return copy.rbCcServiceNotListening;
     case "uncertain": return copy.rbCcServiceUncertain;
-    case "recognized": return copy.rbCcServiceRecognized;
+    case "recognized": return detection.version ? `${copy.rbCcServiceRecognized} · v${detection.version}` : copy.rbCcServiceRecognized;
     case "unavailable": return copy.rbCcServiceUnavailable;
     default:
       if (!detection) return copy.rbCheckIdle;
-      if (detection.state === "confirmed") return copy.rbCcServiceRecognized;
+      if (detection.state === "confirmed") return detection.version ? `${copy.rbCcServiceRecognized} · v${detection.version}` : copy.rbCcServiceRecognized;
       return detection.state === "listeningUnknown" ? copy.rbCcServiceUncertain : copy.rbCcMissing;
   }
 }

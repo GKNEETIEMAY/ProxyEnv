@@ -75,12 +75,46 @@ export interface NetworkMigrationCandidate {
   sameClientIdentity: boolean;
   revision: number;
 }
+export type AiMigrationState = "idle" | "switching" | "paused" | "cleanupIncomplete";
+export type CcCompatibilityStatus =
+  | "compatible"
+  | "unknownVersion"
+  | "incompatibleVersion"
+  | "directModeOnly"
+  | "aggregationUnsupported"
+  | "healthFailed"
+  | "untrustedProcess"
+  | "unsupportedPlatform";
+export type CcRouteMode = "routing" | "direct" | "aggregation" | "unknown";
+export interface AiMigrationCandidate {
+  instanceId: string;
+  installIdentity: string;
+  localPort: number;
+  version?: string | null;
+  contractId?: string | null;
+  sameInstallIdentity: boolean;
+  compatible: boolean;
+  serviceRevision: number;
+  scanSeq: number;
+  errorCode?: string | null;
+}
+export interface PendingConfigRecovery {
+  targetId: string;
+  tool: RemoteToolId;
+  configPath: string;
+  reason: string;
+  generation: number;
+}
 export interface BridgeSummary {
   targetPlatform?: TargetPlatform;
   windowsBridge?: WindowsBridgeView;
   routeGeneration?: number;
   networkMigrationState?: NetworkMigrationState;
   networkMigrationCandidate?: NetworkMigrationCandidate | null;
+  aiRouteGeneration?: number;
+  aiMigrationState?: AiMigrationState;
+  aiMigrationCandidate?: AiMigrationCandidate | null;
+  pendingConfigRecoveries?: PendingConfigRecovery[];
 }
 export type BridgeCapability = "proxy" | "cc";
 export interface BridgeCapabilityChange { targetId: string; capability: BridgeCapability; enabled: boolean; expectedRevision: number; ccLocalPort: number }
@@ -90,6 +124,16 @@ export interface CcDetection {
   localPort: number;
   service?: "notRunning" | "notListening" | "uncertain" | "recognized" | "unavailable";
   revision?: number;
+  version?: string | null;
+  compatibility?: CcCompatibilityStatus;
+  contractId?: string | null;
+  routeMode?: CcRouteMode;
+  instanceId?: string | null;
+  installIdentity?: string | null;
+  installed?: boolean;
+  candidateCount?: number;
+  errorCode?: string | null;
+  scanSeq?: number;
 }
 export interface RemoteNetworkObservation { serverInternet: "reachable" | "unreachable" | "unknown" }
 export type SkillProjectionState = "notSynced" | "synced" | "localChanged" | "conflict" | "unavailable";
@@ -168,6 +212,8 @@ export const remoteBackend = {
   disconnect: () => invoke<BridgeSummary>("remote_bridge_disconnect", { confirmed:true }),
   setCapability: (change: BridgeCapabilityChange) => invoke<BridgeSummary>("remote_bridge_set_capability", { change, confirmed:true }),
   migrateProxy: (candidateId: string, expectedRevision: number) => invoke<BridgeSummary>("remote_bridge_migrate_proxy", { candidateId, expectedRevision, confirmed: true }),
+  migrateAi: (candidateInstanceId: string | null, targetPort: number | null, expectedRevision: number, allowInstanceSwitch = false) =>
+    invoke<BridgeSummary>("remote_bridge_migrate_ai", { candidateInstanceId, targetPort, expectedRevision, confirmed: true, allowInstanceSwitch }),
   retryReconnect: () => invoke<BridgeSummary>("remote_bridge_retry_reconnect"),
   test: () => invoke<void>("remote_bridge_test"),
   launchProxyTerminal: () => invoke<void>("remote_bridge_launch_proxy_terminal"),
@@ -191,12 +237,15 @@ export function useRemoteBridge() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let ccTimer: ReturnType<typeof setTimeout> | undefined;
   let ccPending: Promise<void> | undefined;
+  let summarySeq = 0;
+  let ccSeq = 0;
   let disposed=false;
   async function refresh() {
     if (!isTauri()) return;
+    const seq = ++summarySeq;
     try {
       const next = await remoteBackend.summary();
-      if (!disposed) {
+      if (!disposed && seq === summarySeq) {
         const windowsApprovedLive = next.targetPlatform === "windows"
           && next.windowsBridge?.approvalState === "approved"
           && next.windowsBridge?.transport === "connected";
@@ -208,21 +257,28 @@ export function useRemoteBridge() {
             : next;
       }
     }
-    catch { if (!disposed) summary.value={...summary.value,status:"unavailable"}; }
+    catch { if (!disposed && seq === summarySeq) summary.value={...summary.value,status:"unavailable"}; }
   }
   async function poll() { await refresh(); if (!disposed) timer=setTimeout(poll,2000); }
   function refreshCcDetection(): Promise<void> {
     if (!isTauri() || disposed) return Promise.resolve();
     if (ccPending) return ccPending;
+    const seq = ++ccSeq;
     ccPending = (async () => {
       const localPort = ccDetection.value?.localPort ?? 15721;
       try {
         const next = await remoteBackend.detectCc(localPort, true);
         const previous = ccDetection.value;
-        if (!disposed && (next.state !== previous?.state || next.localPort !== previous?.localPort
-          || next.service !== previous?.service || next.revision !== previous?.revision)) ccDetection.value = next;
+        const staleScan = previous?.scanSeq !== undefined && next.scanSeq !== undefined && next.scanSeq < previous.scanSeq;
+        if (!disposed && seq === ccSeq && !staleScan && (
+          next.state !== previous?.state || next.localPort !== previous?.localPort
+          || next.service !== previous?.service || next.revision !== previous?.revision
+          || next.version !== previous?.version || next.compatibility !== previous?.compatibility
+          || next.routeMode !== previous?.routeMode || next.errorCode !== previous?.errorCode
+          || next.instanceId !== previous?.instanceId
+        )) ccDetection.value = next;
       } catch {
-        if (!disposed) ccDetection.value = { state: "notDetected", localPort, service: "unavailable" };
+        if (!disposed && seq === ccSeq) ccDetection.value = { state: "notDetected", localPort, service: "unavailable" };
       }
     })().finally(() => { ccPending = undefined; });
     return ccPending;

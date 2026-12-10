@@ -22,6 +22,7 @@ import RemoteTargetGroups from "./RemoteTargetGroups.vue";
 import RemoteEmptyMascot from "./RemoteEmptyMascot.vue";
 import RemoteBridgeOverview from "./RemoteBridgeOverview.vue";
 import RemotePlatformStatus from "./RemotePlatformStatus.vue";
+import AiUpstreamBanner from "./AiUpstreamBanner.vue";
 import { remoteReadiness } from "../readiness-presentation";
 import RemoteBridgeAdvancedView from "./RemoteBridgeAdvancedView.vue";
 import BridgeLaunchBar from "./BridgeLaunchBar.vue";
@@ -31,6 +32,7 @@ import { remoteToolAdapters, type RemoteToolAdapter, type RemoteToolId } from ".
 import {
   remoteBackend,
   targetLabel,
+  type AiMigrationCandidate,
   type BridgeCapability,
   type BridgeSummary,
   type CcDetection,
@@ -89,8 +91,10 @@ const ccCheck = ref<CheckSnapshot>({ state: "idle", checkedAt: null });
 let networkRefreshRevision = 0;
 const busy = ref(false);
 const migratingProxy = ref(false);
+const migratingAi = ref(false);
+let aiMigrationSeq = 0;
 const error = ref<unknown>();
-const feedback = ref<"copied" | "tested" | "ports" | "terminal" | "migrated">();
+const feedback = ref<"copied" | "tested" | "ports" | "terminal" | "migrated" | "aiMigrated">();
 const sessionCopying = ref(false);
 const sessionCopied = ref(false);
 let sessionCopyTimer:ReturnType<typeof setTimeout>|undefined;
@@ -209,7 +213,7 @@ const canStartConnection = computed(() => !!selectedTarget.value?.available
   && (windowsApproved.value ? proxy.value && proxyAvailable.value && !cc.value : (proxy.value || cc.value) && (!proxy.value || proxyAvailable.value) && (!cc.value || ccUsable.value))
   && ccLocalPort.value >= 1024 && ccLocalPort.value <= 65535);
 const errorText = computed(() => error.value ? bridgeError(error.value, props.copy) : "");
-const feedbackText = computed(() => feedback.value ? ({ copied: props.copy.rbCopied, tested: props.copy.rbTested, ports: props.copy.rbPortsGenerated, terminal: props.copy.rbTerminalLaunched, migrated: props.copy.rbMigrateProxySucceeded })[feedback.value] : "");
+const feedbackText = computed(() => feedback.value ? ({ copied: props.copy.rbCopied, tested: props.copy.rbTested, ports: props.copy.rbPortsGenerated, terminal: props.copy.rbTerminalLaunched, migrated: props.copy.rbMigrateProxySucceeded, aiMigrated: props.copy.rbMigrateAiSucceeded })[feedback.value] : "");
 useNotification(errorText, "error", "remote-operation");
 useNotification(() => feedback.value && feedback.value !== "ports" ? feedbackText.value : "", "success", "remote-feedback");
 useNotification(connectionSaveErrorText, "error", "remote-connection-save");
@@ -751,6 +755,8 @@ function launchTerminal() {
 
 const migrationCandidate = computed(() => props.summary.networkMigrationCandidate ?? null);
 const migrationSwitching = computed(() => migratingProxy.value || props.summary.networkMigrationState === "switching");
+const aiMigrationCandidate = computed(() => props.summary.aiMigrationCandidate ?? null);
+const aiMigrationSwitching = computed(() => migratingAi.value || props.summary.aiMigrationState === "switching");
 function migrateNetworkProxy() {
   const candidate = migrationCandidate.value;
   if (!candidate || !candidate.protocolCompatible || busy.value || migrationSwitching.value || props.updateLocked) return;
@@ -762,6 +768,27 @@ function migrateNetworkProxy() {
       feedback.value = "migrated";
     } finally {
       migratingProxy.value = false;
+    }
+  });
+}
+function migrateAiUpstream(candidate: AiMigrationCandidate, allowInstanceSwitch: boolean) {
+  if (!candidate.compatible || busy.value || aiMigrationSwitching.value || props.updateLocked) return;
+  const seq = ++aiMigrationSeq;
+  void perform(async () => {
+    migratingAi.value = true;
+    try {
+      const next = await remoteBackend.migrateAi(
+        candidate.instanceId,
+        candidate.localPort,
+        candidate.serviceRevision,
+        allowInstanceSwitch,
+      );
+      if (seq === aiMigrationSeq) {
+        emit("connected", next);
+        feedback.value = "aiMigrated";
+      }
+    } finally {
+      if (seq === aiMigrationSeq) migratingAi.value = false;
     }
   });
 }
@@ -1053,6 +1080,16 @@ onBeforeUnmount(() => {
             <button v-else class="primary-action remote-migrate-proxy-action" type="button" :disabled="busy || migrationSwitching || updateLocked || !sshConnected" @click="migrateNetworkProxy">{{ copy.rbMigrateProxyAction }}</button>
           </div>
           <p v-else-if="summary.status === 'stale'" class="notice notice-warning">{{ copy.rbStaleHint }}</p>
+          <AiUpstreamBanner
+            :copy="copy"
+            :ai-enabled="!!summary.cc"
+            :state="summary.aiMigrationState"
+            :candidate="aiMigrationCandidate"
+            :recoveries="summary.pendingConfigRecoveries"
+            :switching="aiMigrationSwitching"
+            :disabled="busy || aiMigrationSwitching || !!updateLocked || !sshConnected"
+            @migrate="migrateAiUpstream"
+          />
           <div v-if="needsAttention" class="notice notice-warning" role="alert">
             <p>{{ copy.rbReconnectAttention }} {{ summary.error ? bridgeError(summary.error, copy) : '' }}</p>
             <button class="primary-action" type="button" :disabled="busy" @click="reconnectManually">{{ copy.rbReconnectAction }}</button>
