@@ -370,6 +370,9 @@ fn tool_configuration_rejects_unconfirmed_or_stale_requests_before_io() {
             backup_hash: None,
             target_fingerprint: "fixture-fingerprint".into(),
             local_profile: None,
+            connection_generation: state.connection_generation,
+            ai_route_generation: 0,
+            session_token_fingerprint: None,
         });
         assert_eq!(
             config_apply_locked(&mut state, requested_id.into()).unwrap_err(),

@@ -204,6 +204,16 @@ pub struct AiMigrationCandidate {
     pub error_code: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingConfigRecovery {
+    pub target_id: String,
+    pub tool: tool_adapter::RemoteToolId,
+    pub config_path: String,
+    pub reason: String,
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
@@ -230,6 +240,8 @@ pub struct Summary {
     pub ai_migration_state: Option<AiMigrationState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_migration_candidate: Option<AiMigrationCandidate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_config_recoveries: Option<Vec<PendingConfigRecovery>>,
     pub proxy_status: Option<Status>,
     pub cc_status: Option<Status>,
     pub active_proxy_revision: Option<u64>,
@@ -325,6 +337,9 @@ struct Pending {
     backup_hash: Option<String>,
     target_fingerprint: String,
     local_profile: Option<LocalToolProfile>,
+    connection_generation: u64,
+    ai_route_generation: u64,
+    session_token_fingerprint: Option<String>,
 }
 
 #[derive(Clone)]
@@ -447,6 +462,7 @@ struct Store {
     ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
     retiring_relays: Vec<authenticated_relay::AuthenticatedRelay>,
     pending: Option<Pending>,
+    pending_config_recoveries: Vec<PendingConfigRecovery>,
     extension_pending: Option<extension::Pending>,
     cc_detected: bool,
     cc_service: cc_service::CcServiceTracker,
@@ -498,6 +514,7 @@ impl Default for Store {
             ai_relay: None,
             retiring_relays: Vec::new(),
             pending: None,
+            pending_config_recoveries: Vec::new(),
             extension_pending: None,
             cc_detected: false,
             cc_service: cc_service::CcServiceTracker::default(),
@@ -1422,6 +1439,11 @@ fn sync_changed_profile(task: ProfileSyncTask) {
                 .as_ref()
                 .is_none_or(|cached| cached.routes_to(local_port));
             set_cached_profile(&mut state, Some(profile));
+            // D06 + D07: Tool switched back to direct / non-CC route -> revoke ONLY
+            // this tool's AI relay scope without touching the other tool or network lane.
+            if let Some(relay) = state.ai_relay.as_ref() {
+                let _ = relay.update_ai_tool_scope(tool, false);
+            }
             task.finish(
                 &mut state,
                 Some(settings::ProfileSyncState::RemoteUnavailable),
@@ -1435,6 +1457,9 @@ fn sync_changed_profile(task: ProfileSyncTask) {
             .is_some_and(|cached| cached.routes_to(local_port) && cached.hash() == profile.hash())
         {
             set_cached_profile(&mut state, Some(profile));
+            if let Some(relay) = state.ai_relay.as_ref() {
+                let _ = relay.update_ai_tool_scope(tool, true);
+            }
             task.finish(&mut state, None);
             if tool == tool_adapter::RemoteToolId::Codex
                 && state.summary.codex_profile_state != settings::ProfileSyncState::RestartRequired
@@ -4455,6 +4480,7 @@ pub fn launch_manual_terminal() -> BridgeResult<()> {
     ssh::launch_manual_terminal(&target_id, &fingerprint)
 }
 pub fn config_preview(tool: String) -> BridgeResult<ConfigPreview> {
+    let _operation = crate::desktop::updates::bridge_operation()?;
     let adapter = tool_adapter::by_name(&tool)?;
     let mut state = lock()?;
     refresh(&mut state);
@@ -4465,6 +4491,7 @@ pub fn config_apply(id: String, confirmed: bool) -> BridgeResult<()> {
     if !confirmed {
         return Err("confirmationRequired".into());
     }
+    let _operation = crate::desktop::updates::bridge_operation()?;
     let mut state = lock()?;
     refresh(&mut state);
     config_apply_locked(&mut state, id)

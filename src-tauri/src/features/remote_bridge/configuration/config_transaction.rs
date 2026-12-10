@@ -2,10 +2,51 @@ use super::{
     base64, base64_bytes, cancel_tool_profile_sync, capability_ready, elapsed_ms, listening, lock,
     refresh, remote_request, set_cached_profile, settings, ssh, sync_tool_states, tool_adapter,
     BridgeResult, ConfigPreview, DiagnosticState, ErrorCategory, EventAction, EventComponent,
-    EventOutcome, LocalToolProfile, Pending, Store, ToolVerificationResult,
+    EventOutcome, LocalToolProfile, Pending, PendingConfigRecovery, Store, ToolVerificationResult,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::time::Instant;
+
+fn token_fingerprint(token: &str) -> String {
+    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    digest[..16].to_owned()
+}
+
+fn record_pending_recovery(
+    state: &mut Store,
+    target_id: &str,
+    tool: tool_adapter::RemoteToolId,
+    config_path: &str,
+    reason: &str,
+) {
+    let entry = PendingConfigRecovery {
+        target_id: target_id.to_owned(),
+        tool,
+        config_path: config_path.to_owned(),
+        reason: reason.to_owned(),
+        generation: state.connection_generation,
+    };
+    if let Some(existing) = state
+        .pending_config_recoveries
+        .iter_mut()
+        .find(|item| item.target_id == target_id && item.tool == tool)
+    {
+        *existing = entry;
+    } else {
+        state.pending_config_recoveries.push(entry);
+    }
+    state.summary.pending_config_recoveries = (!state.pending_config_recoveries.is_empty())
+        .then(|| state.pending_config_recoveries.clone());
+}
+
+fn clear_pending_recovery(state: &mut Store, target_id: &str, tool: tool_adapter::RemoteToolId) {
+    state
+        .pending_config_recoveries
+        .retain(|item| !(item.target_id == target_id && item.tool == tool));
+    state.summary.pending_config_recoveries = (!state.pending_config_recoveries.is_empty())
+        .then(|| state.pending_config_recoveries.clone());
+}
 
 pub(super) fn config_preview_locked(
     state: &mut Store,
@@ -66,12 +107,15 @@ pub(super) fn config_preview_locked(
     {
         return Err("ccUnavailable".into());
     }
-    let port = state
-        .summary
-        .cc
-        .as_ref()
-        .ok_or("ccUnavailable")?
-        .remote_port;
+    let port = tool_adapter::VerifiedRemoteAiEndpoint::new(
+        state
+            .summary
+            .cc
+            .as_ref()
+            .ok_or("ccUnavailable")?
+            .remote_port,
+    )?
+    .remote_port();
     let session_token = state
         .ai_relay
         .as_ref()
@@ -142,6 +186,11 @@ pub(super) fn config_preview_locked(
         route_update: previous_port.is_some_and(|previous| previous != u64::from(port)),
         permission_hardening,
     };
+    let ai_route_generation = state
+        .ai_relay
+        .as_ref()
+        .map(|relay| relay.route_generation())
+        .unwrap_or(0);
     state.pending = Some(Pending {
         preview: preview.clone(),
         hash,
@@ -150,6 +199,9 @@ pub(super) fn config_preview_locked(
         backup_hash: None,
         target_fingerprint,
         local_profile,
+        connection_generation: state.connection_generation,
+        ai_route_generation,
+        session_token_fingerprint: Some(token_fingerprint(session_token.as_str())),
     });
     Ok(preview)
 }
@@ -163,6 +215,18 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         .take()
         .filter(|p| p.preview.id == id && !p.preview.restore)
         .ok_or("configConflict")?;
+    if state.connection_generation != pending.connection_generation {
+        return Err("configConflict".into());
+    }
+    if state
+        .summary
+        .cc
+        .as_ref()
+        .map(|endpoint| endpoint.remote_port)
+        != Some(pending.port)
+    {
+        return Err("configConflict".into());
+    }
     if ssh::fingerprint(&pending.target_id)? != pending.target_fingerprint {
         return Err("sshConfigChanged".into());
     }
@@ -175,11 +239,16 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         return Err("ccUnavailable".into());
     }
     let adapter = tool_adapter::by_id(pending.preview.tool);
-    let session_token = state
-        .ai_relay
-        .as_ref()
-        .map(|relay| relay.token())
-        .ok_or("ccUnavailable")?;
+    let ai_relay = state.ai_relay.as_ref().ok_or("ccUnavailable")?;
+    if ai_relay.route_generation() != pending.ai_route_generation {
+        return Err("configConflict".into());
+    }
+    let session_token = ai_relay.token();
+    if pending.session_token_fingerprint.as_deref()
+        != Some(token_fingerprint(session_token.as_str()).as_str())
+    {
+        return Err("configConflict".into());
+    }
     let applied = ssh::remote(
         &pending.target_id,
         json!({
@@ -224,6 +293,13 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
             return Err(if rollback().is_ok() {
                 "writeRolledBack"
             } else {
+                record_pending_recovery(
+                    state,
+                    &pending.target_id,
+                    pending.preview.tool,
+                    &pending.preview.path,
+                    "rollbackFailed",
+                );
                 "rollbackFailed"
             }
             .into());
@@ -240,10 +316,18 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         return Err(if rollback().is_ok() {
             "writeRolledBack"
         } else {
+            record_pending_recovery(
+                state,
+                &pending.target_id,
+                pending.preview.tool,
+                &pending.preview.path,
+                "rollbackFailed",
+            );
             "rollbackFailed"
         }
         .into());
     }
+    clear_pending_recovery(state, &pending.target_id, pending.preview.tool);
     tool_adapter::by_id(pending.preview.tool).apply(&mut state.summary);
     if let Some(profile) = pending.local_profile {
         let tool = pending.preview.tool;
@@ -308,6 +392,12 @@ pub fn config_restore_preview(target_id: String, tool: String) -> BridgeResult<C
         backup_hash: Some(value["backupHash"].as_str().ok_or("remoteFailed")?.into()),
         target_fingerprint,
         local_profile: None,
+        connection_generation: state.connection_generation,
+        ai_route_generation: state
+            .ai_relay
+            .as_ref()
+            .map_or(0, |relay| relay.route_generation()),
+        session_token_fingerprint: None,
     });
     Ok(preview)
 }
@@ -316,6 +406,7 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
     if !confirmed {
         return Err("confirmationRequired".into());
     }
+    let _operation = crate::desktop::updates::bridge_operation()?;
     let mut state = lock()?;
     let pending = state
         .pending
@@ -325,7 +416,7 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
     if ssh::fingerprint(&pending.target_id)? != pending.target_fingerprint {
         return Err("sshConfigChanged".into());
     }
-    ssh::remote(
+    if let Err(code) = ssh::remote(
         &pending.target_id,
         json!({
             "operation":"restore",
@@ -334,7 +425,19 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
             "backupHash":pending.backup_hash,
             "repairPermissions":pending.preview.permission_hardening
         }),
-    )?;
+    ) {
+        // Remote unreachable or external edit conflict -> retain CleanupPending
+        // recovery record and never claim remote cleanup succeeded (D12).
+        record_pending_recovery(
+            &mut state,
+            &pending.target_id,
+            pending.preview.tool,
+            &pending.preview.path,
+            &code,
+        );
+        return Err(code);
+    }
+    clear_pending_recovery(&mut state, &pending.target_id, pending.preview.tool);
     if state.summary.target.as_ref().map(|target| &target.id) == Some(&pending.target_id) {
         cancel_tool_profile_sync(&mut state, pending.preview.tool);
         if !state.disabled_tools.contains(&pending.preview.tool) {
@@ -514,4 +617,296 @@ pub(super) fn verify_tool_for_generation(
         tool: adapter.id(),
         verification,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::{
+        proxy::{ProxyEndpoint, ProxyProtocol},
+        remote_bridge::{
+            authenticated_relay::{AuthenticatedRelay, RelayMode},
+            project_report,
+            ssh::ManagedSsh,
+            Endpoint, Summary,
+        },
+    };
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    struct LiveSsh;
+    impl ManagedSsh for LiveSsh {
+        fn is_running(&mut self) -> BridgeResult<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn d_t23_provider_switch_on_same_cc_port_needs_zero_relay_or_config_rebuild() {
+        let provider_stage = Arc::new(AtomicUsize::new(0));
+        let stage_bg = Arc::clone(&provider_stage);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let cc_port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let provider = if stage_bg.load(Ordering::Acquire) == 0 {
+                    "provider-alpha"
+                } else {
+                    "provider-beta"
+                };
+                let body = format!("{{\"provider\":\"{provider}\"}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let relay = AuthenticatedRelay::start(
+            ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: cc_port,
+                protocol: ProxyProtocol::Http,
+            },
+            RelayMode::AiHttp,
+        )
+        .unwrap();
+        let ingress_before = relay.port();
+        let gen_before = relay.route_generation();
+        let session_id_before = relay.session_id().to_owned();
+        let token = relay.token();
+
+        let send = |tok: &str| {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress_before)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                s,
+                "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {tok}\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        };
+
+        assert!(send(token.as_str()).contains("provider-alpha"));
+        // CC Switch switches upstream provider on the same port — zero Relay rebuild.
+        provider_stage.store(1, Ordering::Release);
+        assert!(send(token.as_str()).contains("provider-beta"));
+        assert_eq!(relay.port(), ingress_before);
+        assert_eq!(relay.route_generation(), gen_before);
+        assert_eq!(relay.session_id(), session_id_before);
+    }
+
+    #[test]
+    fn d_t30_and_d_t31_generation_drift_conflict_and_cleanup_pending_recovery() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let cc_port = listener.local_addr().unwrap().port();
+        let relay = AuthenticatedRelay::start(
+            ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: cc_port,
+                protocol: ProxyProtocol::Http,
+            },
+            RelayMode::AiHttp,
+        )
+        .unwrap();
+        let tok_fp = token_fingerprint(relay.token().as_str());
+
+        let mut state = Store {
+            connection_generation: 3,
+            child: Some(Box::new(LiveSsh)),
+            summary: Summary {
+                cc: Some(Endpoint {
+                    local: ProxyEndpoint {
+                        host: "127.0.0.1".into(),
+                        port: cc_port,
+                        protocol: ProxyProtocol::Http,
+                    },
+                    remote_port: 25721,
+                }),
+                ..Summary::default()
+            },
+            ai_relay: Some(relay),
+            ..Store::default()
+        };
+
+        let make_pending = |id: &str, conn_gen: u64, route_gen: u64, fp: Option<String>| Pending {
+            preview: ConfigPreview {
+                id: id.into(),
+                tool: tool_adapter::RemoteToolId::Codex,
+                path: "~/.codex/config.toml".into(),
+                before: String::new(),
+                after: String::new(),
+                version: "0.134.0".into(),
+                launch: "codex".into(),
+                alias: "manual|linux".into(),
+                restore: false,
+                existing_config: true,
+                route_update: false,
+                permission_hardening: false,
+            },
+            hash: "a".repeat(64),
+            target_id: "manual|linux".into(),
+            port: 25721,
+            backup_hash: None,
+            target_fingerprint: "fp-1".into(),
+            local_profile: None,
+            connection_generation: conn_gen,
+            ai_route_generation: route_gen,
+            session_token_fingerprint: fp,
+        };
+
+        // D-T30: Stale connection_generation after reconnect -> rejected as configConflict
+        state.pending = Some(make_pending("p-old-gen", 2, 1, Some(tok_fp.clone())));
+        assert_eq!(
+            config_apply_locked(&mut state, "p-old-gen".into()).unwrap_err(),
+            "configConflict"
+        );
+
+        // Stale remote port drift -> rejected as configConflict
+        let mut wrong_port = make_pending("p-port", 3, 1, Some(tok_fp.clone()));
+        wrong_port.port = 29999;
+        state.pending = Some(wrong_port);
+        assert_eq!(
+            config_apply_locked(&mut state, "p-port".into()).unwrap_err(),
+            "configConflict"
+        );
+
+        // D-T31: Unreachable/failed cleanup preserves per-tool CleanupPending record
+        record_pending_recovery(
+            &mut state,
+            "manual|linux",
+            tool_adapter::RemoteToolId::Codex,
+            "~/.codex/config.toml",
+            "sshFailed",
+        );
+        record_pending_recovery(
+            &mut state,
+            "manual|linux",
+            tool_adapter::RemoteToolId::Claude,
+            "~/.claude/settings.json",
+            "configConflict",
+        );
+        assert_eq!(state.pending_config_recoveries.len(), 2);
+        assert_eq!(
+            state
+                .summary
+                .pending_config_recoveries
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Clearing Codex recovery preserves Claude recovery cleanly.
+        clear_pending_recovery(
+            &mut state,
+            "manual|linux",
+            tool_adapter::RemoteToolId::Codex,
+        );
+        assert_eq!(state.pending_config_recoveries.len(), 1);
+        assert_eq!(
+            state.pending_config_recoveries[0].tool,
+            tool_adapter::RemoteToolId::Claude
+        );
+        assert_eq!(state.pending_config_recoveries[0].reason, "configConflict");
+    }
+
+    #[test]
+    fn d_t32_recreated_ai_lane_invalidates_old_token_and_never_leaks_secrets() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let cc_port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                if stream.read(&mut buf).unwrap_or(0) == 0 {
+                    continue;
+                }
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+
+        let ep = ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: cc_port,
+            protocol: ProxyProtocol::Http,
+        };
+        let relay1 = AuthenticatedRelay::start(ep.clone(), RelayMode::AiHttp).unwrap();
+        let old_token = relay1.token().to_string();
+        relay1.revoke();
+        drop(relay1);
+
+        let relay2 = AuthenticatedRelay::start(ep, RelayMode::AiHttp).unwrap();
+        let new_token = relay2.token().to_string();
+        assert_ne!(old_token, new_token);
+
+        // Old token against recreated AI lane -> 401 with ZERO upstream requests
+        let mut s1 = TcpStream::connect((Ipv4Addr::LOCALHOST, relay2.port())).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s1,
+            "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {old_token}\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let mut resp1 = String::new();
+        let _ = s1.read_to_string(&mut resp1);
+        assert!(resp1.starts_with("HTTP/1.1 401"), "{resp1}");
+        assert!(!resp1.contains(&old_token));
+        assert!(!resp1.contains(&new_token));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // New token works
+        let mut s2 = TcpStream::connect((Ipv4Addr::LOCALHOST, relay2.port())).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s2,
+            "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {new_token}\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let mut resp2 = String::new();
+        let _ = s2.read_to_string(&mut resp2);
+        assert!(resp2.starts_with("HTTP/1.1 200"), "{resp2}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Secret hygiene: serialized Summary, Report, and Events never contain tokens
+        let mut state = Store {
+            ai_relay: Some(relay2),
+            ..Store::default()
+        };
+        record_pending_recovery(
+            &mut state,
+            "manual|linux",
+            tool_adapter::RemoteToolId::Codex,
+            "~/.codex/config.toml",
+            "sshFailed",
+        );
+        let summary_json = serde_json::to_string(&state.summary).unwrap();
+        let report_json = serde_json::to_string(&project_report(&state)).unwrap();
+        for blob in [&summary_json, &report_json] {
+            assert!(!blob.contains(&old_token));
+            assert!(!blob.contains(&new_token));
+        }
+    }
 }

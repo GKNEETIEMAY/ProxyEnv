@@ -1,5 +1,298 @@
 use super::{BridgeResult, Summary};
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolSupportBand {
+    VerifiedCompatible,
+    KnownUnsupported,
+    UnknownFutureVersion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolVersionCapabilities {
+    pub wire_api: &'static str,
+    pub streaming_sse: bool,
+    pub websockets: bool,
+    pub safe_token_injection: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolVersionContract {
+    pub tool: RemoteToolId,
+    pub min_version: (u16, u16, u16),
+    pub max_verified_version: (u16, u16, u16),
+    pub evidence_ref: &'static str,
+    pub capabilities: ToolVersionCapabilities,
+}
+
+/// Static auditable Codex & Claude Code version compatibility matrix (D08 + D09).
+/// Upper-bounded so unverified future major/minor versions default to
+/// `UnknownFutureVersion` (fail-closed) instead of blindly assuming compatibility.
+pub static TOOL_VERSION_MATRIX: &[ToolVersionContract] = &[
+    ToolVersionContract {
+        tool: RemoteToolId::Codex,
+        min_version: (0, 134, 0),
+        max_verified_version: (0, 299, 999),
+        evidence_ref: "routespan-v0.3.0:codex-responses-toml-contract@0.134.0-0.2xx",
+        capabilities: ToolVersionCapabilities {
+            wire_api: "responses",
+            streaming_sse: true,
+            websockets: false,
+            safe_token_injection: true,
+        },
+    },
+    ToolVersionContract {
+        tool: RemoteToolId::Claude,
+        min_version: (2, 1, 227),
+        max_verified_version: (2, 2, 999),
+        evidence_ref: "routespan-v0.3.0:claude-messages-settings-contract@2.1.227",
+        capabilities: ToolVersionCapabilities {
+            wire_api: "messages",
+            streaming_sse: true,
+            websockets: false,
+            safe_token_injection: true,
+        },
+    },
+];
+
+/// Explicit Claude Code configuration precedence (D09):
+/// Modifying `~/.claude/settings.json` (UserGlobalSettings) NEVER silently
+/// overrides process environment variables (`ANTHROPIC_API_KEY`) or project-level
+/// `.claude/settings.json`.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub enum ClaudeConfigPrecedence {
+    ProcessEnv,
+    ProjectSettings,
+    UserGlobalSettings,
+}
+
+/// Typed remote loopback AI endpoint (D08 + D09 + D-T29).
+/// Ensures remote tool configuration always points to the verified remote
+/// loopback port (`127.0.0.1:<remote_port>`), never a local CC Switch port or
+/// local Relay ingress port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedRemoteAiEndpoint {
+    remote_port: u16,
+}
+
+impl VerifiedRemoteAiEndpoint {
+    pub fn new(remote_port: u16) -> BridgeResult<Self> {
+        if remote_port < 1024 {
+            return Err("invalidPort".into());
+        }
+        Ok(Self { remote_port })
+    }
+
+    pub fn remote_port(self) -> u16 {
+        self.remote_port
+    }
+
+    pub fn codex_base_url(self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.remote_port)
+    }
+
+    pub fn claude_base_url(self) -> String {
+        format!("http://127.0.0.1:{}", self.remote_port)
+    }
+}
+
+pub fn parse_tool_version(version: &str) -> Option<(u16, u16, u16)> {
+    if !valid_version(version) {
+        return None;
+    }
+    let mut fields = version.split('.');
+    let major = fields.next()?.parse::<u16>().ok()?;
+    let minor = fields.next()?.parse::<u16>().ok()?;
+    let patch = fields.next()?.parse::<u16>().ok()?;
+    fields.next().is_none().then_some((major, minor, patch))
+}
+
+pub fn evaluate_tool_version(tool: RemoteToolId, version: &str) -> ToolSupportBand {
+    let Some(parsed) = parse_tool_version(version) else {
+        return ToolSupportBand::KnownUnsupported;
+    };
+    let Some(contract) = TOOL_VERSION_MATRIX.iter().find(|entry| entry.tool == tool) else {
+        return ToolSupportBand::KnownUnsupported;
+    };
+    if parsed < contract.min_version {
+        ToolSupportBand::KnownUnsupported
+    } else if parsed <= contract.max_verified_version {
+        ToolSupportBand::VerifiedCompatible
+    } else {
+        ToolSupportBand::UnknownFutureVersion
+    }
+}
+
+/// Validates a Codex model identifier so TOML / shell / config injection is
+/// impossible (D08 + D-T28).
+pub fn validate_safe_model_name(model: &str) -> BridgeResult<&str> {
+    if model.is_empty()
+        || model.len() > 256
+        || model.contains("..")
+        || model.contains("://")
+        || model.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '\\' | '`' | '$' | ';' | '|' | '&' | '[' | ']' | '<' | '>' | '#'
+                )
+        })
+    {
+        return Err("localCodexProfileInvalid".into());
+    }
+    Ok(model)
+}
+
+/// Validates a relative Codex model catalog filename (rejects absolute paths,
+/// parent traversal `..`, control chars, and shell metacharacters, D08 + D-T28).
+pub fn validate_safe_relative_catalog_path(path: &str) -> BridgeResult<&str> {
+    if path.is_empty()
+        || path.len() > 256
+        || path.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '\\' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | ':'
+                )
+        })
+    {
+        return Err("unsafePath".into());
+    }
+    let parsed = Path::new(path);
+    if parsed.is_absolute()
+        || parsed
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("unsafePath".into());
+    }
+    Ok(path)
+}
+
+/// Safe TOML-parsed field merge for remote Codex `config.toml` (D08 + D-T26 + D-T28).
+/// Preserves unrelated user providers, MCP servers, Skills, and preferences.
+pub fn merge_codex_config_toml(
+    existing: Option<&str>,
+    endpoint: VerifiedRemoteAiEndpoint,
+    profile_model: Option<&str>,
+    catalog_rel_path: Option<&str>,
+    allow_route_update: bool,
+) -> BridgeResult<String> {
+    let mut root: toml::Table = match existing {
+        Some(text) if !text.trim().is_empty() => {
+            toml::from_str(text).map_err(|_| "configConflict")?
+        }
+        _ => toml::Table::new(),
+    };
+    if !allow_route_update {
+        let foreign_provider = root
+            .get("model_providers")
+            .and_then(toml::Value::as_table)
+            .and_then(|providers| providers.get("proxyenv_bridge"))
+            .is_some();
+        if foreign_provider {
+            return Err("configConflict".into());
+        }
+    }
+    if let Some(model) = profile_model.filter(|m| !m.is_empty()) {
+        let safe_model = validate_safe_model_name(model)?;
+        root.insert("model".into(), toml::Value::String(safe_model.to_owned()));
+    }
+    root.insert(
+        "model_provider".into(),
+        toml::Value::String("proxyenv_bridge".into()),
+    );
+    if let Some(catalog) = catalog_rel_path {
+        let safe_catalog = validate_safe_relative_catalog_path(catalog)?;
+        root.insert(
+            "model_catalog_json".into(),
+            toml::Value::String(safe_catalog.to_owned()),
+        );
+    }
+    let providers = root
+        .entry("model_providers".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("configConflict")?;
+    let mut bridge_provider = toml::Table::new();
+    bridge_provider.insert(
+        "name".into(),
+        toml::Value::String("ProxyEnv Local Bridge".into()),
+    );
+    bridge_provider.insert(
+        "base_url".into(),
+        toml::Value::String(endpoint.codex_base_url()),
+    );
+    bridge_provider.insert("wire_api".into(), toml::Value::String("responses".into()));
+    bridge_provider.insert("requires_openai_auth".into(), toml::Value::Boolean(false));
+    bridge_provider.insert("supports_websockets".into(), toml::Value::Boolean(false));
+    providers.insert(
+        "proxyenv_bridge".into(),
+        toml::Value::Table(bridge_provider),
+    );
+    toml::to_string(&root).map_err(|_| "remoteConfigWriteFailed".into())
+}
+
+/// Safe JSON-parsed field merge for remote Claude Code `settings.json` (D09 + D-T27 + D-T28).
+/// Preserves permissions, hooks, MCP servers, plugins, and Skills; detects
+/// conflicting API keys or foreign base URLs without importing real credentials.
+pub fn merge_claude_settings_json(
+    existing: Option<&str>,
+    endpoint: VerifiedRemoteAiEndpoint,
+    projected_model: Option<&str>,
+    allow_route_update: bool,
+) -> BridgeResult<String> {
+    let mut root = match existing {
+        Some(text) if !text.trim().is_empty() => {
+            serde_json::from_str::<serde_json::Value>(text).map_err(|_| "configConflict")?
+        }
+        _ => serde_json::json!({}),
+    };
+    let obj = root.as_object_mut().ok_or("configConflict")?;
+    if obj.contains_key("apiKeyHelper") {
+        return Err("configConflict".into());
+    }
+    let env_val = obj
+        .entry("env".to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let env = env_val.as_object_mut().ok_or("configConflict")?;
+    if env.contains_key("ANTHROPIC_API_KEY") {
+        return Err("configConflict".into());
+    }
+    if let Some(existing_token) = env.get("ANTHROPIC_AUTH_TOKEN").and_then(|v| v.as_str()) {
+        if existing_token != "PROXY_MANAGED" {
+            return Err("configConflict".into());
+        }
+    }
+    if let Some(existing_url) = env.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()) {
+        let is_loopback_route = existing_url.starts_with("http://127.0.0.1:");
+        if !allow_route_update || !is_loopback_route {
+            return Err("configConflict".into());
+        }
+    }
+    env.insert(
+        "ANTHROPIC_BASE_URL".into(),
+        serde_json::Value::String(endpoint.claude_base_url()),
+    );
+    env.insert(
+        "ANTHROPIC_AUTH_TOKEN".into(),
+        serde_json::Value::String("PROXY_MANAGED".into()),
+    );
+    if let Some(model) = projected_model.filter(|m| !m.is_empty()) {
+        let safe_model = validate_safe_model_name(model)?;
+        obj.insert(
+            "model".into(),
+            serde_json::Value::String(safe_model.to_owned()),
+        );
+    }
+    serde_json::to_string(&root)
+        .map(|s| format!("{s}\n"))
+        .map_err(|_| "remoteConfigWriteFailed".into())
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -271,10 +564,26 @@ impl RemoteToolAdapter for CodexCliAdapter {
     }
 
     fn render(&self, port: u16, profile_model: Option<&str>) -> String {
-        let model = profile_model.unwrap_or("<local-selected-model>");
-        format!(
-            "model = \"{model}\"\nmodel_provider = \"proxyenv_bridge\"\nmodel_catalog_json = \"proxyenv-codex-model-catalog.json\"\n\n[model_providers.proxyenv_bridge]\nname = \"ProxyEnv Local Bridge\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n"
+        let model = profile_model
+            .and_then(|value| validate_safe_model_name(value).ok())
+            .unwrap_or("<local-selected-model>");
+        let Ok(endpoint) = VerifiedRemoteAiEndpoint::new(port) else {
+            return String::new();
+        };
+        // Preview rendering uses the exact same injection-safe TOML serializer as
+        // production merges while preserving the "<local-selected-model>" placeholder.
+        let mut root: toml::Table = merge_codex_config_toml(
+            None,
+            endpoint,
+            None,
+            Some("proxyenv-codex-model-catalog.json"),
+            true,
         )
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
+        root.insert("model".into(), toml::Value::String(model.to_owned()));
+        toml::to_string(&root).unwrap_or_default()
     }
 
     fn request_policy(&self) -> RemoteToolRequestPolicy {
@@ -302,19 +611,9 @@ impl RemoteToolAdapter for CodexCliAdapter {
     }
 
     fn compatibility(&self, version: &str) -> RemoteToolCompatibility {
-        let mut fields = version.split('.');
-        let compatible = valid_version(version)
-            && fields.next() == Some("0")
-            && fields
-                .next()
-                .and_then(|minor| minor.parse::<u16>().ok())
-                .is_some_and(|minor| minor >= 134)
-            && fields
-                .next()
-                .and_then(|patch| patch.parse::<u16>().ok())
-                .is_some()
-            && fields.next().is_none();
-        if compatible {
+        if evaluate_tool_version(RemoteToolId::Codex, version)
+            == ToolSupportBand::VerifiedCompatible
+        {
             RemoteToolCompatibility::Compatible
         } else {
             RemoteToolCompatibility::Unsupported
@@ -340,9 +639,9 @@ impl RemoteToolAdapter for ClaudeCliAdapter {
     }
 
     fn render(&self, port: u16, _profile_model: Option<&str>) -> String {
-        format!(
-            "{{\"env\":{{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:{port}\",\"ANTHROPIC_AUTH_TOKEN\":\"PROXY_MANAGED\"}}}}\n"
-        )
+        VerifiedRemoteAiEndpoint::new(port)
+            .and_then(|endpoint| merge_claude_settings_json(None, endpoint, None, true))
+            .unwrap_or_default()
     }
 
     fn request_policy(&self) -> RemoteToolRequestPolicy {
@@ -374,16 +673,9 @@ impl RemoteToolAdapter for ClaudeCliAdapter {
     }
 
     fn compatibility(&self, version: &str) -> RemoteToolCompatibility {
-        let mut fields = version.split('.');
-        let major = fields.next();
-        let minor = fields.next().and_then(|value| value.parse::<u16>().ok());
-        let patch = fields.next().and_then(|value| value.parse::<u16>().ok());
-        let compatible = valid_version(version)
-            && major == Some("2")
-            && minor
-                .zip(patch)
-                .is_some_and(|(minor, patch)| minor > 1 || minor == 1 && patch >= 227);
-        if compatible {
+        if evaluate_tool_version(RemoteToolId::Claude, version)
+            == ToolSupportBand::VerifiedCompatible
+        {
             RemoteToolCompatibility::Compatible
         } else {
             RemoteToolCompatibility::Unsupported
@@ -565,5 +857,188 @@ mod tests {
             CODEX.verification(&summary),
             RemoteToolVerification::VerifyPending
         );
+    }
+
+    #[test]
+    fn d_t26_codex_version_bounds_and_toml_merge_preserve_user_fields() {
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Codex, "0.134.0"),
+            ToolSupportBand::VerifiedCompatible
+        );
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Codex, "0.133.9"),
+            ToolSupportBand::KnownUnsupported
+        );
+        // Unverified future versions fail closed instead of blindly trusting semver.
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Codex, "0.200.0"),
+            ToolSupportBand::VerifiedCompatible
+        );
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Codex, "0.300.0"),
+            ToolSupportBand::UnknownFutureVersion
+        );
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Codex, "1.0.0"),
+            ToolSupportBand::UnknownFutureVersion
+        );
+        assert!(CODEX.detect("0.200.0"));
+        assert!(!CODEX.detect("0.300.0"));
+        assert!(!CODEX.detect("1.0.0"));
+
+        let existing = r#"
+approval_policy = "on-request"
+[mcp_servers.local_git]
+command = "git-mcp"
+[model_providers.custom_user]
+base_url = "https://user-provider.invalid/v1"
+"#;
+        let endpoint = VerifiedRemoteAiEndpoint::new(25721).unwrap();
+        let merged = merge_codex_config_toml(
+            Some(existing),
+            endpoint,
+            Some("deepseek-r1"),
+            Some("proxyenv-codex-model-catalog.json"),
+            false,
+        )
+        .unwrap();
+        let parsed: toml::Table = toml::from_str(&merged).unwrap();
+        assert_eq!(parsed["approval_policy"].as_str(), Some("on-request"));
+        assert_eq!(
+            parsed["mcp_servers"]["local_git"]["command"].as_str(),
+            Some("git-mcp")
+        );
+        assert_eq!(
+            parsed["model_providers"]["custom_user"]["base_url"].as_str(),
+            Some("https://user-provider.invalid/v1")
+        );
+        assert_eq!(
+            parsed["model_providers"]["proxyenv_bridge"]["base_url"].as_str(),
+            Some("http://127.0.0.1:25721/v1")
+        );
+        assert_eq!(
+            parsed["model_providers"]["proxyenv_bridge"]["wire_api"].as_str(),
+            Some("responses")
+        );
+        assert_eq!(
+            parsed["model_providers"]["proxyenv_bridge"]["requires_openai_auth"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed["model_providers"]["proxyenv_bridge"]["supports_websockets"].as_bool(),
+            Some(false)
+        );
+        // Pre-existing proxyenv_bridge without allow_route_update -> configConflict
+        assert_eq!(
+            merge_codex_config_toml(Some(&merged), endpoint, Some("deepseek-r1"), None, false)
+                .unwrap_err(),
+            "configConflict"
+        );
+    }
+
+    #[test]
+    fn d_t27_claude_version_bounds_and_json_merge_detect_conflicts_and_preserve_fields() {
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Claude, "2.1.227"),
+            ToolSupportBand::VerifiedCompatible
+        );
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Claude, "2.2.0"),
+            ToolSupportBand::VerifiedCompatible
+        );
+        assert_eq!(
+            evaluate_tool_version(RemoteToolId::Claude, "2.3.0"),
+            ToolSupportBand::UnknownFutureVersion
+        );
+        assert!(!CLAUDE.detect("2.3.0"));
+        assert!(!CLAUDE.detect("3.0.0"));
+
+        let existing = r#"{
+            "permissions": {"allow": ["Bash(git status)"]},
+            "hooks": {"PreToolUse": [{"matcher": "Bash"}]},
+            "mcpServers": {"docs": {"command": "docs-mcp"}},
+            "enabledPlugins": {"alpha": true}
+        }"#;
+        let endpoint = VerifiedRemoteAiEndpoint::new(26721).unwrap();
+        let merged = merge_claude_settings_json(Some(existing), endpoint, None, false).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["permissions"]["allow"][0], "Bash(git status)");
+        assert_eq!(parsed["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        assert_eq!(parsed["mcpServers"]["docs"]["command"], "docs-mcp");
+        assert_eq!(parsed["enabledPlugins"]["alpha"], true);
+        assert_eq!(
+            parsed["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:26721"
+        );
+        assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "PROXY_MANAGED");
+
+        // Conflicts: existing apiKeyHelper, ANTHROPIC_API_KEY, foreign token, or foreign URL
+        for conflicting in [
+            r#"{"apiKeyHelper":"/usr/local/bin/key-helper"}"#,
+            r#"{"env":{"ANTHROPIC_API_KEY":"sk-ant-real-secret"}}"#,
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"real-user-token"}}"#,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}"#,
+        ] {
+            assert_eq!(
+                merge_claude_settings_json(Some(conflicting), endpoint, None, false).unwrap_err(),
+                "configConflict",
+                "{conflicting}"
+            );
+        }
+    }
+
+    #[test]
+    fn d_t28_and_d_t29_reject_injection_and_bind_only_verified_remote_loopback_port() {
+        let local_cc_port = 15721u16;
+        let local_relay_port = 51234u16;
+        let verified_remote = VerifiedRemoteAiEndpoint::new(25721).unwrap();
+        assert_ne!(verified_remote.remote_port(), local_cc_port);
+        assert_ne!(verified_remote.remote_port(), local_relay_port);
+        assert!(VerifiedRemoteAiEndpoint::new(80).is_err());
+
+        // Injection strings in model name or catalog path MUST fail closed!
+        for bad_model in [
+            "evil\"\n[model_providers.pwn]\nbase_url=\"http://evil.test\"",
+            "model; rm -rf /",
+            "model$(whoami)",
+            "https://evil.test/model",
+            "../secret",
+        ] {
+            assert!(validate_safe_model_name(bad_model).is_err(), "{bad_model}");
+            assert!(
+                merge_codex_config_toml(None, verified_remote, Some(bad_model), None, false)
+                    .is_err()
+            );
+            // Direct adapter preview also sanitizes malicious model strings safely.
+            let rendered = CODEX.render(verified_remote.remote_port(), Some(bad_model));
+            assert!(!rendered.contains("pwn") && !rendered.contains("whoami"));
+            assert!(toml::from_str::<toml::Table>(&rendered).is_ok());
+        }
+        for bad_catalog in [
+            "../outside.json",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "models.json;id",
+        ] {
+            assert!(
+                validate_safe_relative_catalog_path(bad_catalog).is_err(),
+                "{bad_catalog}"
+            );
+            assert!(
+                merge_codex_config_toml(None, verified_remote, None, Some(bad_catalog), false)
+                    .is_err()
+            );
+        }
+
+        // Config exclusively points to verified remote loopback port, never local CC or local Relay.
+        let codex_cfg =
+            merge_codex_config_toml(None, verified_remote, Some("gpt-5"), None, false).unwrap();
+        assert!(codex_cfg.contains("http://127.0.0.1:25721/v1"));
+        assert!(!codex_cfg.contains(&local_cc_port.to_string()));
+        assert!(!codex_cfg.contains(&local_relay_port.to_string()));
+        let claude_cfg = merge_claude_settings_json(None, verified_remote, None, false).unwrap();
+        assert!(claude_cfg.contains("http://127.0.0.1:25721"));
+        assert!(!claude_cfg.contains(&local_cc_port.to_string()));
+        assert!(!claude_cfg.contains(&local_relay_port.to_string()));
     }
 }
