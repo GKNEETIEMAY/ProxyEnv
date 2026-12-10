@@ -46,6 +46,7 @@
 | 工作包 A | [本地代理历史缺陷整改验收报告](V0.3.0_LOCAL_PROXY_REMEDIATION_REVIEW.md) |
 | 工作包 B | [远程连接、认证与状态缺陷整改验收报告](V0.3.0_REMOTE_CONNECTION_REMEDIATION_REVIEW.md) |
 | 工作包 C | [Windows 生产网络桥接与 C 增补验收报告](V0.3.0_WINDOWS_PRODUCTION_BRIDGE_REVIEW.md) · [Windows 所有者独立授权部署手册](V0.3.0_WINDOWS_OWNER_DEPLOYMENT.md) · [Linux 实机桥接回归排查记录](V0.3.0_LINUX_BRIDGE_REGRESSION_REVIEW.md) |
+| 工作包 D | [CC Switch 版本兼容性矩阵与契约](V0.3.0_CC_SWITCH_COMPATIBILITY.md) · [动态 AI Relay 与双通道热插拔审查](V0.3.0_AI_DYNAMIC_RELAY_REVIEW.md) |
 
 ## v0.2.2 本机环境
 
