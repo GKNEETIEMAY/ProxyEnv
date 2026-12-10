@@ -1674,7 +1674,7 @@ fn dr_t16_t20_windows_session_owner_dynamic_migration_and_revocation_fail_closed
         let held = owner.hold_test_relay_connection();
         let handle2 = owner.migration_handle().expect("handle before timeout");
         let timed_out = handle2
-            .begin_route_migration(Instant::now())
+            .begin_route_migration(Instant::now() + Duration::from_millis(50))
             .expect("drain timeout report");
         assert!(timed_out.timed_out);
         assert_eq!(timed_out.pending_connections, 1);
