@@ -20,22 +20,18 @@ defineEmits<{ copy: [] }>();
 </script>
 
 <template>
-  <section class="win-cmd-card" :data-command-card="commandId" :aria-label="title">
+  <section class="win-cmd-card" :class="{ 'is-primary': primary }" :data-command-card="commandId" :aria-label="title">
     <div class="win-cmd-toolbar">
       <div class="win-cmd-heading-group">
-        <div class="win-cmd-heading">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="m6 8 5 4-5 4M12 16h6" />
-          </svg>
-          <h4>{{ title }}</h4>
-        </div>
-        <div class="win-cmd-badges">
-          <span class="win-cmd-pill" :class="`is-priv-${privilege}`">{{ privilegeLabel }}</span>
-          <span class="win-cmd-pill" :class="`is-mode-${mode}`">{{ modeLabel }}</span>
+        <h4>{{ title }}</h4>
+        <div class="win-cmd-meta">
+          <span :class="{ 'is-caution': privilege === 'admin' }">{{ privilegeLabel }}</span>
+          <span class="win-cmd-meta-sep" aria-hidden="true">·</span>
+          <span :class="{ 'is-caution': mode === 'change' }">{{ modeLabel }}</span>
         </div>
       </div>
       <button
-        class="win-cmd-copy"
+        class="secondary-action win-cmd-copy"
         :class="{ 'win-conn-help-copy': primary, 'is-copied': copied }"
         :data-command-id="commandId"
         type="button"
@@ -62,8 +58,8 @@ defineEmits<{ copy: [] }>();
   max-width: 100%;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--g-card-bg);
+  border-radius: 10px;
+  background: var(--surface);
 }
 
 .win-cmd-toolbar {
@@ -71,83 +67,45 @@ defineEmits<{ copy: [] }>();
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 10px;
-  padding: 10px 12px 10px 14px;
+  gap: 8px 12px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
 
 .win-cmd-heading-group {
-  display: flex;
+  display: grid;
   min-width: 0;
   flex: 1 1 220px;
-  flex-direction: column;
-  gap: 5px;
+  gap: 2px;
 }
 
-.win-cmd-heading {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: 7px;
-  color: var(--ink);
-}
-
-.win-cmd-heading svg {
-  width: 15px;
-  height: 15px;
-  flex: none;
-  fill: none;
-  stroke: var(--g-blue);
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.win-cmd-heading h4 {
+.win-cmd-heading-group h4 {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.35;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
-.win-cmd-badges {
+.win-cmd-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-}
-
-.win-cmd-pill {
-  display: inline-flex;
   align-items: center;
-  padding: 1px 8px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface-strong);
+  gap: 5px;
   color: var(--muted);
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 1.5;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
-.win-cmd-pill.is-priv-admin {
-  border-color: var(--g-warn-border);
-  background: var(--g-warn-surface);
-  color: var(--g-warn);
+.win-cmd-meta-sep {
+  color: var(--line-strong);
 }
 
-.win-cmd-pill.is-priv-user,
-.win-cmd-pill.is-mode-readonly {
-  border-color: var(--g-blue-border);
-  background: var(--g-blue-surface);
-  color: var(--g-blue);
-}
-
-.win-cmd-pill.is-mode-change {
-  border-color: var(--g-warn-border);
-  background: var(--g-warn-surface);
-  color: var(--g-warn);
+.win-cmd-meta .is-caution {
+  color: var(--warning);
+  font-weight: 560;
 }
 
 .win-cmd-copy {
@@ -155,57 +113,41 @@ defineEmits<{ copy: [] }>();
   flex: none;
   align-items: center;
   gap: 6px;
-  min-height: 30px;
-  padding: 4px 13px;
-  border: 1px solid var(--g-blue-border);
-  border-radius: 999px;
-  background: var(--g-blue-surface);
-  color: var(--g-blue);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
   line-height: 1.2;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.win-cmd-copy:hover {
-  border-color: var(--g-blue);
-  background: color-mix(in srgb, var(--g-blue-surface) 75%, var(--g-blue) 12%);
-}
-
-.win-cmd-copy:focus-visible {
-  outline: 2px solid var(--g-blue);
-  outline-offset: 2px;
 }
 
 .win-cmd-copy svg {
-  width: 13.5px;
-  height: 13.5px;
+  width: 13px;
+  height: 13px;
   flex: none;
   fill: none;
   stroke: currentColor;
-  stroke-width: 2;
+  stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .win-cmd-copy.is-copied,
 .win-cmd-copy.is-copied:hover {
-  border-color: var(--g-green-border);
-  background: var(--g-green-surface);
-  color: var(--g-green);
+  border-color: color-mix(in srgb, var(--success) 38%, var(--line));
+  background: var(--success-soft);
+  color: var(--success);
 }
 
 .win-cmd-code {
   max-width: 100%;
-  max-height: 164px;
+  max-height: 148px;
   margin: 0;
-  padding: 11px 14px;
+  padding: 10px 12px;
   overflow: auto;
-  background: var(--g-code-bg);
+  background: var(--canvas);
   color: var(--ink);
-  font: 11.5px/1.6 "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font: 11px/1.6 "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -213,9 +155,13 @@ defineEmits<{ copy: [] }>();
   scrollbar-color: var(--line-strong) transparent;
 }
 
+.win-cmd-card.is-primary .win-cmd-code {
+  max-height: 82px;
+}
+
 .win-cmd-note {
   margin: 0;
-  padding: 9px 14px 10px;
+  padding: 8px 12px 9px;
   border-top: 1px solid var(--line);
   background: var(--surface);
   color: var(--muted);
@@ -233,12 +179,6 @@ defineEmits<{ copy: [] }>();
   .win-cmd-heading-group {
     flex: none;
     width: 100%;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .win-cmd-copy {
-    transition: none;
   }
 }
 </style>

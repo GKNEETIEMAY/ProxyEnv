@@ -197,11 +197,12 @@ try {
 
   const helpText = await helpDialog.innerText();
   assert.match(helpText, /无需管理员权限/);
-  assert.match(helpText, /保留多网卡候选.*不要盲目选用第一个 IP.*本地网卡有地址不代表远端一定可达/);
-  assert.match(helpText, /微软账户关联用户.*LocalUsername.*SSH 密钥认证/);
-  assert.match(helpText, /Windows Hello PIN（不支持作为 SSH 密码）/);
-  assert.match(helpText, /Windows 登录密码.*交互式 SSH 密码弹窗/);
-  assert.match(helpText, /无密码账户（不支持空密码 SSH）/);
+  assert.match(helpText, /多个网卡.*不要盲目选第一个.*有本地地址不代表一定能连通/);
+  assert.match(helpText, /微软账户.*LocalUsername.*SSH 密钥/);
+  assert.match(helpText, /Windows Hello PIN.*无法作为 SSH 密码/);
+  assert.match(helpText, /账号密码登录.*密码弹窗/);
+  assert.match(helpText, /无密码账号.*不支持空密码登录/);
+  await page.screenshot({ path: resolve(screenshots, "windows-conn-help-desktop-light.png") });
 
   const copyBtn = helpDialog.locator(".win-conn-help-copy");
   await copyBtn.click();
@@ -235,7 +236,7 @@ try {
   await verifyCopy.getByText("已复制", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_SSH_MANUAL_VERIFY_COMMAND);
 
-  await page.screenshot({ path: resolve(screenshots, "windows-conn-help-desktop-light.png") });
+  await page.screenshot({ path: resolve(screenshots, "windows-conn-help-expanded-light.png") });
 
   // Top-right X close button is immediately visible without scrolling and resets accordions/copy state on reopen.
   const closeIconBtn = helpDialog.locator(".win-conn-help-close-icon");
@@ -259,11 +260,39 @@ try {
   assert.equal(await helpDialog.evaluate(el => el.open), true);
   assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-light.png") });
-  await page.evaluate(() => new Promise(resolve => {
-    document.documentElement.dataset.theme = "dark";
-    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  const lightThemeCheck = await helpDialog.evaluate(el => ({
+    dialogBg: getComputedStyle(el).backgroundColor,
+    codeBg: getComputedStyle(el.querySelector(".win-cmd-code")).backgroundColor,
   }));
-  assert.equal(await helpDialog.evaluate(el => getComputedStyle(el).getPropertyValue("--g-code-bg").trim()), "#1b1a18");
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "dark";
+    void document.documentElement.offsetHeight;
+  });
+  await page.waitForFunction(
+    ({ lightDialogBg, lightCodeBg }) => {
+      const dialog = document.querySelector("dialog.remote-win-conn-help-dialog");
+      const code = dialog?.querySelector(".win-cmd-code");
+      if (!dialog || !code) return false;
+      return getComputedStyle(dialog).backgroundColor !== lightDialogBg
+        && getComputedStyle(code).backgroundColor !== lightCodeBg;
+    },
+    { lightDialogBg: lightThemeCheck.dialogBg, lightCodeBg: lightThemeCheck.codeBg },
+  );
+  const darkThemeCheck = await helpDialog.evaluate(el => {
+    const dialogStyle = getComputedStyle(el);
+    const codeEl = el.querySelector(".win-cmd-code");
+    const codeStyle = codeEl ? getComputedStyle(codeEl) : null;
+    return {
+      legacyBlue: dialogStyle.getPropertyValue("--g-blue").trim(),
+      legacyCodeBg: dialogStyle.getPropertyValue("--g-code-bg").trim(),
+      dialogBg: dialogStyle.backgroundColor,
+      codeBg: codeStyle?.backgroundColor ?? "",
+    };
+  });
+  assert.equal(darkThemeCheck.legacyBlue, "");
+  assert.equal(darkThemeCheck.legacyCodeBg, "");
+  assert.notEqual(darkThemeCheck.dialogBg, lightThemeCheck.dialogBg);
+  assert.notEqual(darkThemeCheck.codeBg, lightThemeCheck.codeBg);
   assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-dark.png") });
   await helpDialog.getByRole("button", { name: "关闭", exact: true }).click();
