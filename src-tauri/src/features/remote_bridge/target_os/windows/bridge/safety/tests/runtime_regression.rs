@@ -149,6 +149,7 @@ fn offline_ai_follows_verified_owner_consent_and_service_revision() {
         local_port: port,
         service: CcServiceState::Recognized,
         revision,
+        ..CcDetection::default()
     };
     let fixture = Fixture::new();
     let layout = Layout::new();
@@ -290,6 +291,7 @@ fn offline_ai_tool_overlay_is_bound_to_preview_owner_and_preserves_original() {
         local_port: upstream.local_addr().unwrap().port(),
         service: CcServiceState::Recognized,
         revision: 1,
+        ..CcDetection::default()
     };
     let fixture = Fixture::new();
     let layout = Layout::new();
@@ -306,14 +308,16 @@ fn offline_ai_tool_overlay_is_bound_to_preview_owner_and_preserves_original() {
         .unwrap();
     let enable = |runtime: &mut LocalRuntime<'_, '_>| {
         let receipt = runtime
-            .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+            .prepare_ai(&task, fixture.input(), service.clone(), true, || {
+                fixture.clock(2)
+            })
             .unwrap();
         runtime
             .finish_ai(
                 &task,
                 receipt,
                 || fixture.input(),
-                || service,
+                || service.clone(),
                 || fixture.clock(2),
             )
             .unwrap();
@@ -364,7 +368,13 @@ fn offline_ai_tool_overlay_is_bound_to_preview_owner_and_preserves_original() {
             .unwrap()
     };
     let apply = |runtime: &mut LocalRuntime<'_, '_>, change| {
-        runtime.apply_ai_tool(&task, fixture.input(), service, || fixture.clock(2), change)
+        runtime.apply_ai_tool(
+            &task,
+            fixture.input(),
+            service.clone(),
+            || fixture.clock(2),
+            change,
+        )
     };
     for (current, occupied, confirmed, expected) in [
         (source.as_slice(), false, false, "confirmationRequired"),
@@ -532,6 +542,7 @@ fn offline_ai_relay_closes_on_application_exit_and_ignores_old_target_tasks() {
         local_port: local_upstream.local_addr().unwrap().port(),
         service: CcServiceState::Recognized,
         revision: 1,
+        ..CcDetection::default()
     };
     let old_fixture = Fixture::new();
     let old_layout = Layout::new();
@@ -558,26 +569,29 @@ fn offline_ai_relay_closes_on_application_exit_and_ignores_old_target_tasks() {
     let unavailable = CcDetection {
         state: CcDetectionState::ListeningUnknown,
         service: CcServiceState::Unavailable,
-        ..service
+        ..service.clone()
     };
     assert_eq!(
         runtime
-            .prepare_ai(&task, fixture.input(), unavailable, true, || fixture
-                .clock(2))
+            .prepare_ai(&task, fixture.input(), unavailable.clone(), true, || {
+                fixture.clock(2)
+            })
             .err()
             .as_deref(),
         Some("ccUnavailable")
     );
     assert!(runtime.ai_relay_fixture().is_none());
     let pending = runtime
-        .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+        .prepare_ai(&task, fixture.input(), service.clone(), true, || {
+            fixture.clock(2)
+        })
         .unwrap();
     runtime
         .finish_ai(
             &task,
             pending,
             || fixture.input(),
-            || service,
+            || service.clone(),
             || fixture.clock(2),
         )
         .unwrap();
@@ -1226,6 +1240,7 @@ fn offline_ai_retiring_relay_retains_ownership_until_connections_drain() {
         local_port: upstream.local_addr().unwrap().port(),
         service: CcServiceState::Recognized,
         revision: 1,
+        ..CcDetection::default()
     };
     let fixture = Fixture::new();
     let layout = Layout::new();
@@ -1242,14 +1257,16 @@ fn offline_ai_retiring_relay_retains_ownership_until_connections_drain() {
         .unwrap();
 
     let attempt = runtime
-        .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+        .prepare_ai(&task, fixture.input(), service.clone(), true, || {
+            fixture.clock(2)
+        })
         .unwrap();
     runtime
         .finish_ai(
             &task,
             attempt,
             || fixture.input(),
-            || service,
+            || service.clone(),
             || fixture.clock(2),
         )
         .unwrap();
@@ -1267,7 +1284,9 @@ fn offline_ai_retiring_relay_retains_ownership_until_connections_drain() {
     );
     assert_eq!(
         runtime
-            .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+            .prepare_ai(&task, fixture.input(), service.clone(), true, || {
+                fixture.clock(2)
+            })
             .err()
             .as_deref(),
         Some("bridgeBusy")
@@ -1290,14 +1309,16 @@ fn offline_ai_retiring_relay_retains_ownership_until_connections_drain() {
     .is_err());
 
     let next = runtime
-        .prepare_ai(&task, fixture.input(), service, true, || fixture.clock(2))
+        .prepare_ai(&task, fixture.input(), service.clone(), true, || {
+            fixture.clock(2)
+        })
         .unwrap();
     runtime
         .finish_ai(
             &task,
             next,
             || fixture.input(),
-            || service,
+            || service.clone(),
             || fixture.clock(2),
         )
         .unwrap();

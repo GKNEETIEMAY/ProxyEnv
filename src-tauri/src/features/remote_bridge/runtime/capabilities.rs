@@ -48,7 +48,9 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     let cc_port = if needs_cc {
         let detected = discover_cc(change.cc_local_port)?;
         if detected.state != CcDetectionState::Confirmed {
-            return Err("ccUnavailable".into());
+            return Err(detected
+                .error_code
+                .unwrap_or_else(|| "ccUnavailable".into()));
         }
         detected.local_port
     } else {

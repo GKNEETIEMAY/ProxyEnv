@@ -62,9 +62,20 @@ impl ErrorCategory {
             | "remoteProfileOutOfSync"
             | "rollbackConflict"
             | "migrationInProgress"
+            | "aiMigrationInProgress"
+            | "ccInstanceAmbiguous"
+            | "ccPortOccupied"
             | "reconnectInProgress" => Self::Conflict,
             "remoteUnsupported"
             | "proxyProtocolIncompatible"
+            | "ccVersionUnknown"
+            | "ccVersionIncompatible"
+            | "ccDirectModeOnly"
+            | "ccAggregationUnsupported"
+            | "ccNonLoopbackUnsupported"
+            | "ccIpv6Unsupported"
+            | "ccHostPlatformUnsupported"
+            | "aiPathForbidden"
             | "windowsBridgeUnavailable"
             | "windowsAiUnavailable"
             | "windowsWorkingDirectoryInvalid"
@@ -79,6 +90,10 @@ impl ErrorCategory {
             | "relayUnavailable"
             | "relayCleanupPending"
             | "relayCleanupFailed"
+            | "aiRoutePaused"
+            | "ccNotInstalled"
+            | "ccNotRunning"
+            | "ccHealthFailed"
             | "windowsAuthorityUnavailable"
             | "windowsAuthorityBusy"
             | "windowsAuthorizationRefreshBusy"
@@ -98,13 +113,15 @@ impl ErrorCategory {
             | "ccUnavailable"
             | "stateUnavailable" => Self::Unavailable,
             "remoteFailed" => Self::InvalidResponse,
-            "localRouteInactive" => Self::LocalRouteInactive,
+            "localRouteInactive" | "ccToolRouteInactive" => Self::LocalRouteInactive,
             "localCodexProfileInvalid"
             | "localClaudeProfileInvalid"
             | "localCatalogMissing"
             | "localCatalogUnsafe"
             | "legacyModelSelectionRequired" => Self::InvalidLocalProfile,
-            "unsafePath" | "unsafeBinding" | "rootForbidden" => Self::UnsafePath,
+            "unsafePath" | "unsafeBinding" | "rootForbidden" | "ccUntrustedProcess" => {
+                Self::UnsafePath
+            }
             "cliMissing" | "dependencyMissing" | "jsonEditorMissing" => Self::DependencyMissing,
             "remoteCatalogWriteFailed" | "remoteConfigWriteFailed" => Self::WriteFailed,
             "profileVerifyFailed" | "verifyFailed" => Self::VerificationFailed,

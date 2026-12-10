@@ -50,6 +50,10 @@ use port_allocation::{derived_port, first_available_port, resolve_port_pair};
 #[path = "observability/projection.rs"]
 mod projection;
 use projection::{project_report, projected_session_command, sync_tool_states};
+#[path = "tooling/cc_compatibility.rs"]
+pub(crate) mod cc_compatibility;
+#[path = "tooling/cc_identity.rs"]
+pub(crate) mod cc_identity;
 #[path = "tooling/cc_service.rs"]
 mod cc_service;
 #[path = "runtime/reconnect.rs"]
@@ -2351,9 +2355,7 @@ fn preview_with_binding(request: &Request) -> BridgeResult<(Summary, Option<Stri
             port: request.cc_local_port,
             protocol: ProxyProtocol::Http,
         };
-        if !cc_service::endpoint_healthy(local.port)? {
-            return Err("ccUnavailable".into());
-        }
+        let _bound_cc = cc_service::verify_endpoint_for_connect(local.port)?;
         Some(Endpoint { local, remote_port })
     } else {
         None

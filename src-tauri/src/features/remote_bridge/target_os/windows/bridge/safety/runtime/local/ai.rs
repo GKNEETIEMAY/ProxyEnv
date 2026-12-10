@@ -24,7 +24,7 @@ pub(super) struct ServiceBinding {
 }
 
 impl ServiceBinding {
-    fn recognized(service: CcDetection) -> Option<Self> {
+    fn recognized(service: &CcDetection) -> Option<Self> {
         (service.state == CcDetectionState::Confirmed
             && service.service == CcServiceState::Recognized
             && service.local_port >= 1024
@@ -146,7 +146,7 @@ impl LocalRuntime<'_, '_> {
                 .close(WindowsAiState::AwaitingAuthorization, cleanup_deadline());
             return Err("confirmationRequired".into());
         }
-        let Some(binding) = ServiceBinding::recognized(service) else {
+        let Some(binding) = ServiceBinding::recognized(&service) else {
             self.ai
                 .close(WindowsAiState::Unavailable, cleanup_deadline());
             return Err("ccUnavailable".into());
@@ -175,7 +175,7 @@ impl LocalRuntime<'_, '_> {
         if !self.poll(task, current(), &mut clock) {
             return Err("bridgeUnavailable".into());
         }
-        if ServiceBinding::recognized(service()) != Some(*token) {
+        if ServiceBinding::recognized(&service()) != Some(*token) {
             self.ai
                 .close(WindowsAiState::Invalidated, cleanup_deadline());
             return Err("ccUnavailable".into());
@@ -199,7 +199,7 @@ impl LocalRuntime<'_, '_> {
         if !self.poll(task, current(), clock) {
             return Err("bridgeUnavailable".into());
         }
-        if ServiceBinding::recognized(service()) != Some(*token) {
+        if ServiceBinding::recognized(&service()) != Some(*token) {
             self.ai
                 .close(WindowsAiState::Invalidated, cleanup_deadline());
             return Err("ccUnavailable".into());
@@ -222,7 +222,7 @@ impl LocalRuntime<'_, '_> {
         }
         if self.poll(task, current, clock) {
             self.ai.recheck(Instant::now());
-            let observed = ServiceBinding::recognized(service);
+            let observed = ServiceBinding::recognized(&service);
             let invalid = match &self.ai {
                 AiSession::Preparing(binding) => observed != Some(**binding),
                 AiSession::Prepared { binding, relay } => {
