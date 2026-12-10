@@ -1,3 +1,4 @@
+use super::ai_policy::{self, AiRoutePolicy};
 use crate::features::proxy::ProxyEndpoint;
 use futures_util::future::{AbortRegistration, Abortable};
 use reqwest::{
@@ -45,6 +46,7 @@ struct Request {
 }
 
 type TokenVerifier<'a> = &'a dyn Fn(&[u8]) -> bool;
+type GenerationCheck<'a> = &'a dyn Fn() -> bool;
 
 #[cfg(test)]
 pub(super) fn handle_fixture(
@@ -56,6 +58,8 @@ pub(super) fn handle_fixture(
         downstream,
         upstream,
         None,
+        None,
+        None,
         Zeroizing::new(Vec::new()),
         registration,
     )
@@ -64,13 +68,17 @@ pub(super) fn handle_fixture(
 pub(super) fn handle_authenticated(
     downstream: TcpStream,
     upstream: ProxyEndpoint,
+    policy: AiRoutePolicy,
     registration: AbortRegistration,
     accepts: impl Fn(&[u8]) -> bool,
+    ensure_active: impl Fn() -> bool,
 ) -> Result<(), &'static str> {
     handle_authenticated_buffered(
         downstream,
         upstream,
+        policy,
         accepts,
+        ensure_active,
         Zeroizing::new(Vec::new()),
         registration,
     )
@@ -79,17 +87,29 @@ pub(super) fn handle_authenticated(
 pub(super) fn handle_authenticated_buffered(
     downstream: TcpStream,
     upstream: ProxyEndpoint,
+    policy: AiRoutePolicy,
     accepts: impl Fn(&[u8]) -> bool,
+    ensure_active: impl Fn() -> bool,
     received: Zeroizing<Vec<u8>>,
     registration: AbortRegistration,
 ) -> Result<(), &'static str> {
-    handle_inner(downstream, upstream, Some(&accepts), received, registration)
+    handle_inner(
+        downstream,
+        upstream,
+        Some(&accepts),
+        Some(policy),
+        Some(&ensure_active),
+        received,
+        registration,
+    )
 }
 
 fn handle_inner(
     mut downstream: TcpStream,
     upstream: ProxyEndpoint,
     accepts: Option<TokenVerifier<'_>>,
+    policy: Option<AiRoutePolicy>,
+    ensure_active: Option<GenerationCheck<'_>>,
     received: Zeroizing<Vec<u8>>,
     registration: AbortRegistration,
 ) -> Result<(), &'static str> {
@@ -98,10 +118,13 @@ fn handle_inner(
     let result = downstream
         .set_nonblocking(false)
         .map_err(|_| "relayUnavailable")
-        .and_then(|_| read_buffered_request_with_auth(&mut downstream, accepts, received))
+        .and_then(|_| read_buffered_request_with_auth(&mut downstream, accepts, policy, received))
         .and_then(|request| {
+            if ensure_active.is_some_and(|check| !check()) {
+                return Err("relayUnauthorized");
+            }
             tauri::async_runtime::block_on(Abortable::new(
-                forward(&mut downstream, upstream, request),
+                forward(&mut downstream, upstream, request, ensure_active),
                 registration,
             ))
             .map_err(|_| "relayUnauthorized")?
@@ -109,6 +132,7 @@ fn handle_inner(
     if let Err(code) = result {
         let (status, message) = match code {
             "relayUnauthorized" => (401, "the bridge session is not authorized"),
+            "aiPathForbidden" => (403, "the requested AI path or method is not allowed"),
             "relayUnavailable" => (502, "the local CC Switch route is unavailable"),
             _ => (400, "the request could not be relayed safely"),
         };
@@ -125,20 +149,15 @@ fn handle_inner(
     result
 }
 
+#[cfg(test)]
 fn read_request(stream: &mut TcpStream) -> Result<Request, &'static str> {
-    read_request_with_auth(stream, None)
-}
-
-fn read_request_with_auth(
-    stream: &mut TcpStream,
-    accepts: Option<TokenVerifier<'_>>,
-) -> Result<Request, &'static str> {
-    read_buffered_request_with_auth(stream, accepts, Zeroizing::new(Vec::new()))
+    read_buffered_request_with_auth(stream, None, None, Zeroizing::new(Vec::new()))
 }
 
 fn read_buffered_request_with_auth(
     stream: &mut TcpStream,
     accepts: Option<TokenVerifier<'_>>,
+    policy: Option<AiRoutePolicy>,
     mut received: Zeroizing<Vec<u8>>,
 ) -> Result<Request, &'static str> {
     let header_end = loop {
@@ -222,6 +241,9 @@ fn read_buffered_request_with_auth(
         return Err("invalidRequest");
     }
     let path = normalize_request_target(target)?;
+    if let Some(policy) = policy.as_ref() {
+        ai_policy::validate_ai_http_request(method, &path, &headers, policy)?;
+    }
     if chunked && content_length.is_some() {
         return Err("invalidRequest");
     }
@@ -406,11 +428,16 @@ async fn forward(
     downstream: &mut TcpStream,
     upstream: ProxyEndpoint,
     request: Request,
+    ensure_active: Option<GenerationCheck<'_>>,
 ) -> Result<(), &'static str> {
+    if ensure_active.is_some_and(|check| !check()) {
+        return Err("relayUnauthorized");
+    }
     let body = request.body;
     let url = format!("http://{}:{}{}", upstream.host, upstream.port, request.path);
     let client = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| "relayUnavailable")?;
@@ -424,11 +451,17 @@ async fn forward(
         let value = HeaderValue::from_str(&value).map_err(|_| "invalidRequest")?;
         outgoing = outgoing.header(name, value);
     }
+    if ensure_active.is_some_and(|check| !check()) {
+        return Err("relayUnauthorized");
+    }
     let mut response = outgoing
         .body(body)
         .send()
         .await
         .map_err(|_| "relayUnavailable")?;
+    if ensure_active.is_some_and(|check| !check()) {
+        return Err("relayUnauthorized");
+    }
     let status = response.status();
     let reason = status.canonical_reason().unwrap_or("Upstream Response");
     write!(downstream, "HTTP/1.1 {} {}\r\n", status.as_u16(), reason)
@@ -446,6 +479,9 @@ async fn forward(
         .write_all(b"Connection: close\r\n\r\n")
         .map_err(|_| "relayUnavailable")?;
     while let Some(chunk) = response.chunk().await.map_err(|_| "relayUnavailable")? {
+        if ensure_active.is_some_and(|check| !check()) {
+            return Err("relayUnauthorized");
+        }
         downstream
             .write_all(&chunk)
             .and_then(|_| downstream.flush())

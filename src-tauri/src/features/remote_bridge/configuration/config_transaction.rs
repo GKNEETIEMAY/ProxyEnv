@@ -257,6 +257,9 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
     state
         .disabled_tools
         .retain(|tool| *tool != pending.preview.tool);
+    if let Some(relay) = state.ai_relay.as_ref() {
+        let _ = relay.update_ai_tool_scope(pending.preview.tool, true);
+    }
     sync_tool_states(&mut state.summary);
     Ok(())
 }
@@ -336,6 +339,9 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
         cancel_tool_profile_sync(&mut state, pending.preview.tool);
         if !state.disabled_tools.contains(&pending.preview.tool) {
             state.disabled_tools.push(pending.preview.tool);
+        }
+        if let Some(relay) = state.ai_relay.as_ref() {
+            let _ = relay.update_ai_tool_scope(pending.preview.tool, false);
         }
         tool_adapter::by_id(pending.preview.tool).restore(&mut state.summary);
         if pending.preview.tool == tool_adapter::RemoteToolId::Codex {

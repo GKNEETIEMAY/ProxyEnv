@@ -92,9 +92,7 @@ pub struct CcVersionContract {
     #[allow(dead_code)]
     pub upstream_source_ref: &'static str,
     pub capabilities: CcContractCapabilities,
-    #[allow(dead_code)]
     pub codex_routes: &'static [CcHttpRouteRule],
-    #[allow(dead_code)]
     pub claude_routes: &'static [CcHttpRouteRule],
 }
 
@@ -204,7 +202,6 @@ pub static CC_COMPATIBILITY_MATRIX: &[CcVersionContract] = &[
 ];
 
 impl CcVersionContract {
-    #[allow(dead_code)]
     pub fn allows_route(
         &self,
         tool: super::tool_adapter::RemoteToolId,

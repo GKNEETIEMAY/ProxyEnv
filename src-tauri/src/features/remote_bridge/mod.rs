@@ -1,5 +1,11 @@
+#[path = "runtime/ai_migration.rs"]
+mod ai_migration;
+#[path = "relay/ai_policy.rs"]
+mod ai_policy;
 #[path = "relay/authenticated_relay.rs"]
 mod authenticated_relay;
+use ai_migration::compute_ai_migration_candidate;
+pub use ai_migration::migrate_ai_upstream;
 #[path = "runtime/capabilities.rs"]
 mod capabilities;
 #[path = "relay/route_state.rs"]
@@ -170,6 +176,34 @@ pub struct NetworkMigrationCandidate {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AiMigrationState {
+    #[default]
+    Idle,
+    Switching,
+    Paused,
+    CleanupIncomplete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiMigrationCandidate {
+    pub instance_id: String,
+    pub install_identity: String,
+    pub local_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<cc_compatibility::CcContractId>,
+    pub same_install_identity: bool,
+    pub compatible: bool,
+    pub service_revision: u64,
+    pub scan_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
@@ -190,6 +224,12 @@ pub struct Summary {
     pub runtime_expected_proxy_port: Option<u16>,
     pub runtime_proxy_match: RuntimeProxyMatch,
     pub cc: Option<Endpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_route_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_migration_state: Option<AiMigrationState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_migration_candidate: Option<AiMigrationCandidate>,
     pub proxy_status: Option<Status>,
     pub cc_status: Option<Status>,
     pub active_proxy_revision: Option<u64>,
@@ -397,6 +437,10 @@ struct Store {
     next_migration_ticket: u64,
     network_migration_state: NetworkMigrationState,
     paused_cc: Option<Endpoint>,
+    bound_cc_instance: Option<cc_service::CcBoundInstance>,
+    ai_migration_in_flight: Option<u64>,
+    next_ai_migration_ticket: u64,
+    ai_migration_state: AiMigrationState,
     paused_tools: Vec<tool_adapter::RemoteToolId>,
     capability_vscode_managed: bool,
     proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
@@ -444,6 +488,10 @@ impl Default for Store {
             next_migration_ticket: 0,
             network_migration_state: NetworkMigrationState::Idle,
             paused_cc: None,
+            bound_cc_instance: None,
+            ai_migration_in_flight: None,
+            next_ai_migration_ticket: 0,
+            ai_migration_state: AiMigrationState::Idle,
             paused_tools: Vec::new(),
             capability_vscode_managed: false,
             proxy_relay: None,
@@ -586,6 +634,8 @@ pub(crate) fn update_activity() -> BridgeResult<crate::desktop::updates::Activit
         || state.summary.status == Status::Connecting
         || state.connect_cancel.is_some()
         || state.migration_in_flight.is_some()
+        || state.ai_migration_in_flight.is_some()
+        || state.pending.is_some()
         || state.reconnect.is_some()
     {
         return Err("updateBusy".into());
@@ -838,6 +888,84 @@ fn reconcile_proxy_relay_state(
     }
 }
 
+fn reconcile_ai_relay_state(state: &mut Store, cc_available: bool) {
+    state.summary.ai_route_generation = state
+        .ai_relay
+        .as_ref()
+        .map(authenticated_relay::AuthenticatedRelay::route_generation);
+    state.summary.ai_migration_candidate = state.summary.cc.as_ref().and_then(|bound| {
+        compute_ai_migration_candidate(
+            bound,
+            state.bound_cc_instance.as_ref(),
+            state.cc_service.current_observation(),
+            state
+                .cc_service
+                .current_observation()
+                .map_or(0, |_| state.cc_service.published_ticket()),
+            state.cc_service.published_ticket(),
+        )
+    });
+
+    if state.ai_migration_in_flight.is_some() {
+        state.ai_migration_state = AiMigrationState::Switching;
+        state.summary.ai_migration_state = Some(AiMigrationState::Switching);
+        return;
+    }
+
+    if state.summary.cc.is_some() {
+        if let Some(relay) = state.ai_relay.as_ref() {
+            let mut gate = relay.gate_state();
+            if gate.is_cleanup_incomplete() && relay.recheck_cleanup_drained() {
+                gate = relay.gate_state();
+            }
+            if gate.is_cleanup_incomplete() {
+                state.ai_migration_state = AiMigrationState::CleanupIncomplete;
+                state.summary.ai_migration_state = Some(AiMigrationState::CleanupIncomplete);
+                state.cc_status = Status::Unavailable;
+                return;
+            }
+            if matches!(
+                gate,
+                authenticated_relay::RelayGateState::Migrating { .. }
+                    | authenticated_relay::RelayGateState::VerificationPending
+                    | authenticated_relay::RelayGateState::Revoked
+            ) {
+                state.ai_migration_state = AiMigrationState::Paused;
+                state.summary.ai_migration_state = Some(AiMigrationState::Paused);
+                state.cc_status = Status::Unavailable;
+                return;
+            }
+            if gate == authenticated_relay::RelayGateState::Paused {
+                state.ai_migration_state = AiMigrationState::Paused;
+                state.summary.ai_migration_state = Some(AiMigrationState::Paused);
+                state.cc_status = Status::Unavailable;
+                return;
+            }
+        }
+        let lane_active = cc_available && state.paused_cc.is_none();
+        state.cc_status = if lane_active {
+            Status::Connected
+        } else {
+            Status::Unavailable
+        };
+        state.ai_migration_state = if lane_active {
+            AiMigrationState::Idle
+        } else {
+            AiMigrationState::Paused
+        };
+        state.summary.ai_migration_state = Some(state.ai_migration_state);
+        if !lane_active {
+            if let Some(relay) = state.ai_relay.as_ref() {
+                relay.set_enabled(false);
+            }
+        }
+    } else {
+        state.ai_migration_state = AiMigrationState::Idle;
+        state.summary.ai_migration_state = None;
+        state.cc_status = Status::Disconnected;
+    }
+}
+
 fn observed_status(
     summary: &Summary,
     current: Option<&active::ActiveProxyContext>,
@@ -928,11 +1056,7 @@ fn refresh(state: &mut Store) {
                     .is_some_and(|relay| relay.is_running())
             });
         reconcile_proxy_relay_state(state, current_obs.as_ref(), proxy_available);
-        state.cc_status = if cc_available {
-            Status::Connected
-        } else {
-            Status::Unavailable
-        };
+        reconcile_ai_relay_state(state, cc_available);
         state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| state.proxy_status);
         state.summary.cc_status = state.summary.cc.as_ref().map(|_| state.cc_status);
         if let Some(target) = state.summary.target.as_ref() {
@@ -2418,14 +2542,36 @@ fn relays_for(
     Option<authenticated_relay::AuthenticatedRelay>,
     Option<authenticated_relay::AuthenticatedRelay>,
 )> {
+    let ai_meta = summary.cc.as_ref().and_then(|endpoint| {
+        let state = store().try_lock().ok()?;
+        let obs = state.cc_service.current_observation()?;
+        if obs.local_port == endpoint.local.port && obs.is_authorized_for_ai() {
+            let contract_id = obs.contract_id?;
+            Some(authenticated_relay::AiRouteMetadata {
+                instance_id: obs.instance_id.clone(),
+                install_identity: obs.install_identity.clone(),
+                cc_service_revision: state.cc_service.published_ticket(),
+                policy: ai_policy::AiRoutePolicy {
+                    contract_id,
+                    tool_scope: ai_policy::AiToolScope::all(),
+                },
+            })
+        } else {
+            None
+        }
+    });
     let ai = summary
         .cc
         .as_ref()
-        .map(|endpoint| {
-            authenticated_relay::AuthenticatedRelay::start(
+        .map(|endpoint| match ai_meta.clone() {
+            Some(meta) => authenticated_relay::AuthenticatedRelay::start_ai_with_metadata(
+                endpoint.local.clone(),
+                meta,
+            ),
+            None => authenticated_relay::AuthenticatedRelay::start(
                 endpoint.local.clone(),
                 authenticated_relay::RelayMode::AiHttp,
-            )
+            ),
         })
         .transpose()?;
     let ai_route = ai
@@ -3192,10 +3338,25 @@ pub(super) fn complete_interactive_connect(
     summary.route_generation = proxy_relay
         .as_ref()
         .map(authenticated_relay::AuthenticatedRelay::route_generation);
+    summary.ai_route_generation = ai_relay
+        .as_ref()
+        .map(authenticated_relay::AuthenticatedRelay::route_generation);
     summary.network_migration_state = summary.proxy.as_ref().map(|_| NetworkMigrationState::Idle);
     summary.network_migration_candidate = None;
+    summary.ai_migration_state = summary.cc.as_ref().map(|_| AiMigrationState::Idle);
+    summary.ai_migration_candidate = None;
     state.network_migration_state = NetworkMigrationState::Idle;
     state.migration_in_flight = None;
+    state.ai_migration_state = AiMigrationState::Idle;
+    state.ai_migration_in_flight = None;
+    state.bound_cc_instance = summary.cc.as_ref().and_then(|cc| {
+        let rev = state.cc_service.published_ticket();
+        state
+            .cc_service
+            .current_observation()
+            .filter(|obs| obs.local_port == cc.local.port)
+            .and_then(|obs| obs.to_bound_instance(rev, rev))
+    });
     state.summary = summary;
     state.last_request = Some(request);
     state.proxy_status = Status::Connected;
@@ -3478,11 +3639,26 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                 summary.route_generation = proxy_relay
                     .as_ref()
                     .map(authenticated_relay::AuthenticatedRelay::route_generation);
+                summary.ai_route_generation = ai_relay
+                    .as_ref()
+                    .map(authenticated_relay::AuthenticatedRelay::route_generation);
                 summary.network_migration_state =
                     summary.proxy.as_ref().map(|_| NetworkMigrationState::Idle);
                 summary.network_migration_candidate = None;
+                summary.ai_migration_state = summary.cc.as_ref().map(|_| AiMigrationState::Idle);
+                summary.ai_migration_candidate = None;
                 state.network_migration_state = NetworkMigrationState::Idle;
                 state.migration_in_flight = None;
+                state.ai_migration_state = AiMigrationState::Idle;
+                state.ai_migration_in_flight = None;
+                state.bound_cc_instance = summary.cc.as_ref().and_then(|cc| {
+                    let rev = state.cc_service.published_ticket();
+                    state
+                        .cc_service
+                        .current_observation()
+                        .filter(|obs| obs.local_port == cc.local.port)
+                        .and_then(|obs| obs.to_bound_instance(rev, rev))
+                });
                 state.summary = summary;
                 state.last_request = Some(request.clone());
                 state.proxy_status = Status::Connected;
@@ -3630,6 +3806,12 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     state.summary.network_migration_state = None;
     state.summary.network_migration_candidate = None;
     state.paused_cc = None;
+    state.bound_cc_instance = None;
+    state.ai_migration_in_flight = None;
+    state.ai_migration_state = AiMigrationState::Idle;
+    state.summary.ai_route_generation = None;
+    state.summary.ai_migration_state = None;
+    state.summary.ai_migration_candidate = None;
     state.paused_tools.clear();
     state.capability_vscode_managed = false;
     state.local_codex_profile = None;

@@ -418,6 +418,25 @@ pub async fn remote_bridge_migrate_proxy(
     .await
 }
 #[tauri::command]
+pub async fn remote_bridge_migrate_ai(
+    candidate_instance_id: Option<String>,
+    target_port: Option<u16>,
+    expected_revision: u64,
+    confirmed: bool,
+    allow_instance_switch: Option<bool>,
+) -> CommandResult<Summary> {
+    run("aiMigration", Some("ccSwitch"), move || {
+        bridge::migrate_ai_upstream(
+            candidate_instance_id,
+            target_port,
+            expected_revision,
+            confirmed,
+            allow_instance_switch.unwrap_or(false),
+        )
+    })
+    .await
+}
+#[tauri::command]
 pub async fn remote_bridge_retry_reconnect() -> CommandResult<Summary> {
     run("bridgeReconnect", Some("ssh"), bridge::retry_reconnect).await
 }

@@ -19,17 +19,20 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 pub(super) const SESSION_HEADER: &str = "x-proxyenv-session";
 
+pub(super) use super::ai_policy::{AiRoutePolicy, AiToolScope};
 pub(super) use super::route_state::{
-    protocols_compatible_for_hot_migration, unix_now_secs, AuthorizationCutoff, RelayGateState,
-    RelayMode, RouteBinding, RouteDrainReport,
+    protocols_compatible_for_hot_migration, unix_now_secs, AiRouteMetadata, AuthorizationCutoff,
+    RelayGateState, RelayMode, RouteBinding, RouteDrainReport,
 };
+use super::tool_adapter::RemoteToolId;
 
-// Only the active AI relay can issue this route. It is not an arbitrary
-// loopback proxy: the destination is fixed and AI authentication still runs.
+// Only the active AI relay can issue this route. It holds ONLY the live AI
+// Session handle (zero static upstream copy) so both direct AI ingress and
+// General-worker AI routing always observe the exact same active RouteBinding,
+// route_generation, RelayGateState, and AiRoutePolicy (D05).
 #[derive(Clone)]
 pub(super) struct AiRoute {
     remote_port: u16,
-    upstream: ProxyEndpoint,
     session: Arc<Session>,
 }
 
@@ -109,6 +112,24 @@ impl Registration {
         connection.upstream = Some(socket);
         Ok(())
     }
+
+    /// Re-verifies under `Session::connections` that this connection's
+    /// `route_generation` is STILL the active generation and the gate allows
+    /// traffic (D-T17 pre-attach / pre-dispatch generation isolation).
+    fn ensure_generation_active(&self) -> bool {
+        let Ok(state) = self.session.connections.lock() else {
+            return false;
+        };
+        if !self.session.available()
+            || !state.gate_state.allows_traffic()
+            || state.binding.route_generation != self.route_generation
+        {
+            return false;
+        }
+        state.entries.get(&self.id).is_some_and(|entry| {
+            entry.route_generation == self.route_generation && !entry.request.is_aborted()
+        })
+    }
 }
 
 impl Drop for Registration {
@@ -162,6 +183,7 @@ impl Session {
             == 0
     }
 
+    #[cfg(test)]
     fn track(
         self: &Arc<Self>,
         downstream: &TcpStream,
@@ -357,7 +379,10 @@ impl Session {
             if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
                 return Err("relayUnavailable".into());
             }
-            if !matches!(state.binding.mode, RelayMode::General(_)) {
+            if !matches!(
+                state.binding.mode,
+                RelayMode::General(_) | RelayMode::AiHttp
+            ) {
                 return Err("invalidRequest".into());
             }
             match state.gate_state {
@@ -466,11 +491,86 @@ impl Session {
             mode: next_mode,
             proxy_identity,
             active_proxy_revision,
+            ai_binding: None,
         };
         state.binding = next_binding.clone();
         state.gate_state = RelayGateState::Active;
         self.enabled.store(true, Ordering::Release);
         Ok(next_binding)
+    }
+
+    /// Atomically publishes a verified CC Switch AI upstream on an active
+    /// `RelayMode::AiHttp` session while keeping ingress port, SSH tunnel, and
+    /// session authentication material stable (D04 + D05).
+    /// NEVER allows cross-mode switching from `General` to `AiHttp`.
+    fn commit_ai_route_migration(
+        &self,
+        expected_staged_generation: u64,
+        next_upstream: ProxyEndpoint,
+        metadata: AiRouteMetadata,
+    ) -> BridgeResult<RouteBinding> {
+        let ip = next_upstream
+            .host
+            .parse::<IpAddr>()
+            .map_err(|_| "relayUnavailable")?;
+        if !matches!(ip, IpAddr::V4(v4) if v4.is_loopback())
+            || next_upstream.protocol != ProxyProtocol::Http
+        {
+            return Err("relayUnavailable".into());
+        }
+        let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
+        if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
+            return Err("relayUnavailable".into());
+        }
+        if state.binding.mode != RelayMode::AiHttp {
+            return Err("invalidRequest".into());
+        }
+        if !state.entries.is_empty() || state.gate_state.is_cleanup_incomplete() {
+            return Err("relayCleanupPending".into());
+        }
+        if state.binding.route_generation != expected_staged_generation
+            || state.gate_state
+                != (RelayGateState::Migrating {
+                    staged_generation: expected_staged_generation,
+                })
+        {
+            return Err("activeChanged".into());
+        }
+        let install_identity = metadata.install_identity.clone();
+        let next_binding = RouteBinding {
+            route_generation: expected_staged_generation.wrapping_add(1),
+            upstream: next_upstream,
+            mode: RelayMode::AiHttp,
+            proxy_identity: install_identity,
+            active_proxy_revision: 0,
+            ai_binding: Some(metadata),
+        };
+        state.binding = next_binding.clone();
+        state.gate_state = RelayGateState::Active;
+        self.enabled.store(true, Ordering::Release);
+        Ok(next_binding)
+    }
+
+    fn update_ai_tool_scope(&self, tool: RemoteToolId, enabled: bool) -> BridgeResult<AiToolScope> {
+        let mut state = self.connections.lock().map_err(|_| "stateUnavailable")?;
+        if self.revoked.load(Ordering::Acquire) || state.gate_state == RelayGateState::Revoked {
+            return Err("relayUnavailable".into());
+        }
+        if state.binding.mode != RelayMode::AiHttp {
+            return Err("invalidRequest".into());
+        }
+        let fallback_identity = state.binding.proxy_identity.clone();
+        let meta = state
+            .binding
+            .ai_binding
+            .get_or_insert_with(|| AiRouteMetadata {
+                instance_id: None,
+                install_identity: fallback_identity,
+                cc_service_revision: 0,
+                policy: AiRoutePolicy::default(),
+            });
+        meta.policy.tool_scope.set_enabled(tool, enabled);
+        Ok(meta.policy.tool_scope)
     }
 
     fn current_binding(&self) -> BridgeResult<RouteBinding> {
@@ -514,6 +614,12 @@ impl RouteMigrationHandle {
         self.session.abort_route_migration_and_pause();
     }
 
+    /// Immediately closes traffic ingress without waiting for candidate discovery
+    /// (used when the previously bound CC Switch port is already dead/replaced, D04).
+    pub(crate) fn pause_immediately(&self) {
+        self.session.set_enabled(false);
+    }
+
     pub(crate) fn gate_state(&self) -> RelayGateState {
         self.session.gate_state()
     }
@@ -549,7 +655,6 @@ struct VerificationGate {
 
 pub(crate) struct AuthenticatedRelay {
     port: u16,
-    upstream: ProxyEndpoint,
     session_id: String,
     session: Arc<Session>,
     ai_route: Arc<Mutex<Option<AiRoute>>>,
@@ -561,7 +666,21 @@ pub(crate) struct AuthenticatedRelay {
 
 impl AuthenticatedRelay {
     pub(super) fn start(upstream: ProxyEndpoint, mode: RelayMode) -> BridgeResult<Self> {
-        Self::start_with_ai_route(upstream, mode, None)
+        Self::start_inner(upstream, mode, None, None, None, None)
+    }
+
+    pub(super) fn start_ai_with_metadata(
+        upstream: ProxyEndpoint,
+        metadata: AiRouteMetadata,
+    ) -> BridgeResult<Self> {
+        Self::start_inner(
+            upstream,
+            RelayMode::AiHttp,
+            None,
+            Some(metadata),
+            None,
+            None,
+        )
     }
 
     /// Starts a general-proxy relay with its upstream ingress strictly gated
@@ -584,6 +703,7 @@ impl AuthenticatedRelay {
             upstream,
             RelayMode::General(protocol),
             None,
+            None,
             Some(gate),
             Some(rx),
         )
@@ -594,13 +714,14 @@ impl AuthenticatedRelay {
         mode: RelayMode,
         ai_route: Option<AiRoute>,
     ) -> BridgeResult<Self> {
-        Self::start_inner(upstream, mode, ai_route, None, None)
+        Self::start_inner(upstream, mode, ai_route, None, None, None)
     }
 
     fn start_inner(
         upstream: ProxyEndpoint,
         mode: RelayMode,
         ai_route: Option<AiRoute>,
+        ai_metadata: Option<AiRouteMetadata>,
         verification_gate: Option<Arc<VerificationGate>>,
         receipt_rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>,
     ) -> BridgeResult<Self> {
@@ -620,12 +741,25 @@ impl AuthenticatedRelay {
         listener
             .set_nonblocking(true)
             .map_err(|_| "relayUnavailable")?;
+        let ai_binding = if mode == RelayMode::AiHttp {
+            Some(ai_metadata.unwrap_or_else(|| AiRouteMetadata {
+                instance_id: None,
+                install_identity: None,
+                cc_service_revision: 0,
+                policy: AiRoutePolicy::default(),
+            }))
+        } else {
+            None
+        };
         let initial_binding = RouteBinding {
             route_generation: 1,
-            upstream: upstream.clone(),
+            upstream,
             mode,
-            proxy_identity: None,
+            proxy_identity: ai_binding
+                .as_ref()
+                .and_then(|meta| meta.install_identity.clone()),
             active_proxy_revision: 0,
+            ai_binding,
         };
         let initial_gate = if verification_gate.is_some() {
             RelayGateState::VerificationPending
@@ -639,7 +773,6 @@ impl AuthenticatedRelay {
         let ai_route = Arc::new(Mutex::new(ai_route));
         let worker_route = Arc::clone(&ai_route);
         let worker_gate = verification_gate.clone();
-        let route_upstream = upstream;
         let worker = thread::Builder::new()
             .name("proxyenv-authenticated-relay".into())
             .spawn(move || {
@@ -692,16 +825,13 @@ impl AuthenticatedRelay {
                                 let _ = downstream.shutdown(Shutdown::Both);
                                 continue;
                             };
-                            let endpoint = binding.upstream;
-                            let active_mode = binding.mode;
                             let route = worker_route.lock().ok().and_then(|route| route.clone());
                             let _ = thread::Builder::new()
                                 .name("proxyenv-authenticated-connection".into())
                                 .spawn(move || {
                                     let _ = handle(
                                         downstream,
-                                        endpoint,
-                                        active_mode,
+                                        binding,
                                         &owned,
                                         route,
                                         abort,
@@ -719,7 +849,6 @@ impl AuthenticatedRelay {
             .map_err(|_| "relayUnavailable")?;
         Ok(Self {
             port,
-            upstream: route_upstream,
             session_id: hex::encode(session_id),
             session,
             ai_route,
@@ -790,7 +919,6 @@ impl AuthenticatedRelay {
     pub(super) fn ai_route(&self, remote_port: u16) -> AiRoute {
         AiRoute {
             remote_port,
-            upstream: self.upstream.clone(),
             session: Arc::clone(&self.session),
         }
     }
@@ -860,7 +988,24 @@ impl AuthenticatedRelay {
         self.session.abort_route_migration_and_pause();
     }
 
-    #[cfg(test)]
+    pub(super) fn commit_ai_route_migration(
+        &self,
+        expected_staged_generation: u64,
+        next_upstream: ProxyEndpoint,
+        metadata: AiRouteMetadata,
+    ) -> BridgeResult<RouteBinding> {
+        self.session
+            .commit_ai_route_migration(expected_staged_generation, next_upstream, metadata)
+    }
+
+    pub(super) fn update_ai_tool_scope(
+        &self,
+        tool: RemoteToolId,
+        enabled: bool,
+    ) -> BridgeResult<AiToolScope> {
+        self.session.update_ai_tool_scope(tool, enabled)
+    }
+
     pub(super) fn current_binding(&self) -> BridgeResult<RouteBinding> {
         self.session.current_binding()
     }
@@ -995,8 +1140,7 @@ fn permanent_relay_retirement_failure_stays_owned_and_reported() {
 
 fn handle(
     downstream: TcpStream,
-    upstream: ProxyEndpoint,
-    mode: RelayMode,
+    binding: RouteBinding,
     owned: &Registration,
     ai_route: Option<AiRoute>,
     abort: AbortHandle,
@@ -1008,11 +1152,20 @@ fn handle(
     downstream
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|_| "relayUnavailable")?;
-    match mode {
+    let upstream = binding.upstream;
+    match binding.mode {
         RelayMode::AiHttp => {
-            super::codex_relay::handle_authenticated(downstream, upstream, registration, |token| {
-                owned.session.accepts(token)
-            })
+            let policy = binding
+                .ai_binding
+                .map_or_else(AiRoutePolicy::default, |meta| meta.policy);
+            super::codex_relay::handle_authenticated(
+                downstream,
+                upstream,
+                policy,
+                registration,
+                |token| owned.session.accepts(token),
+                || owned.ensure_generation_active(),
+            )
         }
         #[cfg(test)]
         RelayMode::FixtureHttp => {
@@ -1103,23 +1256,33 @@ fn handle_http(
     output.push_str("\r\n");
     if ai_request_line.is_some() {
         let route = ai_route.as_ref().ok_or("relayUnavailable")?;
-        if !route.session.available() {
-            downstream
-                .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .map_err(|_| "relayUnavailable")?;
-            return Err("relayUnavailable");
-        }
+        // Atomically acquire the live AI RouteBinding, generation, and gate state
+        // from the shared AI Session (zero static upstream copy, D05).
+        let (ai_owned, ai_binding) = match route.session.track_for_current_route(&downstream, abort)
+        {
+            Ok(tracked) => tracked,
+            Err(_) => {
+                downstream
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .map_err(|_| "relayUnavailable")?;
+                return Err("relayUnavailable");
+            }
+        };
+        let policy = ai_binding
+            .ai_binding
+            .map_or_else(AiRoutePolicy::default, |meta| meta.policy);
         // Reuse the AI parser/authenticator, not a second connection to an
         // ephemeral listener whose port could be reused after revocation.
         let mut buffered = Zeroizing::new(output.as_bytes().to_vec());
         buffered.extend_from_slice(&received[header_end..]);
-        let _owned = route.session.track(&downstream, abort)?;
         return super::codex_relay::handle_authenticated_buffered(
             downstream,
-            route.upstream.clone(),
+            ai_binding.upstream,
+            policy,
             |token| route.session.accepts(token) && owned.session.available(),
+            || ai_owned.ensure_generation_active() && owned.session.available(),
             buffered,
             registration,
         );
@@ -1377,6 +1540,7 @@ mod tests {
                     mode: RelayMode::General(ProxyProtocol::Http),
                     proxy_identity: None,
                     active_proxy_revision: 1,
+                    ai_binding: None,
                 },
                 RelayGateState::Active,
             )
@@ -1718,6 +1882,7 @@ mod tests {
                     mode: RelayMode::General(ProxyProtocol::Http),
                     proxy_identity: None,
                     active_proxy_revision: 1,
+                    ai_binding: None,
                 },
                 RelayGateState::Active,
             )
@@ -2882,5 +3047,246 @@ mod tests {
                 .unwrap_err(),
             "relayUnavailable"
         );
+    }
+
+    #[test]
+    fn d_t13_t14_t15_t16_t17_t18_dynamic_ai_relay_auth_allowlist_sse_preattach_and_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+
+        fn spawn_counting_http(
+            tag: &'static str,
+            sse_hold: Option<Arc<std::sync::Barrier>>,
+        ) -> (ProxyEndpoint, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        !req.to_ascii_lowercase().contains(SESSION_HEADER),
+                        "session token must NEVER leak to upstream"
+                    );
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    if let Some(barrier) = sse_hold.as_ref() {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: chunk-1\n\n",
+                        );
+                        let _ = stream.flush();
+                        barrier.wait();
+                        // Keep stream open so migration must abort this old SSE stream.
+                        thread::sleep(Duration::from_millis(600));
+                        let _ = stream.write_all(b"data: chunk-after-abort\n\n");
+                    } else {
+                        let body = format!("{{\"tag\":\"{tag}\"}}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            (
+                ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port,
+                    protocol: ProxyProtocol::Http,
+                },
+                hits,
+            )
+        }
+
+        let sse_started = Arc::new(std::sync::Barrier::new(2));
+        let (ep_a, hits_a) = spawn_counting_http("AI-A", Some(Arc::clone(&sse_started)));
+        let (ep_b, hits_b) = spawn_counting_http("AI-B", None);
+        let ai = AuthenticatedRelay::start(ep_a.clone(), RelayMode::AiHttp).unwrap();
+        let (proxy, unused) = routed_proxy(&ai, 15721);
+        let token = ai.token();
+
+        // D-T14: Missing, wrong, stale, and duplicate X-ProxyEnv-Session headers -> ZERO upstream hits!
+        for bad_req in [
+            "POST /v1/responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".to_owned(),
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                "0".repeat(64)
+            ),
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                token.as_str(),
+                token.as_str()
+            ),
+        ] {
+            let resp = exchange(ai.port(), &bad_req);
+            assert!(
+                resp.starts_with("HTTP/1.1 401") || resp.starts_with("HTTP/1.1 400"),
+                "unexpected response: {resp}"
+            );
+            assert!(!resp.contains(token.as_str()), "response must not echo token");
+        }
+        assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+
+        // D-T15: Management /status, /health, arbitrary URLs, and forbidden methods rejected with 403/400!
+        for forbidden in [
+            format!("GET /status HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\n\r\n", token.as_str()),
+            format!("GET /health HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\n\r\n", token.as_str()),
+            format!("POST /v1/../status HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 0\r\n\r\n", token.as_str()),
+            format!("POST http://example.invalid/v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 0\r\n\r\n", token.as_str()),
+        ] {
+            let resp = exchange(ai.port(), &forbidden);
+            assert!(
+                resp.starts_with("HTTP/1.1 403") || resp.starts_with("HTTP/1.1 400"),
+                "expected 403/400 for forbidden AI route, got: {resp}"
+            );
+        }
+        assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+
+        // D-T16: Start a real streaming SSE request on generation 1, read chunk-1,
+        // then migrate to AI-B -> old SSE stream is aborted (never replayed on B)!
+        let mut sse_client = TcpStream::connect((Ipv4Addr::LOCALHOST, ai.port())).unwrap();
+        sse_client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        sse_client
+            .write_all(
+                format!(
+                    "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                    token.as_str()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        sse_started.wait();
+        let mut received_sse = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !received_sse
+                .windows(b"data: chunk-1".len())
+                .any(|w| w == b"data: chunk-1")
+        {
+            let mut first_buf = [0u8; 256];
+            let n = sse_client.read(&mut first_buf).unwrap();
+            assert!(n > 0, "SSE closed before chunk-1 arrived");
+            received_sse.extend_from_slice(&first_buf[..n]);
+        }
+        assert!(String::from_utf8_lossy(&received_sse).contains("data: chunk-1"));
+
+        // D-T17: Register an old-generation connection that has NOT yet attached/dispatched.
+        let pre_attach_pair = || {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            (l.accept().unwrap().0, c)
+        };
+        let (stale_down, _stale_peer) = pre_attach_pair();
+        let (stale_abort, _) = AbortHandle::new_pair();
+        let stale_reg = ai.session.track(&stale_down, stale_abort).unwrap();
+
+        // D-T18: Drain with immediate deadline times out -> CleanupIncomplete blocks refresh/traffic!
+        let timed_out = ai.begin_route_migration(Instant::now()).unwrap();
+        assert!(timed_out.timed_out);
+        assert!(ai.gate_state().is_cleanup_incomplete());
+        ai.set_enabled(true);
+        assert!(ai.gate_state().is_cleanup_incomplete());
+        assert!(!ai.recheck_cleanup_drained());
+
+        // Old SSE stream received abort/close (not chunk-after-abort), and stale_reg fails pre-dispatch!
+        let mut tail = String::new();
+        let _ = sse_client.read_to_string(&mut tail);
+        assert!(!tail.contains("chunk-after-abort"));
+        assert!(!stale_reg.ensure_generation_active());
+        drop(stale_reg);
+        drop(sse_client);
+
+        // Wait briefly for worker thread to untrack SSE socket, then drain completes -> Paused.
+        let mut drained_cleanup = false;
+        for _ in 0..100 {
+            if ai.recheck_cleanup_drained() {
+                drained_cleanup = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(drained_cleanup);
+        assert_eq!(ai.gate_state(), RelayGateState::Paused);
+
+        // Now complete migration to AI-B (same ingress port, same token, zero replay to B).
+        let drain = ai
+            .begin_route_migration(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(drain.complete());
+        let committed = ai
+            .commit_ai_route_migration(
+                drain.staged_generation,
+                ep_b.clone(),
+                AiRouteMetadata {
+                    instance_id: Some("ccrun:b".into()),
+                    install_identity: Some("ccinst:a".into()),
+                    cc_service_revision: 2,
+                    policy: AiRoutePolicy::default(),
+                },
+            )
+            .unwrap();
+        assert!(committed.route_generation > 1);
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            0,
+            "aborted SSE must NEVER auto-replay on B"
+        );
+
+        // D-T13: BOTH direct AI ingress AND General-worker AiRoute hit AI-B (zero static upstream copy)!
+        let ok_direct = exchange(
+            ai.port(),
+            &format!(
+                "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                token.as_str()
+            ),
+        );
+        assert!(
+            ok_direct.contains("AI-B"),
+            "direct AI did not migrate: {ok_direct}"
+        );
+        let ok_via_general = exchange(
+            proxy.port(),
+            &format!(
+                "POST http://127.0.0.1:15721/v1/messages HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                token.as_str()
+            ),
+        );
+        assert!(
+            ok_via_general.contains("AI-B"),
+            "General-worker AiRoute still used stale upstream: {ok_via_general}"
+        );
+        assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+        assert!(unused.accept().is_err());
+
+        // D-T25: Revoking Claude tool scope blocks /v1/messages while keeping Codex /v1/responses active!
+        ai.update_ai_tool_scope(RemoteToolId::Claude, false)
+            .unwrap();
+        let claude_blocked = exchange(
+            ai.port(),
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                token.as_str()
+            ),
+        );
+        assert!(claude_blocked.starts_with("HTTP/1.1 403"));
+        let codex_still_ok = exchange(
+            ai.port(),
+            &format!(
+                "POST /v1/responses HTTP/1.1\r\nX-ProxyEnv-Session: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                token.as_str()
+            ),
+        );
+        assert!(codex_still_ok.contains("AI-B"));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 3);
     }
 }

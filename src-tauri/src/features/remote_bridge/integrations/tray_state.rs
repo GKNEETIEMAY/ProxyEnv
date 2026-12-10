@@ -94,6 +94,8 @@ impl Cache {
             state.profile_syncing.is_some()
                 || state.pending.is_some()
                 || state.extension_pending.is_some()
+                || state.migration_in_flight.is_some()
+                || state.ai_migration_in_flight.is_some()
                 || state.reconnect.is_some()
                 || state.child.is_none(),
         );
@@ -145,6 +147,8 @@ fn live_can_change(source: &super::StateStore, busy: bool) -> bool {
         busy || state.profile_syncing.is_some()
             || state.pending.is_some()
             || state.extension_pending.is_some()
+            || state.migration_in_flight.is_some()
+            || state.ai_migration_in_flight.is_some()
             || state.reconnect.is_some()
             || state.child.is_none(),
     )

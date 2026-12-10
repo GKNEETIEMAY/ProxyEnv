@@ -347,6 +347,12 @@ impl CcServiceTracker {
     pub(in crate::features::remote_bridge) fn published_ticket(&self) -> u64 {
         self.published_ticket
     }
+
+    pub(in crate::features::remote_bridge) fn current_observation(
+        &self,
+    ) -> Option<&CcServiceObservation> {
+        self.last.as_ref()
+    }
 }
 
 pub fn detect_cc(local_port: u16) -> BridgeResult<CcDetection> {
@@ -357,6 +363,28 @@ pub fn detect_cc(local_port: u16) -> BridgeResult<CcDetection> {
 // until explicit/controlled AI migration runs (D03 + D04).
 pub fn discover_cc(preferred_port: u16) -> BridgeResult<CcDetection> {
     check(preferred_port, true, None, None)
+}
+
+pub(in crate::features::remote_bridge) fn discover_cc_for_migration(
+    preferred_port: u16,
+    preferred_install_identity: Option<&str>,
+    preferred_instance_id: Option<&str>,
+) -> BridgeResult<(CcDetection, CcServiceObservation, u64)> {
+    port(preferred_port)?;
+    let ticket = lock()?.cc_service.begin();
+    let host = HostPlatform::current();
+    let observed = observe_host(
+        preferred_port,
+        true,
+        preferred_install_identity,
+        preferred_instance_id,
+    )
+    .unwrap_or_else(|code| CcServiceObservation::failed_tombstone(preferred_port, host, code));
+    let mut state = lock()?;
+    let detection = state.cc_service.publish(ticket, observed.clone());
+    state.cc_detected = detection.state == CcDetectionState::Confirmed;
+    let applied_scan_seq = state.cc_service.published_ticket();
+    Ok((detection, observed, applied_scan_seq))
 }
 
 fn check(

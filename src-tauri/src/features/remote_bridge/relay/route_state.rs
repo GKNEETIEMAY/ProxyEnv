@@ -2,6 +2,7 @@
 //! protocol hot-migration compatibility rules, indivisible route bindings, and
 //! drain reports (DR01–DR06, C-F07).
 
+use super::ai_policy::AiRoutePolicy;
 use crate::features::proxy::{ProxyEndpoint, ProxyProtocol};
 use std::{
     sync::atomic::{AtomicU64, AtomicU8, Ordering},
@@ -250,8 +251,18 @@ pub(in crate::features::remote_bridge) fn protocols_compatible_for_hot_migration
     )
 }
 
+/// AI-route-specific binding metadata carried atomically inside `RouteBinding`
+/// for `RelayMode::AiHttp` sessions (D04 + D05 + D06).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::features::remote_bridge) struct AiRouteMetadata {
+    pub instance_id: Option<String>,
+    pub install_identity: Option<String>,
+    pub cc_service_revision: u64,
+    pub policy: AiRoutePolicy,
+}
+
 /// Indivisible, generation-bound upstream routing snapshot published atomically
-/// by an authorized migration transaction (DR01 + DR02).
+/// by an authorized migration transaction (DR01 + DR02 + D04 + D05).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::features::remote_bridge) struct RouteBinding {
     pub route_generation: u64,
@@ -259,6 +270,7 @@ pub(in crate::features::remote_bridge) struct RouteBinding {
     pub mode: RelayMode,
     pub proxy_identity: Option<String>,
     pub active_proxy_revision: u64,
+    pub ai_binding: Option<AiRouteMetadata>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
