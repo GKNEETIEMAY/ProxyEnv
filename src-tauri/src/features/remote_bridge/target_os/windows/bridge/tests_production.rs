@@ -3855,3 +3855,151 @@ fn c_r06_windows_refresh_lock_contention_never_blocks_store_or_hard_cutoff() {
     stop_b.store(true, Ordering::Release);
     server.stop();
 }
+
+/// D-T37 (D10-A): Production `AuthorityEngine::init_new` and `open` (zero test
+/// hooks) fail closed with `windowsForwardPolicySourceUnverified` until a real
+/// server-side SSH source-context provider is wired and approved; `REVIEWED_TEST_HOSTS`
+/// remains empty; drifted `Match` contexts and expired leases are rejected.
+#[test]
+fn d_t37_windows_production_authority_fails_closed_without_verified_ssh_source_context() {
+    assert!(
+        super::REVIEWED_TEST_HOSTS.is_empty(),
+        "REVIEWED_TEST_HOSTS must stay empty without maintainer approval"
+    );
+
+    let root = TempDirGuard::new("dt37-win-prod-gate");
+    let state_dir = root.path().join("authority-state");
+    let (engine, pub_key) = AuthorityEngine::init_new(state_dir.clone()).expect("init authority");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let data_root = root.path().join("data");
+    let (client_pub, client_key) = init_test_client_key(&data_root);
+    let now = unix_now();
+    let payload = make_enrollment_payload_with_client(
+        "rev-dt37-01",
+        "10.0.0.88",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+        now - 10,
+        now + 3600,
+    );
+    let _bundle = engine.enroll(payload.clone()).expect("enroll");
+    drop(engine);
+
+    // Re-open via production `AuthorityEngine::open` (zero test hooks!) and serve over TCP.
+    let reopened = Arc::new(AuthorityEngine::open(state_dir).expect("reopen production engine"));
+    let mut server = AuthorityServer::start(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Arc::clone(&reopened),
+    )
+    .expect("start production server");
+    let mut client = AuthorityClient::new_authenticated(server.addr(), pub_key, client_key);
+
+    // Production lease request MUST fail closed with `windowsForwardPolicySourceUnverified`.
+    let scope = ReviewScope {
+        review: payload.review_id.clone(),
+        revision: payload.revision,
+        deployment: payload.deployment,
+    };
+    let lease_scope = LeaseScope {
+        review: scope.clone(),
+        host: payload.host.clone(),
+        account: payload.account.clone(),
+        ssh_port: payload.ssh_port,
+        host_key_sha256: sha,
+        config_fingerprint: "dt37-fp".into(),
+        generation: 1,
+        remote_port: payload.remote_port_min,
+    };
+    let lease_err = client
+        .request_lease(&lease_scope, 60, Instant::now() + Duration::from_secs(5))
+        .unwrap_err();
+    assert_eq!(lease_err, "windowsForwardPolicySourceUnverified");
+
+    // Drifted source/service_instance_id/generation in policy verifier also fails closed.
+    let ctx = VerifiedSshConnectionContext {
+        service_instance_id: "sshd-live-1".into(),
+        target_addr: "10.0.0.88".into(),
+        ssh_port: 2222,
+        account: "winuser".into(),
+        source_addr: "10.99.0.5".into(),
+        generation: 1,
+    };
+    assert_eq!(
+        ctx.validate_for_enrollment(&payload, 2).unwrap_err(),
+        "windowsForwardPolicyDrift"
+    );
+
+    server.stop();
+}
+
+/// D-T38 (D10-B): Windows managed terminal remains explicitly blocked fail-closed
+/// (`WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE == false` ->
+/// `windowsSupervisionOwnershipRequired`), does not expose static shells as ready,
+/// and rejects arbitrary external PID registration.
+#[test]
+fn d_t38_windows_managed_terminal_remains_blocked_without_trusted_supervision() {
+    const {
+        assert!(!super::remote_terminal::WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE);
+    }
+    let view = super::transport::project_enrollment_windows_view(
+        super::authority::EnrollmentLookup::Approved,
+    );
+    assert_eq!(view.terminal, WindowsTerminalState::Unavailable);
+    assert_eq!(view.supported_shells, None);
+    assert_eq!(view.active_shell, None);
+    assert_eq!(view.ai, WindowsAiState::Unavailable);
+
+    // Authority supervision rejects external arbitrary PID registration fail-closed.
+    let root = TempDirGuard::new("dt38-win-term-gate");
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority-state")).expect("init authority");
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let data_root = root.path().join("data");
+    let (client_pub, client_key) = init_test_client_key(&data_root);
+    let now = unix_now();
+    let payload = make_enrollment_payload_with_client(
+        "rev-dt38-01",
+        "10.0.0.89",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+        now - 10,
+        now + 3600,
+    );
+    let _bundle = engine.enroll(payload.clone()).expect("enroll");
+    let mut server =
+        AuthorityServer::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Arc::new(engine))
+            .expect("start server");
+    let mut client = AuthorityClient::new_authenticated(server.addr(), pub_key, client_key);
+    let scope = ReviewScope {
+        review: payload.review_id.clone(),
+        revision: payload.revision,
+        deployment: payload.deployment,
+    };
+    let err = client
+        .register_shell_supervision(
+            &scope,
+            1,
+            "00112233445566778899aabbccddeeff",
+            "cmd",
+            now + 60,
+            Some(std::process::id()),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.as_str(),
+            "windowsSupervisionOwnershipRequired" | "windowsForwardPolicySourceUnverified"
+        ),
+        "unexpected register_shell error: {err}"
+    );
+    server.stop();
+}

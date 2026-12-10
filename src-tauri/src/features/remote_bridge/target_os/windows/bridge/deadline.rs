@@ -36,7 +36,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -46,6 +46,33 @@ use std::{
 const ENFORCER_TICK: Duration = Duration::from_millis(20);
 const REFRESH_POLL_TICK: Duration = Duration::from_millis(100);
 const REFRESH_MARGIN_SECS: u64 = 12;
+
+fn encode_end(reason: End) -> u8 {
+    match reason {
+        End::Cancelled => 1,
+        End::ApplicationExit => 2,
+        End::Expired => 3,
+        End::Revoked => 4,
+        End::AuthorizationUnavailable => 5,
+        End::HistoryUnavailable => 6,
+        End::SetupFailed => 7,
+        End::ProcessExited => 8,
+    }
+}
+
+fn decode_end(raw: u8) -> Option<End> {
+    match raw {
+        1 => Some(End::Cancelled),
+        2 => Some(End::ApplicationExit),
+        3 => Some(End::Expired),
+        4 => Some(End::Revoked),
+        5 => Some(End::AuthorizationUnavailable),
+        6 => Some(End::HistoryUnavailable),
+        7 => Some(End::SetupFailed),
+        8 => Some(End::ProcessExited),
+        _ => None,
+    }
+}
 
 pub(super) fn clock_now() -> ClockSample {
     ClockSample {
@@ -58,22 +85,28 @@ fn trip_cutoff(
     cutoff: &AuthorizationCutoff,
     revoker: &RelayRevoker,
     invalidated: &AtomicBool,
-    invalidated_reason: &Mutex<Option<End>>,
+    invalidated_reason: &AtomicU8,
     reason: End,
 ) {
+    // Lock-free write ordering: publish first reason BEFORE flipping cutoff/revoker/
+    // invalidated so any observer seeing `is_invalidated() == true` is guaranteed by
+    // Release-Acquire happens-before to read `invalidated_reason().is_some()`.
+    let _ = invalidated_reason.compare_exchange(
+        0,
+        encode_end(reason),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
     cutoff.revoke();
     revoker.revoke();
     invalidated.store(true, Ordering::Release);
-    if let Ok(mut guard) = invalidated_reason.lock() {
-        guard.get_or_insert(reason);
-    }
 }
 
 pub(super) struct WindowsDeadlineController {
     cutoff: Arc<AuthorizationCutoff>,
     revoker: RelayRevoker,
     invalidated: Arc<AtomicBool>,
-    invalidated_reason: Arc<Mutex<Option<End>>>,
+    invalidated_reason: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     enforcer_thread: Option<JoinHandle<()>>,
     refresh_thread: Option<JoinHandle<()>>,
@@ -91,102 +124,101 @@ impl WindowsDeadlineController {
         status_endpoint: SocketAddr,
         issuer_key: [u8; 32],
     ) -> BridgeResult<Self> {
-        let refresh_runner =
-            move |stop: Arc<AtomicBool>,
-                  cutoff: Arc<AuthorizationCutoff>,
-                  revoker: RelayRevoker,
-                  invalidated: Arc<AtomicBool>,
-                  invalidated_reason: Arc<Mutex<Option<End>>>| {
-                let mut authority = AuthorityClient::new(status_endpoint, issuer_key);
-                while !stop.load(Ordering::Acquire) && !invalidated.load(Ordering::Acquire) {
-                    if crate::features::remote_bridge::is_stopping() {
+        let refresh_runner = move |stop: Arc<AtomicBool>,
+                                   cutoff: Arc<AuthorizationCutoff>,
+                                   revoker: RelayRevoker,
+                                   invalidated: Arc<AtomicBool>,
+                                   invalidated_reason: Arc<AtomicU8>| {
+            let mut authority = AuthorityClient::new(status_endpoint, issuer_key);
+            while !stop.load(Ordering::Acquire) && !invalidated.load(Ordering::Acquire) {
+                if crate::features::remote_bridge::is_stopping() {
+                    trip_cutoff(
+                        &cutoff,
+                        &revoker,
+                        &invalidated,
+                        &invalidated_reason,
+                        End::ApplicationExit,
+                    );
+                    break;
+                }
+                let now = clock_now();
+                if cutoff.check_now(now.unix_seconds, now.monotonic).is_err() {
+                    break;
+                }
+                let exp_unix = cutoff.current_deadline_unix();
+                if exp_unix.saturating_sub(now.unix_seconds) > REFRESH_MARGIN_SECS {
+                    thread::sleep(REFRESH_POLL_TICK);
+                    continue;
+                }
+
+                // Refresh status proof outside `remote_bridge::Store` lock and
+                // completely decoupled from the independent deadline enforcer.
+                let history = match PolicyStorage::open(&history_dir) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        if let Ok(mut lc) = lifecycle.lock() {
+                            lc.stop();
+                        }
                         trip_cutoff(
                             &cutoff,
                             &revoker,
                             &invalidated,
                             &invalidated_reason,
-                            End::ApplicationExit,
+                            End::HistoryUnavailable,
                         );
                         break;
                     }
-                    let now = clock_now();
-                    if cutoff.check_now(now.unix_seconds, now.monotonic).is_err() {
+                };
+                let cut_reason = if let Ok(mut lc) = lifecycle.lock() {
+                    if stop.load(Ordering::Acquire)
+                        || invalidated.load(Ordering::Acquire)
+                        || cutoff.is_revoked()
+                    {
+                        lc.stop();
                         break;
                     }
-                    let exp_unix = cutoff.current_deadline_unix();
-                    if exp_unix.saturating_sub(now.unix_seconds) > REFRESH_MARGIN_SECS {
-                        thread::sleep(REFRESH_POLL_TICK);
-                        continue;
-                    }
-
-                    // Refresh status proof outside `remote_bridge::Store` lock and
-                    // completely decoupled from the independent deadline enforcer.
-                    let history = match PolicyStorage::open(&history_dir) {
-                        Ok(h) => h,
-                        Err(_) => {
-                            if let Ok(mut lc) = lifecycle.lock() {
-                                lc.stop();
-                            }
-                            trip_cutoff(
-                                &cutoff,
-                                &revoker,
-                                &invalidated,
-                                &invalidated_reason,
-                                End::HistoryUnavailable,
-                            );
-                            break;
-                        }
-                    };
-                    let cut_reason = if let Ok(mut lc) = lifecycle.lock() {
-                        if stop.load(Ordering::Acquire)
-                            || invalidated.load(Ordering::Acquire)
-                            || cutoff.is_revoked()
-                        {
-                            lc.stop();
-                            break;
-                        }
-                        lc.refresh(lease.borrow(), &history, &mut authority, || Observation {
-                            scope: &scope,
-                            clock: clock_now(),
-                        });
-                        match lc.state() {
-                            PolicyState::Active(_) => match lc.current_deadline() {
-                                Some((next_unix, next_mono)) => {
-                                    let after = clock_now();
-                                    if cutoff.advance_deadline(
-                                        next_unix,
-                                        next_mono,
-                                        after.unix_seconds,
-                                        after.monotonic,
-                                    ) {
-                                        None
-                                    } else {
-                                        // Late refresh after expiry/revocation MUST NOT revive!
-                                        lc.stop();
-                                        Some(End::Expired)
-                                    }
-                                }
-                                None => {
+                    lc.refresh(lease.borrow(), &history, &mut authority, || Observation {
+                        scope: &scope,
+                        clock: clock_now(),
+                    });
+                    match lc.state() {
+                        PolicyState::Active(_) => match lc.current_deadline() {
+                            Some((next_unix, next_mono)) => {
+                                let after = clock_now();
+                                if cutoff.advance_deadline(
+                                    next_unix,
+                                    next_mono,
+                                    after.unix_seconds,
+                                    after.monotonic,
+                                ) {
+                                    None
+                                } else {
+                                    // Late refresh after expiry/revocation MUST NOT revive!
                                     lc.stop();
-                                    Some(End::AuthorizationUnavailable)
+                                    Some(End::Expired)
                                 }
-                            },
-                            PolicyState::Revoked => Some(End::Revoked),
-                            PolicyState::Expired => Some(End::Expired),
-                            PolicyState::StorageFault => Some(End::HistoryUnavailable),
-                            _ => Some(End::AuthorizationUnavailable),
-                        }
-                    } else {
-                        Some(End::AuthorizationUnavailable)
-                    };
-
-                    if let Some(reason) = cut_reason {
-                        trip_cutoff(&cutoff, &revoker, &invalidated, &invalidated_reason, reason);
-                        break;
+                            }
+                            None => {
+                                lc.stop();
+                                Some(End::AuthorizationUnavailable)
+                            }
+                        },
+                        PolicyState::Revoked => Some(End::Revoked),
+                        PolicyState::Expired => Some(End::Expired),
+                        PolicyState::StorageFault => Some(End::HistoryUnavailable),
+                        _ => Some(End::AuthorizationUnavailable),
                     }
-                    thread::sleep(REFRESH_POLL_TICK);
+                } else {
+                    Some(End::AuthorizationUnavailable)
+                };
+
+                if let Some(reason) = cut_reason {
+                    trip_cutoff(&cutoff, &revoker, &invalidated, &invalidated_reason, reason);
+                    break;
                 }
-            };
+                thread::sleep(REFRESH_POLL_TICK);
+            }
+        };
 
         Self::start_inner(cutoff, revoker, clock_now, refresh_runner)
     }
@@ -205,7 +237,7 @@ impl WindowsDeadlineController {
                 Arc<AuthorizationCutoff>,
                 RelayRevoker,
                 Arc<AtomicBool>,
-                Arc<Mutex<Option<End>>>,
+                Arc<AtomicU8>,
             ) + Send
             + 'static,
     {
@@ -225,12 +257,12 @@ impl WindowsDeadlineController {
                 Arc<AuthorizationCutoff>,
                 RelayRevoker,
                 Arc<AtomicBool>,
-                Arc<Mutex<Option<End>>>,
+                Arc<AtomicU8>,
             ) + Send
             + 'static,
     {
         let invalidated = Arc::new(AtomicBool::new(false));
-        let invalidated_reason = Arc::new(Mutex::new(None::<End>));
+        let invalidated_reason = Arc::new(AtomicU8::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         // Thread 1: Lock-free, I/O-free hard-deadline enforcer.
@@ -364,12 +396,15 @@ impl WindowsDeadlineController {
 
     #[cfg(test)]
     pub(super) fn force_cutoff_expired_for_test(&self) {
+        let _ = self.invalidated_reason.compare_exchange(
+            0,
+            encode_end(End::Expired),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         let _ = self.cutoff.check_now(u64::MAX, Instant::now());
         self.revoker.revoke();
         self.invalidated.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.invalidated_reason.lock() {
-            guard.get_or_insert(End::Expired);
-        }
     }
 
     pub(super) fn is_invalidated(&self) -> bool {
@@ -379,7 +414,7 @@ impl WindowsDeadlineController {
     }
 
     pub(super) fn invalidated_reason(&self) -> Option<End> {
-        self.invalidated_reason.lock().ok().and_then(|guard| *guard)
+        decode_end(self.invalidated_reason.load(Ordering::Acquire))
     }
 
     pub(super) fn has_live_threads(&self) -> bool {

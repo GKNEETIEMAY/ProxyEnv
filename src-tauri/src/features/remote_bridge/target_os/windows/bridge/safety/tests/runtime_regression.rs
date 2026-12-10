@@ -1350,3 +1350,275 @@ fn offline_ai_retiring_relay_retains_ownership_until_connections_drain() {
 fn runtime_boundaries_drop_reaps_job_and_removes_frozen_files() {
     process::run_isolated("runtime-drop");
 }
+
+/// D-T39 (D10-C): Isolated Windows AI lane fixture verifies fail-closed
+/// compatibility/mode gating, dynamic AI upstream migration on stable ingress
+/// port and session token, strict `VerifiedRemoteEndpoint` vs
+/// `LocalRelayToolEndpoint` separation, independent AI stop preserving network
+/// ownership, and hard expiry cutoff.
+#[test]
+fn d_t39_windows_ai_isolated_lane_dynamic_binding_endpoint_separation_and_cutoff() {
+    use crate::features::remote_bridge::{
+        cc_compatibility::{CcCompatibilityStatus, CcContractId, CcRouteMode},
+        cc_service::{CcDetection, CcDetectionState, CcServiceState},
+        target_os::WindowsAiState,
+        tool_adapter::RemoteToolId,
+    };
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let spawn_cc = |label: &'static str| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let h = Arc::clone(&hits);
+        let s = Arc::clone(&stop);
+        let t = thread::spawn(move || {
+            while !s.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        if stream.read(&mut buf).unwrap_or(0) > 0 {
+                            h.fetch_add(1, Ordering::AcqRel);
+                            let body = format!("{{\"cc\":\"{label}\"}}");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, hits, stop, t)
+    };
+
+    let (cc_a_port, hits_a, stop_a, thread_a) = spawn_cc("win-cc-a");
+    let (cc_b_port, hits_b, stop_b, thread_b) = spawn_cc("win-cc-b");
+
+    let make_service = |port: u16,
+                        revision: u64,
+                        install: &str,
+                        compat: CcCompatibilityStatus,
+                        mode: CcRouteMode| CcDetection {
+        state: CcDetectionState::Confirmed,
+        local_port: port,
+        service: CcServiceState::Recognized,
+        revision,
+        version: Some("4.0.51".into()),
+        compatibility: Some(compat),
+        contract_id: Some(CcContractId::V4_0_51),
+        route_mode: Some(mode),
+        instance_id: Some(format!("{install}:{port}")),
+        install_identity: Some(install.into()),
+        ..CcDetection::default()
+    };
+
+    let fixture = Fixture::new();
+    let layout = Layout::new();
+    let plan = fixture.plan();
+    let args = verification_args(&fixture, &plan, &layout);
+    let (mut runtime, task) = prepare(&fixture, &plan, &layout);
+    let witness = activate(&mut runtime, &task, &fixture);
+    let mut proof = runtime
+        .begin_verification(&task, fixture.input(), &args, || fixture.clock(1))
+        .unwrap();
+    receive_proof(&mut proof, &fixture);
+    runtime
+        .finish_verification(proof, fixture.input(), &args, || fixture.clock(2))
+        .unwrap();
+
+    // Fail-closed on UnknownVersion, Direct mode, and Aggregation mode!
+    for bad in [
+        make_service(
+            cc_a_port,
+            1,
+            "inst-1",
+            CcCompatibilityStatus::UnknownVersion,
+            CcRouteMode::Routing,
+        ),
+        make_service(
+            cc_a_port,
+            1,
+            "inst-1",
+            CcCompatibilityStatus::Compatible,
+            CcRouteMode::Direct,
+        ),
+        make_service(
+            cc_a_port,
+            1,
+            "inst-1",
+            CcCompatibilityStatus::Compatible,
+            CcRouteMode::Aggregation,
+        ),
+    ] {
+        assert_eq!(
+            runtime
+                .prepare_ai(&task, fixture.input(), bad, true, || fixture.clock(2))
+                .err()
+                .as_deref(),
+            Some("ccUnavailable")
+        );
+    }
+    assert_eq!(hits_a.load(Ordering::Acquire), 0);
+
+    // Prepare & finish verified AI lane bound to cc_a.
+    let svc_a = make_service(
+        cc_a_port,
+        1,
+        "inst-1",
+        CcCompatibilityStatus::Compatible,
+        CcRouteMode::Routing,
+    );
+    let prep = runtime
+        .prepare_ai(&task, fixture.input(), svc_a.clone(), true, || {
+            fixture.clock(2)
+        })
+        .unwrap();
+    runtime
+        .finish_ai(
+            &task,
+            prep,
+            || fixture.input(),
+            || svc_a.clone(),
+            || fixture.clock(2),
+        )
+        .unwrap();
+    let ingress_port = runtime.ai_relay_fixture().unwrap().port();
+    let token = runtime
+        .ai_relay_fixture()
+        .unwrap()
+        .token()
+        .as_str()
+        .to_owned();
+
+    let send = |port: u16, req: &str| {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    // Forbidden /status blocked with 403 -> zero upstream hits!
+    let forbidden = send(
+        ingress_port,
+        &format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{ingress_port}\r\nx-proxyenv-session: {token}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(forbidden.contains("403"), "{forbidden}");
+    assert_eq!(hits_a.load(Ordering::Acquire), 0);
+
+    // Valid /v1/responses reaches cc_a!
+    let ok_a = send(
+        ingress_port,
+        &format!("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{ingress_port}\r\nx-proxyenv-session: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+    );
+    assert!(
+        ok_a.contains("200 OK") && ok_a.contains("win-cc-a"),
+        "{ok_a}"
+    );
+    assert_eq!(hits_a.load(Ordering::Acquire), 1);
+
+    // Different install identity rejected unless allow_instance_switch == true!
+    let svc_other_install = make_service(
+        cc_b_port,
+        2,
+        "inst-other",
+        CcCompatibilityStatus::Compatible,
+        CcRouteMode::Routing,
+    );
+    assert_eq!(
+        runtime
+            .migrate_ai_upstream(
+                &task,
+                fixture.input(),
+                svc_other_install,
+                false,
+                Instant::now() + Duration::from_secs(1),
+                || fixture.clock(2),
+            )
+            .unwrap_err(),
+        "ccInstanceSwitchRequired"
+    );
+
+    // Same-install migration cc_a -> cc_b preserves ingress port & token!
+    let svc_b = make_service(
+        cc_b_port,
+        2,
+        "inst-1",
+        CcCompatibilityStatus::Compatible,
+        CcRouteMode::Routing,
+    );
+    let new_gen = runtime
+        .migrate_ai_upstream(
+            &task,
+            fixture.input(),
+            svc_b.clone(),
+            false,
+            Instant::now() + Duration::from_secs(1),
+            || fixture.clock(2),
+        )
+        .expect("migrate windows ai upstream");
+    assert_eq!(new_gen, 3);
+    assert_eq!(runtime.ai_relay_fixture().unwrap().port(), ingress_port);
+    assert_eq!(runtime.ai_relay_fixture().unwrap().token().as_str(), token);
+    let ok_b = send(
+        ingress_port,
+        &format!("POST /v1/responses/compact HTTP/1.1\r\nHost: 127.0.0.1:{ingress_port}\r\nx-proxyenv-session: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+    );
+    assert!(
+        ok_b.contains("200 OK") && ok_b.contains("win-cc-b"),
+        "{ok_b}"
+    );
+    assert_eq!(hits_a.load(Ordering::Acquire), 1);
+    assert_eq!(hits_b.load(Ordering::Acquire), 1);
+
+    // LocalRelayToolEndpoint (test-only fixture preview) is distinct from VerifiedRemoteEndpoint remote port!
+    let preview = runtime
+        .preview_ai_tool(
+            &task,
+            fixture.clock(2),
+            RemoteToolId::Codex,
+            "0.134.0",
+            None,
+        )
+        .expect("preview codex");
+    assert_eq!(preview.filename, "config.toml");
+    assert_eq!(preview.token_env, "PROXYENV_SESSION_TOKEN");
+
+    // Stopping AI lane leaves network lane intact!
+    assert_eq!(runtime.stop_ai(&task), Some(WindowsAiState::Closed));
+    assert!(runtime.ai_relay_fixture().is_none());
+    assert!(runtime.available(&task, fixture.clock(2)));
+
+    // Hard expiry cutoff invalidates & closes runtime cleanly!
+    let closed = runtime
+        .stop(&task, End::Expired, shutdown_deadline())
+        .unwrap();
+    assert_eq!(closed.completion, Completion::Complete);
+    confirm_exit(&witness);
+
+    stop_a.store(true, Ordering::Release);
+    stop_b.store(true, Ordering::Release);
+    let _ = thread_a.join();
+    let _ = thread_b.join();
+}

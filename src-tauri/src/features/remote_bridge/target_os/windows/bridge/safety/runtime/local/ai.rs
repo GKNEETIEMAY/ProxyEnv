@@ -5,7 +5,9 @@ use super::{cleanup_deadline, LocalRuntime, Phase, Task};
 use crate::features::{
     proxy::{ProxyEndpoint, ProxyProtocol},
     remote_bridge::{
-        authenticated_relay::{AuthenticatedRelay, RelayClose, RelayMode},
+        ai_policy::{AiRoutePolicy, AiToolScope},
+        authenticated_relay::{AiRouteMetadata, AuthenticatedRelay, RelayClose, RelayMode},
+        cc_compatibility::{CcCompatibilityStatus, CcContractId, CcRouteMode},
         cc_service::{CcDetection, CcDetectionState, CcServiceState},
         target_os::WindowsAiState,
         BridgeResult,
@@ -17,22 +19,47 @@ use crate::features::remote_bridge::target_os::windows_bridge::safety::{
     policy::ClockSample, WindowsBridgeInput,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ServiceBinding {
     port: u16,
     revision: u64,
+    instance_id: Option<String>,
+    install_identity: Option<String>,
+    contract_id: Option<CcContractId>,
 }
 
 impl ServiceBinding {
     fn recognized(service: &CcDetection) -> Option<Self> {
+        let compat_ok = service
+            .compatibility
+            .is_none_or(|c| c == CcCompatibilityStatus::Compatible);
+        let mode_ok = service.route_mode.is_none_or(|m| m == CcRouteMode::Routing);
         (service.state == CcDetectionState::Confirmed
             && service.service == CcServiceState::Recognized
             && service.local_port >= 1024
-            && service.revision > 0)
-            .then_some(Self {
+            && service.revision > 0
+            && compat_ok
+            && mode_ok)
+            .then(|| Self {
                 port: service.local_port,
                 revision: service.revision,
+                instance_id: service.instance_id.clone(),
+                install_identity: service.install_identity.clone(),
+                contract_id: service.contract_id,
             })
+    }
+
+    fn ai_metadata(&self) -> Option<AiRouteMetadata> {
+        let contract_id = self.contract_id?;
+        Some(AiRouteMetadata {
+            instance_id: self.instance_id.clone(),
+            install_identity: self.install_identity.clone(),
+            cc_service_revision: self.revision,
+            policy: AiRoutePolicy {
+                contract_id,
+                tool_scope: AiToolScope::all(),
+            },
+        })
     }
 }
 
@@ -175,7 +202,7 @@ impl LocalRuntime<'_, '_> {
         if !self.poll(task, current(), &mut clock) {
             return Err("bridgeUnavailable".into());
         }
-        if ServiceBinding::recognized(&service()) != Some(*token) {
+        if ServiceBinding::recognized(&service()).as_ref() != Some(&*token) {
             self.ai
                 .close(WindowsAiState::Invalidated, cleanup_deadline());
             return Err("ccUnavailable".into());
@@ -185,7 +212,11 @@ impl LocalRuntime<'_, '_> {
             port: token.port,
             protocol: ProxyProtocol::Http,
         };
-        let relay = AuthenticatedRelay::start(endpoint, RelayMode::AiHttp).inspect_err(|_| {
+        let relay = match token.ai_metadata() {
+            Some(meta) => AuthenticatedRelay::start_ai_with_metadata(endpoint, meta),
+            None => AuthenticatedRelay::start(endpoint, RelayMode::AiHttp),
+        }
+        .inspect_err(|_| {
             self.ai
                 .close(WindowsAiState::Unavailable, cleanup_deadline());
         })?;
@@ -199,7 +230,7 @@ impl LocalRuntime<'_, '_> {
         if !self.poll(task, current(), clock) {
             return Err("bridgeUnavailable".into());
         }
-        if ServiceBinding::recognized(&service()) != Some(*token) {
+        if ServiceBinding::recognized(&service()).as_ref() != Some(&*token) {
             self.ai
                 .close(WindowsAiState::Invalidated, cleanup_deadline());
             return Err("ccUnavailable".into());
@@ -208,6 +239,66 @@ impl LocalRuntime<'_, '_> {
             relay.set_enabled(true);
         }
         Ok(())
+    }
+
+    /// D10-C dynamic AI upstream migration on the existing Windows `LocalRuntime`
+    /// AI lane: keeps ingress port & session token stable while migrating to a
+    /// verified compatible CC Switch port/instance without touching the network lane.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super::super) fn migrate_ai_upstream(
+        &mut self,
+        task: &Task,
+        current: WindowsBridgeInput<'_>,
+        next_service: CcDetection,
+        allow_instance_switch: bool,
+        drain_deadline: Instant,
+        clock: impl FnMut() -> ClockSample,
+    ) -> BridgeResult<u64> {
+        if !self.runtime.owns(task) {
+            return Err("windowsBridgeContextChanged".into());
+        }
+        if !self.poll(task, current, clock) {
+            return Err("bridgeUnavailable".into());
+        }
+        let Some(next_binding) = ServiceBinding::recognized(&next_service) else {
+            if let AiSession::Prepared { relay, .. } = &self.ai {
+                relay.set_enabled(false);
+            }
+            return Err(next_service
+                .error_code
+                .unwrap_or_else(|| "ccUnavailable".into()));
+        };
+        let AiSession::Prepared { binding, relay } = &mut self.ai else {
+            return Err("bridgeUnavailable".into());
+        };
+        if !allow_instance_switch
+            && binding.install_identity.is_some()
+            && next_binding.install_identity != binding.install_identity
+        {
+            return Err("ccInstanceSwitchRequired".into());
+        }
+        let drain = relay.begin_route_migration(drain_deadline)?;
+        if drain.timed_out || drain.pending_connections > 0 {
+            return Err("relayCleanupPending".into());
+        }
+        let meta = next_binding.ai_metadata().unwrap_or(AiRouteMetadata {
+            instance_id: next_binding.instance_id.clone(),
+            install_identity: next_binding.install_identity.clone(),
+            cc_service_revision: next_binding.revision,
+            policy: AiRoutePolicy::default(),
+        });
+        let committed = relay.commit_ai_route_migration(
+            drain.staged_generation,
+            ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: next_binding.port,
+                protocol: ProxyProtocol::Http,
+            },
+            meta,
+        )?;
+        *binding = Arc::new(next_binding);
+        Ok(committed.route_generation)
     }
 
     pub(in super::super::super) fn poll_ai(
@@ -224,9 +315,9 @@ impl LocalRuntime<'_, '_> {
             self.ai.recheck(Instant::now());
             let observed = ServiceBinding::recognized(&service);
             let invalid = match &self.ai {
-                AiSession::Preparing(binding) => observed != Some(**binding),
+                AiSession::Preparing(binding) => observed.as_ref() != Some(&**binding),
                 AiSession::Prepared { binding, relay } => {
-                    !relay.is_running() || observed != Some(**binding)
+                    !relay.is_running() || observed.as_ref() != Some(&**binding)
                 }
                 AiSession::Inactive(_) | AiSession::Retiring { .. } => false,
             };
