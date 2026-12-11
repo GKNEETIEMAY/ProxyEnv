@@ -187,7 +187,7 @@ try {
   assert.equal(await addDialog.evaluate(el => el.open), true);
 
   const helpTrigger = addDialog.locator(".remote-connection-help-trigger");
-  assert.equal((await helpTrigger.innerText()).trim(), "如何获取连接信息？");
+  assert.equal((await helpTrigger.innerText()).trim(), "如何连接？");
   const triggerBox = await helpTrigger.boundingBox();
   const destinationBox = await addDialog.locator("#remote-connection-destination").boundingBox();
   assert.ok(triggerBox && destinationBox && triggerBox.y < destinationBox.y, "help trigger must appear above the destination input");
@@ -195,30 +195,131 @@ try {
   assert.equal(await helpDialog.evaluate(el => el.open), true);
   assert.equal(await addDialog.evaluate(el => el.open), true);
 
+  // T02: Clean 3-step default layout — long commands collapsed by default, no duplicate footer Close button, native heading font.
+  assert.equal(await helpDialog.locator("[data-step]").count(), 3);
+  assert.equal(await helpDialog.locator("#win-guide-query-code").count(), 0, "query command stays collapsed on initial open");
+  assert.equal(await helpDialog.locator(".win-cmd-code").count(), 0, "no nested code blocks open on initial open");
+  assert.equal(await helpDialog.locator(".win-guide-footer button").count(), 1, "single footer action button");
+  assert.equal((await helpDialog.locator(".win-guide-footer button").innerText()).trim(), "返回连接");
+  const helpStyleCheck = await helpDialog.evaluate(el => {
+    const h2 = el.querySelector("h2");
+    const addH2 = document.querySelector("dialog.remote-connection-dialog h2");
+    return {
+      helpFont: h2 ? getComputedStyle(h2).fontFamily : "",
+      nativeFont: addH2 ? getComputedStyle(addH2).fontFamily : "",
+      helpBg: getComputedStyle(el).backgroundColor,
+      nativeBg: getComputedStyle(document.querySelector("dialog.remote-connection-dialog")).backgroundColor,
+      helpRadius: getComputedStyle(el).borderRadius,
+      nativeRadius: getComputedStyle(document.querySelector("dialog.remote-connection-dialog")).borderRadius,
+    };
+  });
+  assert.equal(helpStyleCheck.helpFont, helpStyleCheck.nativeFont, "help heading must inherit native Newsreader/Noto Serif SC font");
+  assert.equal(helpStyleCheck.helpBg, helpStyleCheck.nativeBg, "help dialog surface must match native confirmation-dialog");
+  assert.equal(helpStyleCheck.helpRadius, helpStyleCheck.nativeRadius, "help dialog radius must match native confirmation-dialog");
+
   const helpText = await helpDialog.innerText();
-  assert.match(helpText, /无需管理员权限/);
-  assert.match(helpText, /多个网卡.*不要盲目选第一个.*有本地地址不代表一定能连通/);
-  assert.match(helpText, /微软账户.*LocalUsername.*SSH 密钥/);
-  assert.match(helpText, /Windows Hello PIN.*无法作为 SSH 密码/);
-  assert.match(helpText, /账号密码登录.*密码弹窗/);
-  assert.match(helpText, /无密码账号.*不支持空密码登录/);
+  assert.match(helpText, /连接 Windows 设备/);
+  assert.match(helpText, /获取连接信息/);
+  assert.match(helpText, /准备 SSH 服务/);
+  assert.match(helpText, /验证并连接/);
+  assert.match(helpText, /常见问题/);
+
+  // T03: Capture real rendered screenshots across all 4 palettes (warm, blue, teal, neutral) × light/dark!
+  const expectedDialogSurface = {
+    warm: { light: "rgb(255, 255, 255)", dark: "rgb(41, 38, 33)" },
+    blue: { light: "rgb(255, 255, 255)", dark: "rgb(44, 48, 55)" },
+    teal: { light: "rgb(255, 255, 255)", dark: "rgb(44, 56, 52)" },
+    neutral: { light: "rgb(255, 255, 255)", dark: "rgb(44, 44, 44)" },
+  };
+  const expectedPrimaryBg = {
+    warm: { light: "rgb(248, 152, 104)", dark: "rgb(248, 152, 104)" },
+    blue: { light: "rgb(112, 176, 248)", dark: "rgb(112, 176, 248)" },
+    teal: { light: "rgb(128, 224, 216)", dark: "rgb(128, 224, 216)" },
+    neutral: { light: "rgb(48, 48, 48)", dark: "rgb(226, 226, 226)" },
+  };
+  for (const palette of ["warm", "blue", "teal", "neutral"]) {
+    for (const theme of ["light", "dark"]) {
+      const expectedBg = expectedDialogSurface[palette][theme];
+      const expectedBtnBg = expectedPrimaryBg[palette][theme];
+      await page.evaluate(({ palette, theme }) => {
+        document.documentElement.dataset.palette = palette;
+        document.documentElement.dataset.theme = theme;
+        void document.documentElement.offsetHeight;
+      }, { palette, theme });
+      await page.waitForFunction(({ expectedBg, expectedBtnBg }) => {
+        const dialog = document.querySelector("dialog.remote-win-conn-help-dialog");
+        const btn = dialog?.querySelector(".win-conn-help-done");
+        if (!dialog || !btn) return false;
+        return getComputedStyle(dialog).backgroundColor === expectedBg
+          && getComputedStyle(btn).backgroundColor === expectedBtnBg;
+      }, { expectedBg, expectedBtnBg });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const themeMatchesNative = await helpDialog.evaluate(el => {
+        const native = document.querySelector("dialog.remote-connection-dialog");
+        const helpBtn = el.querySelector(".win-conn-help-done");
+        const nativeBtn = native?.querySelector(".primary-action");
+        const toggle = el.querySelector(".win-guide-inline-toggle");
+        const stepNum = el.querySelector(".win-guide-step-num");
+        return {
+          bgMatch: getComputedStyle(el).backgroundColor === getComputedStyle(native).backgroundColor,
+          fgMatch: getComputedStyle(el).color === getComputedStyle(native).color,
+          btnBgMatch: helpBtn && nativeBtn ? getComputedStyle(helpBtn).backgroundColor === getComputedStyle(nativeBtn).backgroundColor : false,
+          btnFgMatch: helpBtn && nativeBtn ? getComputedStyle(helpBtn).color === getComputedStyle(nativeBtn).color : false,
+          toggleAccentMatch: toggle && stepNum ? getComputedStyle(toggle).color === getComputedStyle(stepNum).color : false,
+          noOverflow: el.scrollWidth <= el.clientWidth + 1,
+        };
+      });
+      assert.equal(themeMatchesNative.bgMatch, true, `${palette}/${theme} surface match`);
+      assert.equal(themeMatchesNative.fgMatch, true, `${palette}/${theme} text match`);
+      assert.equal(themeMatchesNative.btnBgMatch, true, `${palette}/${theme} primary button bg match`);
+      assert.equal(themeMatchesNative.btnFgMatch, true, `${palette}/${theme} primary button fg match`);
+      assert.equal(themeMatchesNative.toggleAccentMatch, true, `${palette}/${theme} inline toggle accent match`);
+      assert.equal(themeMatchesNative.noOverflow, true, `${palette}/${theme} no horizontal overflow`);
+      await page.screenshot({ path: resolve(screenshots, `windows-conn-help-${palette}-${theme}.png`) });
+    }
+  }
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "warm";
+    document.documentElement.dataset.theme = "light";
+  });
+  await page.waitForFunction(() => {
+    const dialog = document.querySelector("dialog.remote-win-conn-help-dialog");
+    return dialog && getComputedStyle(dialog).backgroundColor === "rgb(255, 255, 255)";
+  });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-desktop-light.png") });
 
+  // T05: Copy collapsed query command, expand full text preview, verify full text and independent copy feedback.
   const copyBtn = helpDialog.locator(".win-conn-help-copy");
   await copyBtn.click();
   await copyBtn.getByText("已复制", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_CONNECTION_QUERY_COMMAND);
+  await helpDialog.locator(".win-guide-inline-toggle").click();
+  assert.equal(await helpDialog.locator("#win-guide-query-code").isVisible(), true);
+  assert.equal(await helpDialog.locator("#win-guide-query-code").innerText(), WINDOWS_CONNECTION_QUERY_COMMAND);
 
-  // Admin OpenSSH setup & client manual verification accordions start collapsed (highlighting standard query first).
+  // Step 2, Step 3, Advanced, and FAQ all start collapsed by default.
   const adminAccordion = helpDialog.locator('details[data-accordion="admin-setup"]');
   const clientAccordion = helpDialog.locator('details[data-accordion="client-verify"]');
+  const faqAccordion = helpDialog.locator('details[data-accordion="faq"]');
   assert.equal(await adminAccordion.evaluate(el => el.open), false);
   assert.equal(await clientAccordion.evaluate(el => el.open), false);
+  assert.equal(await faqAccordion.evaluate(el => el.open), false);
 
-  // Expand admin setup accordion and verify independent per-card copy for install & firewall commands.
-  await adminAccordion.locator("summary").click();
+  // Expand Step 2 (Prepare SSH service): verify read-only firewall/network check, install, start, scoped Public rule builder, and collapsed Advanced.
+  await adminAccordion.locator(":scope > summary").click();
   assert.equal(await adminAccordion.evaluate(el => el.open), true);
-  assert.equal(await adminAccordion.locator("[data-command-card]").count(), 5);
+  const advancedAccordion = adminAccordion.locator('details[data-accordion="advanced-setup"]');
+  assert.equal(await advancedAccordion.evaluate(el => el.open), false, "auto-start & profile change stay collapsed under Advanced");
+  // Scoped firewall rule refuses to generate an executable command before a concrete client IP is supplied.
+  assert.equal(await helpDialog.locator('[data-command-card="scopedFirewallAdd"]').count(), 0);
+  await adminAccordion.locator('input[type="text"]').fill("192.0.2.42");
+  await helpDialog.locator('[data-command-card="scopedFirewallAdd"]').waitFor({ state: "visible" });
+  const scopedAddBtn = helpDialog.locator('button[data-command-id="scopedFirewallAdd"]');
+  await scopedAddBtn.click();
+  await scopedAddBtn.getByText("已复制", { exact: true }).waitFor();
+  assert.match(await page.evaluate(() => window.copiedCommands.at(-1)), /RouteSpan-OpenSSH-In-Public-22-192-0-2-42/);
+
   const installCopy = helpDialog.locator('button[data-command-id="installServer"]');
   await installCopy.click();
   await installCopy.getByText("已复制", { exact: true }).waitFor();
@@ -228,41 +329,48 @@ try {
   await fwCopy.getByText("已复制", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_SSH_CHECK_FIREWALL_COMMAND);
 
-  // Expand client manual verification accordion and verify copy.
-  await clientAccordion.locator("summary").click();
+  // Expand Step 3 (Verify & connect) and FAQ.
+  await clientAccordion.locator(":scope > summary").click();
   assert.equal(await clientAccordion.evaluate(el => el.open), true);
   const verifyCopy = helpDialog.locator('button[data-command-id="manualVerify"]');
   await verifyCopy.click();
   await verifyCopy.getByText("已复制", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.copiedCommands.at(-1)), WINDOWS_SSH_MANUAL_VERIFY_COMMAND);
 
+  await faqAccordion.locator(":scope > summary").click();
+  const faqText = await faqAccordion.innerText();
+  assert.match(faqText, /Windows Hello PIN/);
+  assert.match(faqText, /LocalUsername/);
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-expanded-light.png") });
 
-  // Top-right X close button is immediately visible without scrolling and resets accordions/copy state on reopen.
+  // Top-right X close button closes cleanly, restores focus, and resets accordions/copy state on reopen.
   const closeIconBtn = helpDialog.locator(".win-conn-help-close-icon");
   assert.equal(await closeIconBtn.isVisible(), true);
   await closeIconBtn.click();
   assert.equal(await helpDialog.evaluate(el => el.open), false);
   assert.equal(await addDialog.evaluate(el => el.open), true);
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("remote-connection-help-trigger")), true, "focus returns to trigger");
 
-  // Reopen and verify Escape closes only the stacked help dialog and preserves the underlying connection dialog.
+  // Reopen and verify Escape closes only the stacked help dialog and resets state.
   await helpTrigger.click();
   assert.equal(await helpDialog.evaluate(el => el.open), true);
   assert.equal(await adminAccordion.evaluate(el => el.open), false);
+  assert.equal(await faqAccordion.evaluate(el => el.open), false);
   assert.equal(await copyBtn.innerText(), "复制查询命令");
   await page.keyboard.press("Escape");
   assert.equal(await helpDialog.evaluate(el => el.open), false);
   assert.equal(await addDialog.evaluate(el => el.open), true);
 
-  // Narrow viewport + light/dark theme layout verification on the stacked help dialog.
+  // T04: Narrow viewport (420px & 560px) + light/dark verification with zero horizontal overflow.
   await page.setViewportSize({ width: 420, height: 640 });
   await helpTrigger.click();
   assert.equal(await helpDialog.evaluate(el => el.open), true);
   assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-light.png") });
+  await helpDialog.locator(".win-guide-inline-toggle").click();
   const lightThemeCheck = await helpDialog.evaluate(el => ({
     dialogBg: getComputedStyle(el).backgroundColor,
-    codeBg: getComputedStyle(el.querySelector(".win-cmd-code")).backgroundColor,
+    codeBg: getComputedStyle(el.querySelector(".win-guide-code")).backgroundColor,
   }));
   await page.evaluate(() => {
     document.documentElement.dataset.theme = "dark";
@@ -271,7 +379,7 @@ try {
   await page.waitForFunction(
     ({ lightDialogBg, lightCodeBg }) => {
       const dialog = document.querySelector("dialog.remote-win-conn-help-dialog");
-      const code = dialog?.querySelector(".win-cmd-code");
+      const code = dialog?.querySelector(".win-guide-code");
       if (!dialog || !code) return false;
       return getComputedStyle(dialog).backgroundColor !== lightDialogBg
         && getComputedStyle(code).backgroundColor !== lightCodeBg;
@@ -280,7 +388,7 @@ try {
   );
   const darkThemeCheck = await helpDialog.evaluate(el => {
     const dialogStyle = getComputedStyle(el);
-    const codeEl = el.querySelector(".win-cmd-code");
+    const codeEl = el.querySelector(".win-guide-code");
     const codeStyle = codeEl ? getComputedStyle(codeEl) : null;
     return {
       legacyBlue: dialogStyle.getPropertyValue("--g-blue").trim(),
@@ -295,7 +403,7 @@ try {
   assert.notEqual(darkThemeCheck.codeBg, lightThemeCheck.codeBg);
   assert.ok(await helpDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await page.screenshot({ path: resolve(screenshots, "windows-conn-help-narrow-dark.png") });
-  await helpDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await helpDialog.getByRole("button", { name: "返回连接", exact: true }).click();
   assert.equal(await helpDialog.evaluate(el => el.open), false);
   assert.equal(await addDialog.evaluate(el => el.open), true);
 
@@ -320,7 +428,7 @@ try {
   await addDialog.getByRole("button", { name: "取消", exact: true }).click();
   assert.equal(await addDialog.evaluate(el => el.open), false);
 
-  // Four-locale live UI switching (en, ja, ko, zh-CN) for the Windows connection info assistant.
+  // Four-locale live UI switching (en, ja, ko, zh-CN) for the 3-step Windows connection guide.
   for (const locale of ["en", "ja", "ko", "zh-CN"]) {
     const copy = remoteBridgeMessages[locale];
     await page.keyboard.press("Control+,");
@@ -332,9 +440,14 @@ try {
     assert.equal(await helpDialog.evaluate(el => el.open), true);
     const localizedText = await helpDialog.innerText();
     assert.ok(localizedText.includes(copy.rbWinConnHelpTitle), `${locale} title`);
-    assert.ok(localizedText.includes(copy.rbWinConnHelpAuthPin), `${locale} PIN guidance`);
-    assert.ok(localizedText.includes(copy.rbWinConnHelpAuthMsa), `${locale} MSA guidance`);
-    await helpDialog.getByRole("button", { name: copy.rbClose, exact: true }).click();
+    assert.ok(localizedText.includes(copy.rbWinGuideStep1Title), `${locale} step 1`);
+    assert.ok(localizedText.includes(copy.rbWinGuideStep2Title), `${locale} step 2`);
+    assert.ok(localizedText.includes(copy.rbWinGuideStep3Title), `${locale} step 3`);
+    await helpDialog.locator('details[data-accordion="faq"] > summary').click();
+    const faqLocalized = await helpDialog.locator('details[data-accordion="faq"]').innerText();
+    assert.ok(faqLocalized.includes(copy.rbWinGuideFaqPinTitle), `${locale} PIN FAQ`);
+    assert.ok(faqLocalized.includes(copy.rbWinGuideFaqAccountsTitle), `${locale} Accounts FAQ`);
+    await helpDialog.getByRole("button", { name: copy.rbWinGuideReturn, exact: true }).click();
     await addDialog.getByRole("button", { name: copy.rbCancel, exact: true }).click();
   }
 

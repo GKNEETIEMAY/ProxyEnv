@@ -1,5 +1,6 @@
-// Read-only PowerShell helper to inspect existing account, IPv4 candidates, and sshd status
-// on a target Windows computer without requiring elevation or mutating system state.
+// Read-only PowerShell helper to inspect existing account, IPv4 candidates,
+// active network profile, and sshd status on a target Windows computer without
+// requiring elevation or mutating system state.
 export const WINDOWS_CONNECTION_QUERY_COMMAND = [
   "$comp = $env:COMPUTERNAME",
   "$who = (& whoami).Trim()",
@@ -12,6 +13,9 @@ export const WINDOWS_CONNECTION_QUERY_COMMAND = [
   "$sshdErr = $null",
   "$sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue -ErrorVariable sshdErr",
   '$sshdText = if ($sshd) { "$($sshd.Status) (StartType: $($sshd.StartType))" } elseif ($sshdErr -and ($sshdErr[0].FullyQualifiedErrorId -like \'*NoServiceFoundForGivenName*\')) { \'NotFound (may be not installed)\' } else { \'Unconfirmed (check OpenSSH Server capability in Admin PowerShell)\' }',
+  "$profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)",
+  "$profileMap = @{}",
+  "foreach ($p in $profiles) { if ($p.InterfaceAlias) { $profileMap[$p.InterfaceAlias] = [string]$p.NetworkCategory } }",
   'Write-Host "ComputerName      : $comp"',
   'Write-Host "CurrentAccount    : $who (PowerShell process identity)"',
   'Write-Host "LocalUsername     : $user (Source: $source)"',
@@ -25,7 +29,8 @@ export const WINDOWS_CONNECTION_QUERY_COMMAND = [
   "} else {",
   "  Write-Host 'IPv4Candidates    : (choose the adapter reachable from your client PC; local IP != remotely reachable)'",
   "  foreach ($ip in $ips) {",
-  '    if ($sshUser) { Write-Host ("  - [{0}] IPv4: {1}  ->  SSH: {2}@{1}" -f $ip.InterfaceAlias, $ip.IPAddress, $sshUser) } else { Write-Host ("  - [{0}] IPv4: {1}" -f $ip.InterfaceAlias, $ip.IPAddress) }',
+  "    $cat = if ($profileMap.ContainsKey($ip.InterfaceAlias)) { $profileMap[$ip.InterfaceAlias] } else { 'Unknown' }",
+  '    if ($sshUser) { Write-Host ("  - [{0} | {1}] IPv4: {2}  ->  SSH: {3}@{2}" -f $ip.InterfaceAlias, $cat, $ip.IPAddress, $sshUser) } else { Write-Host ("  - [{0} | {1}] IPv4: {2}" -f $ip.InterfaceAlias, $cat, $ip.IPAddress) }',
   "  }",
   "}",
 ].join("\n");

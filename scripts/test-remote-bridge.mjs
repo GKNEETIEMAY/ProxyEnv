@@ -2052,29 +2052,51 @@ test("Windows connection info assistant keeps PowerShell query strictly read-onl
   const localeSource = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
   const localeCompiled = ts.transpileModule(localeSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
   const { remoteBridgeMessages } = await import(`data:text/javascript;base64,${Buffer.from(localeCompiled).toString("base64")}`);
-  assert.equal(remoteBridgeMessages["zh-CN"].rbWinConnHelpTrigger, "如何获取连接信息？");
+  assert.equal(remoteBridgeMessages["zh-CN"].rbWinConnHelpTrigger, "如何连接？");
+  assert.equal(remoteBridgeMessages["zh-CN"].rbWinConnHelpTitle, "连接 Windows 设备");
   const helpKeys = [
     "rbWinConnHelpTrigger",
     "rbWinConnHelpTitle",
     "rbWinConnHelpIntro",
-    "rbWinConnHelpWhereTitle",
-    "rbWinConnHelpWhereBody",
-    "rbWinConnHelpCommandTitle",
+    "rbWinGuideViewCommand",
+    "rbWinGuideHideCommand",
+    "rbWinGuideReturn",
+    "rbWinGuideStep1Title",
+    "rbWinGuideStep1Meta",
+    "rbWinGuideStep1Hint",
+    "rbWinGuideStep2Title",
+    "rbWinGuideStep2Meta",
+    "rbWinGuideStep2AdminNote",
+    "rbWinGuideStep2DiagTitle",
+    "rbWinGuideStep2DiagNote",
+    "rbWinGuideStep2FirewallTitle",
+    "rbWinGuideStep2FirewallHint",
+    "rbWinGuideClientIpLabel",
+    "rbWinGuideClientIpPlaceholder",
+    "rbWinGuideSshPortLabel",
+    "rbWinGuideClientIpRequired",
+    "rbWinGuideScopedAddTitle",
+    "rbWinGuideScopedAddNote",
+    "rbWinGuideScopedRemoveTitle",
+    "rbWinGuideAdvancedTitle",
+    "rbWinGuideAdvancedHint",
+    "rbWinGuidePrivateProfileTitle",
+    "rbWinGuidePrivateProfileNote",
+    "rbWinGuideStep3Title",
+    "rbWinGuideStep3Meta",
+    "rbWinGuideStep3Hint",
+    "rbWinGuideFaqTitle",
+    "rbWinGuideFaqPinTitle",
+    "rbWinGuideFaqPinBody",
+    "rbWinGuideFaqKeyTitle",
+    "rbWinGuideFaqKeyBody",
+    "rbWinGuideFaqAccountsTitle",
+    "rbWinGuideFaqAccountsBody",
+    "rbWinGuideFaqNetworkTitle",
+    "rbWinGuideFaqNetworkBody",
     "rbWinConnHelpCopyCommand",
     "rbWinConnHelpCopyError",
-    "rbWinConnHelpReadTitle",
-    "rbWinConnHelpStepUser",
-    "rbWinConnHelpStepIp",
-    "rbWinConnHelpStepSshd",
-    "rbWinConnHelpStepFill",
     "rbWinConnHelpExamplesLabel",
-    "rbWinConnHelpAuthTitle",
-    "rbWinConnHelpAuthPassword",
-    "rbWinConnHelpAuthPin",
-    "rbWinConnHelpAuthKey",
-    "rbWinConnHelpAuthMsa",
-    "rbWinConnHelpAuthDomain",
-    "rbWinConnHelpAuthPasswordless",
   ];
   for (const key of helpKeys) {
     const values = Object.values(remoteBridgeMessages).map((copy) => copy[key]);
@@ -2329,10 +2351,98 @@ test("C-R03: Windows SSH setup commands, privilege separation, copy isolation, a
   assert.equal(setup.WINDOWS_SSH_ADMIN_SETUP_SPECS.find(s => s.id === "enableAutoStart")?.mode, "optional");
 
   // Step D is read-only firewall & sshd listening diagnostics (no rule creation/disabling).
+  assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetConnectionProfile/);
+  assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-Service -Name sshd/);
   assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP'/);
   assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetFirewallPortFilter/);
   assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetFirewallAddressFilter/);
   assert.match(setup.WINDOWS_SSH_CHECK_FIREWALL_COMMAND, /Get-NetTCPConnection -State Listen/);
+
+  // D-F10 (T06): Public WLAN + Private-only OpenSSH-Server-In-TCP diagnoses profile mismatch,
+  // recommends keeping Public with minimal single-client-IP scoped rule (never Any/disable/auto-switch).
+  const mismatch = setup.diagnoseWindowsSshReadiness({
+    capabilityState: "Installed",
+    serviceStatus: "Running",
+    serviceStartType: "Manual",
+    listeningPorts: [22],
+    expectedSshPort: 22,
+    networkProfile: "Public",
+    firewallRules: [{
+      name: "OpenSSH-Server-In-TCP",
+      enabled: true,
+      direction: "Inbound",
+      action: "Allow",
+      profiles: ["Private"],
+      protocol: "TCP",
+      localPorts: [22],
+      remoteAddresses: ["Any"],
+    }],
+  });
+  assert.equal(mismatch.status, "firewallProfileMismatch");
+  assert.equal(mismatch.reinstallNeeded, false);
+  assert.equal(mismatch.keepPublicRecommended, true);
+  assert.equal(mismatch.neverChangeNetworkByDefault, true);
+  assert.equal(mismatch.neverDisableFirewall, true);
+  assert.equal(mismatch.neverModifyExistingRules, true);
+
+  // D-F10 (T07): Already installed but sshd stopped -> never recommends reinstall; custom port detected accurately.
+  const stopped = setup.diagnoseWindowsSshReadiness({
+    capabilityState: "Installed",
+    serviceStatus: "Stopped",
+    serviceStartType: "Manual",
+    listeningPorts: [],
+    expectedSshPort: 2222,
+    networkProfile: "Private",
+    firewallRules: [],
+  });
+  assert.equal(stopped.status, "installedStopped");
+  assert.equal(stopped.reinstallNeeded, false);
+  assert.equal(stopped.actualListeningPort, 2222);
+
+  const customPort = setup.diagnoseWindowsSshReadiness({
+    capabilityState: "Installed",
+    serviceStatus: "Running",
+    serviceStartType: "Manual",
+    listeningPorts: [2222],
+    expectedSshPort: 22,
+    networkProfile: "Private",
+    firewallRules: [{
+      name: "OpenSSH-Server-In-TCP",
+      enabled: true,
+      direction: "Inbound",
+      action: "Allow",
+      profiles: ["Private"],
+      protocol: "TCP",
+      localPorts: [22],
+      remoteAddresses: ["Any"],
+    }],
+  });
+  assert.equal(customPort.status, "customPortDetected");
+  assert.equal(customPort.reinstallNeeded, false);
+  assert.equal(customPort.actualListeningPort, 2222);
+
+  // D-F10 (T08): Unknown network / unreadable policy / third-party firewall -> uncertain, never auto-generates change.
+  for (const obs of [
+    { capabilityState: "Installed", serviceStatus: "Running", listeningPorts: [22], networkProfile: "Unknown", firewallRules: [] },
+    { capabilityState: "Installed", serviceStatus: "Running", listeningPorts: [22], networkProfile: "Public", firewallRules: [], policyReadable: false },
+    { capabilityState: "Installed", serviceStatus: "Running", listeningPorts: [22], networkProfile: "Public", firewallRules: [], thirdPartyFirewallDetected: true },
+  ]) {
+    const diag = setup.diagnoseWindowsSshReadiness(obs);
+    assert.equal(diag.status, "uncertain");
+    assert.equal(diag.canGenerateChangeCommand, false);
+  }
+
+  // Scoped firewall rule builder strictly requires confirmed single unicast IP and rejects wildcards/injection.
+  for (const invalidIp of ["", "Any", "*", "0.0.0.0", "127.0.0.1", "192.168.1.0/24", "::", "::1", "192.168.1.10; calc"]) {
+    assert.equal(setup.buildScopedFirewallRulePlan({ clientIp: invalidIp, sshPort: 22, networkProfile: "Public" }), null, `must reject ${invalidIp}`);
+  }
+  const scopedPlan = setup.buildScopedFirewallRulePlan({ clientIp: "192.0.2.42", sshPort: 2222, networkProfile: "Public" });
+  assert.ok(scopedPlan);
+  assert.equal(scopedPlan.manualOwnershipOnly, true);
+  assert.match(scopedPlan.ruleName, /^RouteSpan-OpenSSH-In-Public-2222-192-0-2-42$/);
+  assert.match(scopedPlan.addCommand, /-Profile Public -LocalPort 2222 -RemoteAddress '192\.0\.2\.42'/);
+  assert.doesNotMatch(scopedPlan.addCommand, /Any|0\.0\.0\.0|OpenSSH-Server-In-TCP|Disable-NetFirewall/i);
+  assert.match(scopedPlan.removeCommand, /^Remove-NetFirewallRule -Name 'RouteSpan-OpenSSH-In-Public-2222-192-0-2-42'/);
 
   // Step F is client-side manual connectivity verification.
   assert.match(setup.WINDOWS_SSH_MANUAL_VERIFY_COMMAND, /Test-NetConnection -ComputerName 192\.168\.1\.24 -Port 22/);
