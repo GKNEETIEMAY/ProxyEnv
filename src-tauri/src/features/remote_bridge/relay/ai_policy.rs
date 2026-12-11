@@ -72,7 +72,7 @@ fn path_contains_unsafe_segments(path_only: &str) -> bool {
         return true;
     }
     let lower = path_only.to_ascii_lowercase();
-    if lower.contains("..")
+    lower.contains("..")
         || lower.contains("//")
         || lower.contains('\\')
         || lower.contains("%2e")
@@ -80,10 +80,6 @@ fn path_contains_unsafe_segments(path_only: &str) -> bool {
         || lower.contains("%5c")
         || lower.contains("%00")
         || path_only.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return true;
-    }
-    false
 }
 
 fn is_forbidden_management_or_internal_path(path_only: &str) -> bool {
@@ -240,5 +236,44 @@ mod tests {
             validate_ai_http_request("GET", "/v1/models", &[], &none),
             Err("aiPathForbidden")
         );
+    }
+
+    #[test]
+    fn df_t01_ai_path_filter_blocks_all_unsafe_segments_and_control_bytes() {
+        let policy = AiRoutePolicy {
+            contract_id: CcContractId::V4_0_51,
+            tool_scope: AiToolScope::all(),
+        };
+        for unsafe_path in [
+            "v1/responses",
+            "//v1/responses",
+            "/v1//responses",
+            "/v1/../responses",
+            "/v1\\responses",
+            "/v1/%2e/responses",
+            "/v1/%2E%2E/responses",
+            "/v1/%2fresponses",
+            "/v1/%2Fresponses",
+            "/v1/%5cresponses",
+            "/v1/%5Cresponses",
+            "/v1/responses%00",
+            "/v1/responses\x01",
+            "/v1/responses\x1f",
+            "/v1/responses\x7f",
+        ] {
+            assert!(
+                path_contains_unsafe_segments(unsafe_path),
+                "expected unsafe: {unsafe_path:?}"
+            );
+            assert_eq!(
+                validate_ai_http_request("POST", unsafe_path, &[], &policy),
+                Err("aiPathForbidden"),
+                "expected forbidden: {unsafe_path:?}"
+            );
+        }
+        assert!(!path_contains_unsafe_segments("/v1/responses"));
+        assert!(!path_contains_unsafe_segments("/v1/messages"));
+        assert!(!path_contains_unsafe_segments("/v1/models"));
+        assert!(validate_ai_http_request("POST", "/v1/responses", &[], &policy).is_ok());
     }
 }
