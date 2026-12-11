@@ -35,7 +35,7 @@ pub enum ErrorCategory {
 impl ErrorCategory {
     pub fn from_code(code: &str) -> Self {
         match code {
-            "networkFailed" => Self::Network,
+            "networkFailed" | "sshConnectionRefused" | "sshHostUnreachable" => Self::Network,
             "sshTimeout" | "sshFailed" | "forwardDenied" | "sshConfigChanged" => Self::Ssh,
             "sshAuth"
             | "sshAuthRejected"

@@ -2101,10 +2101,26 @@ pub(super) fn classify_ssh_error(transcript: &str) -> String {
         "hostKeyChanged"
     } else if text.contains("host key") {
         "hostKey"
+    } else if text.contains("connection timed out")
+        || text.contains("operation timed out")
+        || text.contains("timed out")
+    {
+        "sshTimeout"
+    } else if text.contains("connection refused") {
+        "sshConnectionRefused"
+    } else if text.contains("could not resolve hostname")
+        || text.contains("name or service not known")
+        || text.contains("no such host")
+        || text.contains("no route to host")
+        || text.contains("network is unreachable")
+        || text.contains("host is unreachable")
+    {
+        "sshHostUnreachable"
     } else if text.contains("forward") {
         "forwardDenied"
     } else if text.contains("permission denied")
         || text.contains("authentication failed")
+        || text.contains("too many authentication failures")
         || text.contains("password")
     {
         "sshAuth"
@@ -2320,7 +2336,11 @@ impl VerifiedLinuxTarget {
                         cancelled.clone(),
                     ) {
                         if probed.platform == super::TargetPlatform::Windows {
-                            return Err("windowsBridgeUnavailable".into());
+                            return Err(
+                                super::target_os::windows_bridge::transport::classify_windows_post_login_block(
+                                    &target,
+                                ),
+                            );
                         }
                     }
                 }
@@ -2790,7 +2810,28 @@ mod tests {
             classify_ssh_error("remote port forwarding failed for listen port"),
             "forwardDenied"
         );
-        assert_eq!(classify_ssh_error("Connection refused"), "sshFailed");
+        assert_eq!(
+            classify_ssh_error("Connection refused"),
+            "sshConnectionRefused"
+        );
+        assert_eq!(
+            classify_ssh_error("ssh: connect to host 192.0.2.10 port 22: Connection timed out"),
+            "sshTimeout"
+        );
+        assert_eq!(
+            classify_ssh_error(
+                "ssh: Could not resolve hostname bad.invalid: No such host is known."
+            ),
+            "sshHostUnreachable"
+        );
+        assert_eq!(
+            classify_ssh_error("ssh: connect to host 192.0.2.10 port 22: No route to host"),
+            "sshHostUnreachable"
+        );
+        assert_eq!(
+            classify_ssh_error("kex_exchange_identification: banner error"),
+            "sshFailed"
+        );
     }
     #[cfg(windows)]
     #[test]

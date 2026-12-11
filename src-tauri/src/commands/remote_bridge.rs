@@ -64,6 +64,8 @@ fn command_error(
     let retryable = matches!(
         code.as_str(),
         "sshTimeout"
+            | "sshConnectionRefused"
+            | "sshHostUnreachable"
             | "sshFailed"
             | "forwardDenied"
             | "relayUnavailable"

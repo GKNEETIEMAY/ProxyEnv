@@ -1071,6 +1071,167 @@ const winGuideKo: WinGuideLabels = {
   rbWinGuideFaqNetworkTitle: "다중 어댑터, 사용자 지정 포트 및 공용 WLAN",
   rbWinGuideFaqNetworkBody: "첫 번째 IP를 무작정 고르지 말고 도달 가능한 어댑터를 선택하세요. 사용자 지정 포트는 SSH 포트 칸에 입력하고, 공용 네트워크는 단일 IP 규칙을 우선하세요.",
 };
+const diagEn = {
+  rbDiagStageTarget: "Target resolution",
+  rbDiagStageTcp: "Network & TCP reachability",
+  rbDiagStageHostTrust: "SSH host trust",
+  rbDiagStageAuth: "SSH authentication",
+  rbDiagStagePlatform: "Platform detection",
+  rbDiagStageOwnerAuth: "Owner authorization",
+  rbDiagStageSourcePolicy: "SSH source & policy",
+  rbDiagStageForwardVerify: "Reverse forward verification",
+  rbDiagStageCapability: "Capability readiness",
+  rbDiagSshLoginOkBadge: "Plain SSH login succeeded · Windows bridge blocked",
+  rbDiagDetailsToggle: "Redacted diagnostic details",
+  rbSshTimeoutError: "TCP connection to the SSH port timed out. Check target IP/adapter, sshd status, and Public/Private firewall rules (no server settings were changed).",
+  rbSshConnectionRefusedError: "TCP connection was refused by the target port. Confirm the SSH service (sshd) is running and listening on the configured SSH port.",
+  rbSshHostUnreachableError: "Could not resolve or reach the target host. Verify the hostname/IP, network route, and VPN/adapter reachability.",
+  rbSshMissingError: "The local OpenSSH client (ssh) could not be found. Install or restore the built-in Windows OpenSSH Client, then retry.",
+  rbSshConfigError: "The SSH configuration is missing, unsafe, or changed during setup. Review your SSH config and refresh the target list.",
+  rbSshAuthError: "SSH authentication failed. Check the account name, password (do not use Windows Hello PIN), or SSH key / ssh-agent configuration.",
+  rbWindowsAwaitingAuthError: "Plain SSH login succeeded and identified a Windows target, but this device is not yet owner-enrolled for RouteSpan Windows bridging.",
+  rbWindowsUnreviewedError: "This Windows host does not have a verified owner enrollment record. Complete owner authorization on the target device before enabling bridging.",
+  rbWindowsPolicyDeniedError: "The Windows owner authority rejected this bridge request because the target identity, port range, or sshd policy did not match the approved enrollment.",
+  rbWindowsAuthorityUnavailableError: "The target Windows owner authority service could not be reached. Ensure the owner-approved authority service is running on the target PC.",
+  rbWindowsAuthorityUnauthorizedError: "The target Windows owner authority rejected this client's cryptographic key. Re-verify the enrolled client key and trusted issuer.",
+  rbWindowsAuthorityReplayError: "The target Windows owner authority rejected a stale or replayed challenge. Retry the connection to issue a fresh challenge.",
+  rbWindowsAuthorityBusyError: "The target Windows owner authority is busy with another request. Wait a moment and retry.",
+  rbWindowsAuthorityProtocolError: "Protocol version mismatch between RouteSpan and the target Windows owner authority. Update both sides to matching versions.",
+  rbWindowsHistoryUnavailableError: "Local anti-rollback policy history could not be opened safely. Check local app data directory permissions before retrying.",
+  rbWindowsFrozenResourceError: "The isolated SSH profile could not be frozen safely in the private directory. Check local permissions and retry.",
+  rbWindowsTransportLostError: "The Windows SSH reverse-forward transport closed unexpectedly. Active tunnels were cut off; check target network and sshd status.",
+  rbWindowsContextChangedError: "The target Windows SSH configuration or session context changed during setup. Re-verify the target and retry.",
+  rbDiagNextTarget: "Check the host, user, port, and SSH config entry, then refresh the target list.",
+  rbDiagNextTcp: "Verify target IP, sshd service status, listening port, and single-IP firewall rule on Public networks.",
+  rbDiagNextHostKey: "Inspect the host fingerprint out-of-band; if the key changed unexpectedly, do not bypass verification.",
+  rbDiagNextAuth: "Verify account name (LocalUsername or DOMAIN\\user), account password (never PIN), or authorized SSH key.",
+  rbDiagNextPlatform: "Confirm whether the target runs Linux or an owner-enrolled Windows host.",
+  rbDiagNextOwnerAuth: "Plain SSH works separately. To enable RouteSpan Windows bridging, complete explicit device-owner enrollment and verify IdentityFile authentication.",
+  rbDiagNextSourcePolicy: "Confirm effective sshd policy (GatewayPorts=no) and trusted server-side SSH source context verification on the Windows host.",
+  rbDiagNextForward: "Verify remote loopback port availability and that the SSH reverse tunnel passes end-to-end verification.",
+  rbDiagNextCapability: "Check local proxy / CC Switch status and capability permissions before enabling this lane.",
+};
+type DiagLabels = { [K in keyof typeof diagEn]: string };
+const diagZh: DiagLabels = {
+  rbDiagStageTarget: "目标解析",
+  rbDiagStageTcp: "网络与 TCP 连通",
+  rbDiagStageHostTrust: "主机指纹信任",
+  rbDiagStageAuth: "SSH 身份认证",
+  rbDiagStagePlatform: "平台识别",
+  rbDiagStageOwnerAuth: "设备所有者授权",
+  rbDiagStageSourcePolicy: "来源取证与策略",
+  rbDiagStageForwardVerify: "反向转发与监听校验",
+  rbDiagStageCapability: "能力就绪",
+  rbDiagSshLoginOkBadge: "普通 SSH 登录已成功 · Windows 桥接当前阻断",
+  rbDiagDetailsToggle: "诊断详情（已脱敏）",
+  rbSshTimeoutError: "连接目标 SSH 端口超时。请核对目标网卡 IP、sshd 运行状态，以及公用（Public）网络下的入站防火墙规则（未修改服务器配置）。",
+  rbSshConnectionRefusedError: "目标端口拒绝了 TCP 连接。请确认目标设备的 OpenSSH 服务（sshd）已启动，并监听在所填 SSH 端口上。",
+  rbSshHostUnreachableError: "无法解析主机名或网络不可达。请检查主机地址、局域网/VPN 路由以及目标网卡是否互通。",
+  rbSshMissingError: "未找到本机 OpenSSH 客户端（ssh）。请安装或修复系统内置 OpenSSH 客户端后重试。",
+  rbSshConfigError: "SSH 配置缺失、存在不安全项或在连接过程中发生了变更。请检查 SSH 配置并刷新目标列表。",
+  rbSshAuthError: "SSH 身份认证失败。请检查用户名、账号密码（切勿输入 Windows Hello 开机 PIN 码）或 SSH 密钥配置。",
+  rbWindowsAwaitingAuthError: "普通 SSH 登录已成功且识别为 Windows 设备，但该设备尚未完成所有者登记授权，因此尚未启用 RouteSpan Windows 桥接。",
+  rbWindowsUnreviewedError: "该 Windows 主机缺少已核验的所有者登记记录。请先在目标设备由所有者显式授权并导入登记材料。",
+  rbWindowsPolicyDeniedError: "目标 Windows 权威组件拒绝了本次桥接请求：主机身份、端口范围或生效 sshd 策略与已批准登记不匹配。",
+  rbWindowsAuthorityUnavailableError: "无法连接目标 Windows 权威组件。请确认目标电脑上已启动由所有者批准的权威服务。",
+  rbWindowsAuthorityUnauthorizedError: "目标 Windows 权威组件拒绝了本机客户端密钥。请核对已登记的客户端公钥与受信任签发者。",
+  rbWindowsAuthorityReplayError: "目标 Windows 权威组件拒绝了过期或重放的挑战。请重试以重新发起握手。",
+  rbWindowsAuthorityBusyError: "目标 Windows 权威组件正在处理其他请求，请稍后重试。",
+  rbWindowsAuthorityProtocolError: "本机与目标 Windows 权威组件的协议版本不匹配，请将两端更新至一致版本。",
+  rbWindowsHistoryUnavailableError: "无法安全打开本机防回滚策略历史记录。请检查本机应用数据目录权限后重试。",
+  rbWindowsFrozenResourceError: "无法在私有保护目录中安全冻结本次 SSH 配置。请检查目录权限后重试。",
+  rbWindowsTransportLostError: "Windows SSH 反向转发通道意外中断，活动隧道已切断。请检查目标网络与 sshd 状态。",
+  rbWindowsContextChangedError: "连接过程中目标 Windows 的 SSH 配置或会话上下文发生了变化。请重新核验目标后再试。",
+  rbDiagNextTarget: "核对目标主机地址、用户名、SSH 端口及配置文件，刷新列表后重试。",
+  rbDiagNextTcp: "检查目标网卡 IP、sshd 服务状态、实际监听端口，以及 Public 网络下的单 IP 入站规则。",
+  rbDiagNextHostKey: "带外核对目标主机指纹；如指纹意外变更，请勿跳过校验。",
+  rbDiagNextAuth: "核对账号名（LocalUsername 或 DOMAIN\\用户名）、实际账号密码（非 PIN 码）或已授权公钥。",
+  rbDiagNextPlatform: "确认目标系统为受支持的 Linux 或已完成所有者登记的 Windows 主机。",
+  rbDiagNextOwnerAuth: "普通 SSH 可独立使用；如需开启 RouteSpan Windows 桥接，请完成设备所有者显式登记并配置受信任密钥文件（IdentityFile）。",
+  rbDiagNextSourcePolicy: "确认目标机生效 sshd 策略（GatewayPorts=no）以及服务端真实 SSH 来源上下文核验已就绪。",
+  rbDiagNextForward: "检查远端回环端口占用，确保反向隧道能通过端到端回执校验。",
+  rbDiagNextCapability: "检查本机代理或 CC Switch 运行状态及对应能力的授权范围。",
+};
+const diagJa: DiagLabels = {
+  rbDiagStageTarget: "接続先解析",
+  rbDiagStageTcp: "ネットワーク / TCP 疎通",
+  rbDiagStageHostTrust: "ホスト鍵の信頼確認",
+  rbDiagStageAuth: "SSH 認証",
+  rbDiagStagePlatform: "プラットフォーム判定",
+  rbDiagStageOwnerAuth: "所有者承認",
+  rbDiagStageSourcePolicy: "接続元検証とポリシー",
+  rbDiagStageForwardVerify: "転送・待受検証",
+  rbDiagStageCapability: "機能準備",
+  rbDiagSshLoginOkBadge: "通常の SSH ログインは成功 · Windows ブリッジはブロック中",
+  rbDiagDetailsToggle: "診断詳細（機密情報除去済み）",
+  rbSshTimeoutError: "SSH ポートへの TCP 接続がタイムアウトしました。接続先 IP、sshd 状態、パブリックネットワークのファイアウォール規則を確認してください。",
+  rbSshConnectionRefusedError: "接続先ポートで TCP 接続が拒否されました。sshd が起動し、指定ポートで待ち受けているか確認してください。",
+  rbSshHostUnreachableError: "ホスト名を解決できないかネットワークに到達できません。アドレスとネットワーク経路を確認してください。",
+  rbSshMissingError: "ローカルの OpenSSH クライアント（ssh）が見つかりません。Windows 標準の OpenSSH クライアントを確認してください。",
+  rbSshConfigError: "SSH 設定が見つからないか安全でない項目を含む、または処理中に変更されました。設定を確認して更新してください。",
+  rbSshAuthError: "SSH 認証に失敗しました。アカウント名、パスワード（Windows Hello PIN は不可）、または SSH 鍵を確認してください。",
+  rbWindowsAwaitingAuthError: "通常の SSH ログインは成功し Windows と判定されましたが、所有者登録が未完了のため RouteSpan Windows ブリッジはまだ有効化されていません。",
+  rbWindowsUnreviewedError: "この Windows ホストには検証済みの所有者登録がありません。接続先の所有者が明示的に登録を承認してください。",
+  rbWindowsPolicyDeniedError: "Windows 権限サービスがブリッジ要求を拒否しました。ホスト識別・ポート範囲・sshd ポリシーが登録内容と一致しません。",
+  rbWindowsAuthorityUnavailableError: "接続先の Windows 権限サービスに到達できません。所有者が承認した権限サービスが起動しているか確認してください。",
+  rbWindowsAuthorityUnauthorizedError: "接続先の Windows 権限サービスがこのクライアント鍵を拒否しました。登録済み公開鍵と発行者を確認してください。",
+  rbWindowsAuthorityReplayError: "接続先の Windows 権限サービスが期限切れまたは再送チャレンジを拒否しました。再試行してください。",
+  rbWindowsAuthorityBusyError: "接続先の Windows 権限サービスが別の要求を処理中です。しばらくしてから再試行してください。",
+  rbWindowsAuthorityProtocolError: "RouteSpan と Windows 権限サービスのプロトコル版が一致しません。双方を更新してください。",
+  rbWindowsHistoryUnavailableError: "ローカルのロールバック防止履歴を安全に開けませんでした。アプリデータフォルダーの権限を確認してください。",
+  rbWindowsFrozenResourceError: "保護ディレクトリで SSH プロファイルを安全に固定できませんでした。権限を確認して再試行してください。",
+  rbWindowsTransportLostError: "Windows SSH 逆方向転送が予期せず切断されました。ネットワークと sshd 状態を確認してください。",
+  rbWindowsContextChangedError: "接続中に Windows の SSH 設定またはセッション状態が変化しました。対象を再確認してください。",
+  rbDiagNextTarget: "ホスト名、ユーザー名、SSH ポート、設定ファイルを確認して一覧を更新してください。",
+  rbDiagNextTcp: "接続先 IP、sshd の稼働状態、待受ポート、パブリックネットワークの単一 IP 規則を確認してください。",
+  rbDiagNextHostKey: "ホスト鍵の指紋を別経路で確認し、予期しない変更がある場合は接続しないでください。",
+  rbDiagNextAuth: "ユーザー名（LocalUsername または DOMAIN\\user）、アカウントパスワード（PIN 不可）、公開鍵を確認してください。",
+  rbDiagNextPlatform: "対象が Linux または所有者登録済みの Windows ホストか確認してください。",
+  rbDiagNextOwnerAuth: "通常の SSH は独立して利用できます。Windows ブリッジには所有者の明示登録と IdentityFile 認証が必要です。",
+  rbDiagNextSourcePolicy: "対象機の sshd ポリシー（GatewayPorts=no）とサーバー側の接続元検証を確認してください。",
+  rbDiagNextForward: "リモート Loopback ポートの空き状況と端対端検証の通過を確認してください。",
+  rbDiagNextCapability: "ローカルプロキシ・CC Switch の状態と機能の承認範囲を確認してください。",
+};
+const diagKo: DiagLabels = {
+  rbDiagStageTarget: "대상 해석",
+  rbDiagStageTcp: "네트워크 및 TCP 연결",
+  rbDiagStageHostTrust: "호스트 지문 신뢰",
+  rbDiagStageAuth: "SSH 인증",
+  rbDiagStagePlatform: "플랫폼 식별",
+  rbDiagStageOwnerAuth: "소유자 승인",
+  rbDiagStageSourcePolicy: "출처 검증 및 정책",
+  rbDiagStageForwardVerify: "역방향 전달 검증",
+  rbDiagStageCapability: "기능 준비",
+  rbDiagSshLoginOkBadge: "일반 SSH 로그인 성공 · Windows 브리지 차단됨",
+  rbDiagDetailsToggle: "진단 세부 정보(민감 정보 제외)",
+  rbSshTimeoutError: "SSH 포트로의 TCP 연결이 시간 초과되었습니다. 대상 IP, sshd 상태 및 공용 네트워크 방화벽 규칙을 확인하세요.",
+  rbSshConnectionRefusedError: "대상 포트에서 TCP 연결이 거부되었습니다. sshd 서비스가 실행 중이며 지정한 SSH 포트에서 수신 대기 중인지 확인하세요.",
+  rbSshHostUnreachableError: "호스트 이름을 해석할 수 없거나 네트워크에 도달할 수 없습니다. 주소와 네트워크 경로를 확인하세요.",
+  rbSshMissingError: "로컬 OpenSSH 클라이언트(ssh)를 찾을 수 없습니다. Windows 기본 OpenSSH 클라이언트를 확인하세요.",
+  rbSshConfigError: "SSH 설정이 없거나 안전하지 않거나 연결 중 변경되었습니다. 설정을 확인하고 목록을 새로 고치세요.",
+  rbSshAuthError: "SSH 인증에 실패했습니다. 계정 이름, 비밀번호(Windows Hello PIN 불가) 또는 SSH 키 설정을 확인하세요.",
+  rbWindowsAwaitingAuthError: "일반 SSH 로그인은 성공했고 Windows 기기로 확인되었지만, 소유자 등록 승인이 완료되지 않아 RouteSpan Windows 브리지가 차단되어 있습니다.",
+  rbWindowsUnreviewedError: "이 Windows 호스트의 검증된 소유자 등록 기록이 없습니다. 대상 PC 소유자의 명시적 승인 후 등록 자료를 가져오세요.",
+  rbWindowsPolicyDeniedError: "Windows 권한 서비스가 브리지 요청을 거부했습니다. 호스트 신원, 포트 범위 또는 sshd 정책이 승인된 등록과 일치하지 않습니다.",
+  rbWindowsAuthorityUnavailableError: "대상 Windows 권한 서비스에 연결할 수 없습니다. 소유자가 승인한 권한 서비스가 실행 중인지 확인하세요.",
+  rbWindowsAuthorityUnauthorizedError: "대상 Windows 권한 서비스가 이 클라이언트 키를 거부했습니다. 등록된 공개 키와 신뢰 발행자를 확인하세요.",
+  rbWindowsAuthorityReplayError: "대상 Windows 권한 서비스가 만료되었거나 재전송된 챌린지를 거부했습니다. 다시 시도하세요.",
+  rbWindowsAuthorityBusyError: "대상 Windows 권한 서비스가 다른 요청을 처리 중입니다. 잠시 후 다시 시도하세요.",
+  rbWindowsAuthorityProtocolError: "RouteSpan와 대상 Windows 권한 서비스의 프로토콜 버전이 일치하지 않습니다. 양쪽 버전을 맞추세요.",
+  rbWindowsHistoryUnavailableError: "로컬 롤백 방지 정책 기록을 안전하게 열 수 없습니다. 앱 데이터 디렉터리 권한을 확인하세요.",
+  rbWindowsFrozenResourceError: "보호된 개인 디렉터리에서 SSH 프로필을 안전하게 고정하지 못했습니다. 권한을 확인하고 다시 시도하세요.",
+  rbWindowsTransportLostError: "Windows SSH 역방향 전달 채널이 예기치 않게 종료되었습니다. 대상 네트워크와 sshd 상태를 확인하세요.",
+  rbWindowsContextChangedError: "연결 도중 대상 Windows의 SSH 설정 또는 세션 컨텍스트가 변경되었습니다. 대상을 다시 확인하세요.",
+  rbDiagNextTarget: "호스트 주소, 사용자 이름, SSH 포트 및 설정 파일을 확인하고 목록을 새로 고치세요.",
+  rbDiagNextTcp: "대상 IP, sshd 상태, 수신 포트 및 공용 네트워크 단일 IP 방화벽 규칙을 확인하세요.",
+  rbDiagNextHostKey: "호스트 지문을 별도 경로로 확인하고 예기치 않게 변경된 경우 건너뛰지 마세요.",
+  rbDiagNextAuth: "계정 이름(LocalUsername 또는 DOMAIN\\사용자), 실제 비밀번호(PIN 불가) 또는 등록된 SSH 키를 확인하세요.",
+  rbDiagNextPlatform: "대상이 Linux 또는 소유자 등록된 Windows 호스트인지 확인하세요.",
+  rbDiagNextOwnerAuth: "일반 SSH는 별도로 작동합니다. Windows 브리지를 쓰려면 소유자 명시 등록과 IdentityFile 인증이 필요합니다.",
+  rbDiagNextSourcePolicy: "대상 PC의 유효 sshd 정책(GatewayPorts=no)과 서버 측 실제 SSH 출처 검증을 확인하세요.",
+  rbDiagNextForward: "원격 루프백 포트 가용성과 역방향 터널 종단 간 검증 영수증을 확인하세요.",
+  rbDiagNextCapability: "로컬 프록시 또는 CC Switch 상태와 기능 승인 범위를 확인하세요.",
+};
 const overviewEn = {
   rbTrayEnableCapability: "Enable {capability}?", rbTrayPauseCapability: "Pause {capability}?",
   rbTrayStateChanged: "The bridge state changed. Review the current connection before trying again.",
@@ -1372,6 +1533,7 @@ const en = {
   ...authEn,
   ...connectionEn,
   ...winGuideEn,
+  ...diagEn,
   rbCliOverlayMissing: "The remote CLI configuration has not been applied. Review the change and confirm the backup-protected write before copying a launch command.",
   rbCliOverlayReady: "The remote configuration was written and verified. Start the CLI with the command below.",
   rbVscodeOpen: "Open in VS Code", rbOpenSshConfig: "Open SSH configuration", rbRevealConfig: "Show configuration location", rbLaunchMobaxterm: "Launch MobaXterm", rbOpenVscodeSettings: "Open VS Code settings", rbLaunchManualTerminal: "Launch manual terminal", rbVscodeTargets: "Also reads remote.SSH.configFile from the default VS Code user settings (JSONC). Hosts from that file are marked VS Code. Custom profiles and portable settings are not scanned.", rbVscodeHint: "Connect VS Code Remote - SSH to this same host, then paste the proxy variables and CLI launch commands into its remote terminal. The bridge remains owned by RouteSpan. Terminal exports do not reconfigure an already-running VS Code Server or extension host.", rbVscodeError: "Could not open the reviewed SSH target in VS Code. Check that VS Code and Remote - SSH are installed, and select a host from the same SSH configuration used by VS Code.",
@@ -1442,6 +1604,7 @@ const zh: Labels = {
   ...authZh,
   ...connectionZh,
   ...winGuideZh,
+  ...diagZh,
   rbCliMissingError:"SSH 非交互会话中未找到 CLI。RouteSpan 已检查 SSH PATH，以及原生、npm、NVM、pnpm、Volta、Bun、asdf 和 mise 的常见用户级目录，且未加载 Shell 配置。",
   rbCliOverlayMissing:"远端 CLI 配置尚未应用。请先预览变更并确认执行受备份保护的写入，再复制启动命令。",
   rbCliOverlayReady:"远端配置已写入并完成读回验证，请使用下方命令启动 CLI。",
@@ -1498,6 +1661,7 @@ const ja: Labels = {
   ...authJa,
   ...connectionJa,
   ...winGuideJa,
+  ...diagJa,
   rbCliMissingError:"非対話 SSH セッションで CLI が見つかりません。RouteSpan は Shell 設定を読み込まず、SSH PATH と一般的なユーザー単位の native、npm、NVM、pnpm、Volta、Bun、asdf、mise の場所を確認しました。",
   rbCliOverlayMissing:"リモート CLI 設定はまだ適用されていません。変更を確認し、バックアップ保護された書き込みを承認してから起動コマンドをコピーしてください。",
   rbCliOverlayReady:"リモート設定を書き込み、読み取り検証を完了しました。下のコマンドで CLI を起動してください。",
@@ -1545,6 +1709,7 @@ const ko: Labels = {
   ...authKo,
   ...connectionKo,
   ...winGuideKo,
+  ...diagKo,
   rbCliMissingError:"비대화형 SSH 세션에서 CLI를 찾을 수 없습니다. RouteSpan는 셸 설정을 로드하지 않고 SSH PATH와 일반적인 사용자 수준 native, npm, NVM, pnpm, Volta, Bun, asdf 및 mise 위치를 확인했습니다.",
   rbCliOverlayMissing:"원격 CLI 설정이 아직 적용되지 않았습니다. 변경을 검토하고 백업으로 보호된 쓰기를 확인한 뒤 실행 명령을 복사하세요.",
   rbCliOverlayReady:"원격 설정을 기록하고 읽기 검증을 완료했습니다. 아래 명령으로 CLI를 시작하세요.",
@@ -1668,7 +1833,13 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (value === "identityFileUnsupported") return copy.rbConnectionIdentityUnsupported;
   if (value === "connectionLimitReached") return copy.rbConnectionLimitError;
   if (["localSkillUnsafe","localSkillChanged","localSkillMissing","skillConflict","skillBusy","skillVerifyFailed"].includes(value)) return copy.rbSkillError;
-  if (["sshConfigChanged","sshMissing","sshConfigMissing","sshConfigUnsafe","sshTimeout","hostKey","sshAuth","sshFailed","invalidTarget"].includes(value)) return copy.rbSshError;
+  if (value === "sshTimeout") return copy.rbSshTimeoutError;
+  if (value === "sshConnectionRefused") return copy.rbSshConnectionRefusedError;
+  if (value === "sshHostUnreachable") return copy.rbSshHostUnreachableError;
+  if (value === "sshMissing") return copy.rbSshMissingError;
+  if (["sshConfigChanged","sshConfigMissing","sshConfigUnsafe"].includes(value)) return copy.rbSshConfigError;
+  if (value === "sshAuth") return copy.rbSshAuthError;
+  if (["sshFailed","invalidTarget"].includes(value)) return copy.rbSshError;
   if (["forwardDenied","relayUnavailable"].includes(value)) return copy.rbForwardError;
   if (value === "relayCleanupPending") return copy.rbRelayCleanupPending;
   if (value === "relayCleanupFailed") return copy.rbRelayCleanupFailed;
@@ -1689,7 +1860,18 @@ export function bridgeError(code: unknown, copy: Labels): string {
   if (value === "windowsForwardPolicySourceUnverified") return copy.rbWindowsSourceUnverified;
   if (["windowsListenerAuditFailed", "windowsPolicyDrift", "windowsForwardPolicyDrift"].includes(value)) return copy.rbWindowsListenerAuditFailed;
   if (["windowsForwardReceiptFailed", "windowsForwardReceiptInvalid", "windowsForwardVerificationClosed"].includes(value)) return copy.rbWindowsForwardReceiptFailed;
-  if (["windowsAuthorityUnavailable", "windowsAuthorityUnauthorized", "windowsAuthorityReplay", "windowsAuthorityBusy", "windowsAuthorityProtocolMismatch", "windowsHistoryUnavailable", "windowsFrozenResourceFailed", "windowsTransportLost", "windowsForwardPolicyUnreviewed", "windowsForwardPolicyDenied", "windowsBridgeAwaitingAuthorization", "windowsBridgeContextChanged"].includes(value)) return copy.rbWindowsBridgeUnavailable;
+  if (value === "windowsBridgeAwaitingAuthorization") return copy.rbWindowsAwaitingAuthError;
+  if (value === "windowsForwardPolicyUnreviewed") return copy.rbWindowsUnreviewedError;
+  if (value === "windowsForwardPolicyDenied") return copy.rbWindowsPolicyDeniedError;
+  if (value === "windowsAuthorityUnavailable") return copy.rbWindowsAuthorityUnavailableError;
+  if (value === "windowsAuthorityUnauthorized") return copy.rbWindowsAuthorityUnauthorizedError;
+  if (value === "windowsAuthorityReplay") return copy.rbWindowsAuthorityReplayError;
+  if (value === "windowsAuthorityBusy") return copy.rbWindowsAuthorityBusyError;
+  if (value === "windowsAuthorityProtocolMismatch") return copy.rbWindowsAuthorityProtocolError;
+  if (value === "windowsHistoryUnavailable") return copy.rbWindowsHistoryUnavailableError;
+  if (value === "windowsFrozenResourceFailed") return copy.rbWindowsFrozenResourceError;
+  if (value === "windowsTransportLost") return copy.rbWindowsTransportLostError;
+  if (value === "windowsBridgeContextChanged") return copy.rbWindowsContextChangedError;
   if (["windowsCleanupIncomplete", "windowsManagedTerminalCleanupIncomplete"].includes(value)) return copy.rbPlatformCleanupIncomplete;
   if (value === "windowsSupervisionOwnershipRequired") return copy.rbWindowsTerminalSupervisionBlocked;
   if (["windowsTerminalShellUnsupported", "windowsWorkingDirInvalid", "windowsWorkingDirectoryInvalid", "windowsManagedTerminalBusy", "windowsManagedTerminalUnavailable", "windowsManagedTerminalReceiptInvalid", "windowsManagedTerminalExited", "windowsTerminalFailed", "windowsTerminalVerificationFailed"].includes(value)) return copy.rbWindowsTerminalFailed;

@@ -27,6 +27,7 @@ import { remoteReadiness } from "../readiness-presentation";
 import RemoteBridgeAdvancedView from "./RemoteBridgeAdvancedView.vue";
 import BridgeLaunchBar from "./BridgeLaunchBar.vue";
 import { ccServiceLabel, serverDirectCheckState, overviewServerDirectStatus, overviewToolChecking } from "../overview-presentation";
+import { diagnoseBridgeError } from "../error-diagnostics";
 import { sshTargetAddress as targetAddress, needsInteractiveSshAuth } from "../ssh-presentation";
 import { remoteToolAdapters, type RemoteToolAdapter, type RemoteToolId } from "../tool-adapters";
 import {
@@ -213,6 +214,7 @@ const canStartConnection = computed(() => !!selectedTarget.value?.available
   && (windowsApproved.value ? proxy.value && proxyAvailable.value && !cc.value : (proxy.value || cc.value) && (!proxy.value || proxyAvailable.value) && (!cc.value || ccUsable.value))
   && ccLocalPort.value >= 1024 && ccLocalPort.value <= 65535);
 const errorText = computed(() => error.value ? bridgeError(error.value, props.copy) : "");
+const errorDiagnosis = computed(() => error.value ? diagnoseBridgeError(error.value, props.copy) : null);
 const feedbackText = computed(() => feedback.value ? ({ copied: props.copy.rbCopied, tested: props.copy.rbTested, ports: props.copy.rbPortsGenerated, terminal: props.copy.rbTerminalLaunched, migrated: props.copy.rbMigrateProxySucceeded, aiMigrated: props.copy.rbMigrateAiSucceeded })[feedback.value] : "");
 useNotification(errorText, "error", "remote-operation");
 useNotification(() => feedback.value && feedback.value !== "ports" ? feedbackText.value : "", "success", "remote-feedback");
@@ -1029,6 +1031,18 @@ onBeforeUnmount(() => {
               </div>
               <p v-if="!selectedTarget.available" class="notice notice-warning">{{ copy.rbMobaUnsupported }}</p>
               <RemotePlatformStatus v-if="selectedPlatform === 'windows'" :copy="copy" :platform="selectedPlatform" :windows-bridge="windowsBridge" :cc-detection="props.ccDetection" />
+              <section v-if="errorDiagnosis && !errorDiagnosis.cancelled" class="remote-diag-card" role="alert">
+                <div class="remote-diag-badges">
+                  <span class="remote-diag-stage">{{ errorDiagnosis.stageLabel }}</span>
+                  <span v-if="errorDiagnosis.sshLoginSucceeded" class="remote-diag-ssh-ok">{{ copy.rbDiagSshLoginOkBadge }}</span>
+                </div>
+                <p class="remote-diag-message">{{ errorDiagnosis.message }}</p>
+                <p v-if="errorDiagnosis.suggestion" class="remote-diag-suggestion">{{ errorDiagnosis.suggestion }}</p>
+                <details class="remote-diag-details">
+                  <summary>{{ copy.rbDiagDetailsToggle }}</summary>
+                  <code>{{ errorDiagnosis.redactedDetail }}</code>
+                </details>
+              </section>
 
               <section v-if="!platformBlocked" class="remote-setup-panel">
                 <header><h2>{{ copy.rbCapabilitySelection }}</h2></header>
@@ -1473,6 +1487,15 @@ onBeforeUnmount(() => {
 .remote-auth-diagnostic dl > div { display:flex; align-items:center; justify-content:space-between; gap:20px; }
 .remote-auth-diagnostic dt { color:var(--muted); font-size:11px; }
 .remote-auth-diagnostic dd { margin:0; color:var(--text); font:600 11px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace; }
+.remote-diag-card { display:grid; gap:6px; margin-top:10px; padding:11px 13px; border:1px solid color-mix(in srgb,var(--danger) 30%,var(--line)); border-radius:11px; background:var(--surface-strong); }
+.remote-diag-badges { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.remote-diag-stage { display:inline-flex; padding:2px 8px; border-radius:999px; background:var(--danger-soft); color:var(--danger); font-size:10px; font-weight:680; }
+.remote-diag-ssh-ok { display:inline-flex; padding:2px 8px; border-radius:999px; background:var(--success-soft); color:var(--success); font-size:10px; font-weight:680; }
+.remote-diag-message { margin:0; color:var(--ink); font-size:11.5px; font-weight:600; line-height:1.5; overflow-wrap:anywhere; }
+.remote-diag-suggestion { margin:0; color:var(--muted); font-size:11px; line-height:1.5; overflow-wrap:anywhere; }
+.remote-diag-details { margin-top:2px; font-size:10.5px; color:var(--muted); }
+.remote-diag-details summary { cursor:pointer; color:var(--accent-strong); font-weight:620; }
+.remote-diag-details code { display:block; margin-top:4px; padding:5px 8px; border-radius:7px; background:var(--canvas); border:1px solid var(--line); color:var(--muted); font:10.5px/1.45 "Cascadia Mono",Consolas,monospace; overflow-wrap:anywhere; }
 @media (max-width:760px) {
   .remote-bridge-page.remote-setup-page { --ssh-row-height:60px; }
   /* Reserve two complete SSH rows, their gap, and the panel heading/padding. */

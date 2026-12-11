@@ -2611,3 +2611,79 @@ test("D-T41: AI upstream migration IPC, D13 error mappings across four locales, 
     }
   }
 });
+
+test("D-F08 (T09/T10): Phased SSH and Windows bridge diagnostics separate stages, post-login blocks, and redacted metadata across four locales", async () => {
+  const ts = await import("typescript");
+  const localeSource = readFileSync("src/shared/i18n/remote-bridge.ts", "utf8");
+  const diagSource = readFileSync("src/features/remote-bridge/error-diagnostics.ts", "utf8");
+  const localeJs = ts.transpileModule(localeSource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const localeUrl = `data:text/javascript;base64,${Buffer.from(localeJs).toString("base64")}`;
+  const diagPatched = diagSource.replace("../../shared/i18n/remote-bridge", localeUrl);
+  const diagJs = ts.transpileModule(diagPatched, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  const { remoteBridgeMessages, bridgeError } = await import(localeUrl);
+  const { diagnoseBridgeError } = await import(`data:text/javascript;base64,${Buffer.from(diagJs).toString("base64")}`);
+
+  for (const [locale, copy] of Object.entries(remoteBridgeMessages)) {
+    // T09: TCP timeout, connection refused, host unreachable, password/auth error, user cancel, and host key mismatch are strictly separated.
+    const timeoutDiag = diagnoseBridgeError({ code: "sshTimeout", phase: "connectionCheck" }, copy);
+    const refusedDiag = diagnoseBridgeError({ code: "sshConnectionRefused", phase: "connectionCheck" }, copy);
+    const unreachDiag = diagnoseBridgeError({ code: "sshHostUnreachable", phase: "connectionCheck" }, copy);
+    const authDiag = diagnoseBridgeError({ code: "sshAuthRejected", phase: "sshAuth" }, copy);
+    const cancelDiag = diagnoseBridgeError({ code: "operationCancelled", phase: "sshAuth" }, copy);
+    const hostChangedDiag = diagnoseBridgeError({ code: "hostKeyChanged", phase: "sshAuth" }, copy);
+
+    assert.equal(timeoutDiag.stage, "tcpConnect", locale);
+    assert.equal(refusedDiag.stage, "tcpConnect", locale);
+    assert.equal(unreachDiag.stage, "tcpConnect", locale);
+    assert.equal(authDiag.stage, "authentication", locale);
+    assert.equal(cancelDiag.cancelled, true, locale);
+    assert.equal(hostChangedDiag.stage, "hostTrust", locale);
+    assert.equal(timeoutDiag.sshLoginSucceeded, false, locale);
+    assert.equal(authDiag.sshLoginSucceeded, false, locale);
+    assert.equal(new Set([
+      timeoutDiag.message,
+      refusedDiag.message,
+      unreachDiag.message,
+      authDiag.message,
+      cancelDiag.message,
+      hostChangedDiag.message,
+    ]).size, 6, `${locale}: T09 error messages must all be distinct`);
+
+    // T10: Plain SSH login success on an unreviewed Windows host is distinctly separated from generic failure and un-collapsed across all 12 Windows codes.
+    const awaitingDiag = diagnoseBridgeError({ code: "windowsBridgeAwaitingAuthorization", phase: "connectionCheck" }, copy);
+    assert.equal(awaitingDiag.stage, "ownerAuthorization", locale);
+    assert.equal(awaitingDiag.sshLoginSucceeded, true, locale);
+    assert.notEqual(awaitingDiag.message, copy.rbWindowsBridgeUnavailable, locale);
+    assert.ok(awaitingDiag.suggestion.length > 0, locale);
+    assert.match(awaitingDiag.redactedDetail, /stage=ownerAuthorization · code=windowsBridgeAwaitingAuthorization · phase=connectionCheck/);
+
+    const winCodes = [
+      "windowsBridgeAwaitingAuthorization",
+      "windowsForwardPolicyUnreviewed",
+      "windowsForwardPolicyDenied",
+      "windowsForwardPolicyExpired",
+      "windowsForwardPolicyRevoked",
+      "windowsForwardPolicySourceUnverified",
+      "windowsAuthorityUnavailable",
+      "windowsAuthorityUnauthorized",
+      "windowsAuthorityReplay",
+      "windowsAuthorityBusy",
+      "windowsAuthorityProtocolMismatch",
+      "windowsHistoryUnavailable",
+      "windowsFrozenResourceFailed",
+      "windowsTransportLost",
+      "windowsBridgeContextChanged",
+      "windowsSupervisionOwnershipRequired",
+    ];
+    for (const code of winCodes) {
+      const msg = bridgeError(code, copy);
+      assert.notEqual(msg, copy.rbWindowsBridgeUnavailable, `${locale} ${code} must not collapse to rbWindowsBridgeUnavailable`);
+      assert.notEqual(msg, copy.rbFailed, `${locale} ${code} must not fall back to generic error`);
+    }
+
+    // Secret-like or malformed error strings must never leak into redactedDetail.
+    const leakyDiag = diagnoseBridgeError("sshpass: super-secret-token-12345@192.0.2.99", copy);
+    assert.equal(leakyDiag.code, "unknown", locale);
+    assert.doesNotMatch(leakyDiag.redactedDetail, /super-secret|192\.0\.2\.99/);
+  }
+});

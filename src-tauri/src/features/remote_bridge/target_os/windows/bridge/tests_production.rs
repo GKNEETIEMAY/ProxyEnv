@@ -4003,3 +4003,72 @@ fn d_t38_windows_managed_terminal_remains_blocked_without_trusted_supervision() 
     );
     server.stop();
 }
+
+#[test]
+fn df_t10_windows_post_login_block_distinguishes_unreviewed_expired_and_auth_boundary() {
+    use super::transport::classify_windows_post_login_block_at;
+
+    let root = TempDirGuard::new("df-t10-post-login-block");
+    let data_root = root.path().join("data");
+    let ssh_dir = root.path().join("ssh");
+    fs::create_dir_all(&ssh_dir).expect("mkdir ssh");
+
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let (bound_with_key, _effective, _kh) =
+        make_bound_target_with_real_ssh_g(&ssh_dir, "192.0.2.50", "alice", 22, &blob, "");
+    let now = unix_now();
+
+    // 1. Unreviewed Windows target after plain SSH login succeeds -> awaiting owner authorization
+    assert_eq!(
+        classify_windows_post_login_block_at(&data_root, &bound_with_key, now),
+        "windowsBridgeAwaitingAuthorization"
+    );
+
+    // 2. Expired enrollment -> explicit expired error
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
+    let (client_pub, _client_key) = init_test_client_key(&data_root);
+    let expired_payload = make_enrollment_payload_with_client(
+        "rev-df-t10-expired",
+        "192.0.2.50",
+        "alice",
+        22,
+        &blob,
+        sha,
+        client_pub,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+        now - 120,
+        now - 10,
+    );
+    let expired_bundle = engine.enroll(expired_payload).expect("enroll expired");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &expired_bundle, "expired.json");
+    assert_eq!(
+        classify_windows_post_login_block_at(&data_root, &bound_with_key, now),
+        "windowsForwardPolicyExpired"
+    );
+
+    // 3. Approved enrollment without IdentityFile -> explicit auth boundary (password != production key)
+    let data_root_active = root.path().join("data-active");
+    let (client_pub2, _client_key2) = init_test_client_key(&data_root_active);
+    let active_payload = make_enrollment_payload_with_client(
+        "rev-df-t10-active",
+        "192.0.2.50",
+        "alice",
+        22,
+        &blob,
+        sha,
+        client_pub2,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+        now - 10,
+        now + 3600,
+    );
+    let active_bundle = engine.enroll(active_payload).expect("enroll active");
+    write_trusted_enrollment_fixture(&data_root_active, &pub_key, &active_bundle, "active.json");
+    let config_no_key =
+        "hostname 192.0.2.50\nuser alice\nport 22\ncheckhostip no\nproxyjump none\nproxycommand none\nknownhostscommand none\n";
+    let bound_without_key = BoundTarget::fixture("win-password-only", config_no_key).unwrap();
+    assert_eq!(
+        classify_windows_post_login_block_at(&data_root_active, &bound_without_key, now),
+        "windowsAuthUnsupported"
+    );
+}

@@ -59,6 +59,18 @@ impl PolicyStorage {
         Self::directory(path, false)
     }
 
+    pub(in super::super) fn is_review_revoked(&self, review: &super::policy::ReviewScope) -> bool {
+        let Ok(_lock) = self.lock(false) else {
+            return false;
+        };
+        self.load().is_ok_and(|snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| &entry.key.review == review && entry.decision.revoked)
+        })
+    }
+
     fn directory(path: &Path, create: bool) -> HistoryResult<Self> {
         let directory = PrivateDirectory::new(path, create, GENERIC_READ.0)
             .map_err(|error| history_io("open directory", error))?;

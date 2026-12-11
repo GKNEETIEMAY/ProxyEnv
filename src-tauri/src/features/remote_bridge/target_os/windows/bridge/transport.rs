@@ -777,6 +777,52 @@ pub(in crate::features::remote_bridge) fn inspect_target_windows_view(
     project_enrollment_windows_view(approval)
 }
 
+/// Classifies why a Windows target whose plain SSH login already succeeded
+/// cannot enter the Linux bridge path. Preserves the exact post-login reason
+/// (unreviewed enrollment vs expired vs revoked vs missing IdentityFile)
+/// instead of collapsing everything into generic `windowsBridgeUnavailable`
+/// (D-F08 / T10).
+pub(in crate::features::remote_bridge) fn classify_windows_post_login_block(
+    target: &BoundTarget,
+) -> String {
+    let Ok(root) = production_data_root() else {
+        return "windowsBridgeAwaitingAuthorization".into();
+    };
+    classify_windows_post_login_block_at(&root, target, unix_now())
+}
+
+pub(super) fn classify_windows_post_login_block_at(
+    root: &Path,
+    target: &BoundTarget,
+    now: u64,
+) -> String {
+    let store = EnrollmentStore::open_at(root.to_path_buf());
+    let (host, account, port) = target.endpoint_identity();
+    match store.inspect_endpoint_approval(host, account, port, now) {
+        EnrollmentLookup::Unreviewed => "windowsBridgeAwaitingAuthorization".into(),
+        EnrollmentLookup::Expired => "windowsForwardPolicyExpired".into(),
+        EnrollmentLookup::Approved => {
+            if let Ok(Some(enrolled)) = store.find_for_endpoint(host, account, port, now) {
+                let history_dir = production_history_dir(root);
+                if let Ok(storage) = PolicyStorage::open(&history_dir) {
+                    if storage.is_review_revoked(&enrolled.review_scope()) {
+                        return "windowsForwardPolicyRevoked".into();
+                    }
+                }
+            }
+            let has_identity = target
+                .public_target()
+                .identity_file
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty());
+            if !has_identity {
+                return "windowsAuthUnsupported".into();
+            }
+            "windowsBridgeUnavailable".into()
+        }
+    }
+}
+
 pub(super) fn project_enrollment_windows_view(approval: EnrollmentLookup) -> WindowsBridgeView {
     let (transport, terminal, approval_state) = match approval {
         EnrollmentLookup::Approved => (
