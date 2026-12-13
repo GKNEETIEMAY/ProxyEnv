@@ -362,10 +362,11 @@ export function useRemoteBridge() {
         const windowsApprovedLive = next.targetPlatform === "windows"
           && next.windowsBridge?.approvalState === "approved"
           && next.windowsBridge?.transport === "connected";
+        const windowsAiPrepared = windowsApprovedLive && next.windowsBridge?.ai === "prepared";
         summary.value = next.targetPlatform === "windows" && !windowsApprovedLive
           ? { ...next, status: "unavailable", proxy: null, cc: null, proxyStatus: null, ccStatus: null,
               codexConfigured: false, claudeConfigured: false, tools: [] }
-          : next.targetPlatform === "windows"
+          : next.targetPlatform === "windows" && !windowsAiPrepared
             ? { ...next, cc: null, ccStatus: null, codexConfigured: false, claudeConfigured: false, tools: [] }
             : next;
       }

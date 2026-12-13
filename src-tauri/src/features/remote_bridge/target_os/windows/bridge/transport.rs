@@ -51,8 +51,8 @@ use crate::features::{
     proxy::{active, plan as proxy_plan, ProxyEndpoint},
     remote_bridge::{
         authenticated_relay::{
-            AuthenticatedRelay, RelayClose, RelayGateState, RelayRevoker, RouteBinding,
-            RouteMigrationHandle,
+            AiRouteMetadata, AuthenticatedRelay, RelayClose, RelayGateState, RelayRevoker,
+            RouteBinding, RouteMigrationHandle,
         },
         route_state::AuthorizationCutoff,
         ssh::{self, BoundTarget, HandshakePurpose},
@@ -60,6 +60,7 @@ use crate::features::{
             windows::WindowsTargetProbe, WindowsAiState, WindowsApprovalState, WindowsBridgeView,
             WindowsTerminalState, WindowsTransportState,
         },
+        tool_adapter::VerifiedRemoteAiEndpoint,
         BridgeResult,
     },
 };
@@ -293,7 +294,7 @@ impl StagedWindowsSession {
             remote_port: self.verified_endpoint.remote_port(),
         };
         let deadline_controller = WindowsDeadlineController::start(
-            cutoff,
+            Arc::clone(&cutoff),
             revoker.clone(),
             Arc::clone(&lifecycle),
             self.lease,
@@ -311,6 +312,7 @@ impl StagedWindowsSession {
             client_auth_key: self.client_auth_key,
             history_dir: self.history_dir,
             lifecycle,
+            cutoff,
             frozen: Some(self.frozen),
             ssh_process: Some(self.ssh_process),
             relay: Some(self.relay),
@@ -321,6 +323,7 @@ impl StagedWindowsSession {
             bound_proxy_client_identity: self.bound_proxy_client_identity,
             supported_shells: self.supported_shells,
             terminal: RemoteTerminalSlot::new_unavailable(),
+            ai_lane: None,
             transport_state: WindowsTransportState::Connected,
             deadline_controller,
             last_shutdown: None,
@@ -336,8 +339,42 @@ impl StagedWindowsSession {
     }
 }
 
+/// Independent Windows AI lane owned directly inside `WindowsSessionOwner`
+/// (D-F07 + D-F09): reuses `AuthenticatedRelay` (`RelayMode::AiHttp`), shares
+/// the session's lock-free `AuthorizationCutoff`, keeps `VerifiedRemoteAiEndpoint`
+/// compile-time isolated from local relay ports, and hot-plugs independently
+/// without tearing down the Windows network lane.
+pub(in crate::features::remote_bridge) struct WindowsAiLane {
+    relay: AuthenticatedRelay,
+    remote_endpoint: VerifiedRemoteAiEndpoint,
+    install_identity: Option<String>,
+    state: WindowsAiState,
+}
+
+impl WindowsAiLane {
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn local_ingress_port(&self) -> u16 {
+        self.relay.port()
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn remote_port(&self) -> u16 {
+        self.remote_endpoint.remote_port()
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn token(&self) -> zeroize::Zeroizing<String> {
+        self.relay.token()
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn route_generation(&self) -> u64 {
+        self.relay.route_generation()
+    }
+}
+
 /// Single authoritative owner for an active Windows production bridge session
-/// inside `remote_bridge::Store` (C09 + C10).
+/// inside `remote_bridge::Store` (C09 + C10 + D-F07 + D-F09).
 pub(in crate::features::remote_bridge) struct WindowsSessionOwner {
     target_id: String,
     target_fingerprint: String,
@@ -346,6 +383,7 @@ pub(in crate::features::remote_bridge) struct WindowsSessionOwner {
     client_auth_key: Arc<Ed25519KeyPair>,
     history_dir: PathBuf,
     lifecycle: Arc<Mutex<OwnedPolicyLifecycle>>,
+    cutoff: Arc<AuthorizationCutoff>,
     frozen: Option<FrozenResources>,
     ssh_process: Option<OwnedProcess>,
     relay: Option<AuthenticatedRelay>,
@@ -356,6 +394,7 @@ pub(in crate::features::remote_bridge) struct WindowsSessionOwner {
     bound_proxy_client_identity: Option<String>,
     supported_shells: Vec<RemoteWindowsShell>,
     terminal: RemoteTerminalSlot,
+    ai_lane: Option<WindowsAiLane>,
     transport_state: WindowsTransportState,
     deadline_controller: WindowsDeadlineController,
     last_shutdown: Option<WindowsShutdownReport>,
@@ -580,8 +619,15 @@ impl WindowsSessionOwner {
             } else {
                 WindowsTerminalState::Unavailable
             },
-            // Windows AI production wiring belongs strictly to Work Package D.
-            ai: WindowsAiState::Unavailable,
+            ai: if !self.enrolled.allows_ai() {
+                WindowsAiState::Unavailable
+            } else if !self.deadline_controller.is_allowed_now() || self.revoker.is_revoked() {
+                WindowsAiState::Invalidated
+            } else if let Some(lane) = self.ai_lane.as_ref() {
+                lane.state
+            } else {
+                WindowsAiState::NotEnabled
+            },
             approval_state: Some(approval_state),
             remote_port: self.remote_port(),
             // Static shell enumeration never implies managed terminal availability (C-R04).
@@ -599,6 +645,140 @@ impl WindowsSessionOwner {
                 })
                 .flatten(),
         }
+    }
+
+    /// Enables the independent Windows AI lane (D-F07 / D-F09 / T16).
+    /// Requires explicit owner enrollment containing `"ai"` capability and
+    /// attaches the shared lock-free `AuthorizationCutoff`.
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn enable_ai_lane(
+        &mut self,
+        remote_ai_port: u16,
+        local_cc_upstream: ProxyEndpoint,
+        metadata: AiRouteMetadata,
+    ) -> BridgeResult<VerifiedRemoteAiEndpoint> {
+        if !self.enrolled.allows_ai() {
+            return Err("windowsAiUnsupported".into());
+        }
+        self.ensure_migration_authorized()?;
+        self.enrolled.check_port(remote_ai_port)?;
+        if Some(remote_ai_port) == self.remote_port() {
+            return Err("portInUse".into());
+        }
+        if !local_cc_upstream
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err("ccNonLoopbackUnsupported".into());
+        }
+        let verified_remote = VerifiedRemoteAiEndpoint::new(remote_ai_port)?;
+        let install_identity = metadata.install_identity.clone();
+        let relay = AuthenticatedRelay::start_ai_with_metadata(local_cc_upstream, metadata)?;
+        relay.attach_observed_authorization_cutoff(Arc::clone(&self.cutoff))?;
+        self.ai_lane = Some(WindowsAiLane {
+            relay,
+            remote_endpoint: verified_remote,
+            install_identity,
+            state: WindowsAiState::Prepared,
+        });
+        Ok(verified_remote)
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn ai_lane(&self) -> Option<&WindowsAiLane> {
+        self.ai_lane.as_ref()
+    }
+
+    /// Independently pauses or resumes the Windows AI lane without touching
+    /// the network forwarding lane or device session (D-F09 / T16).
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn set_ai_lane_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> BridgeResult<()> {
+        if !self.enrolled.allows_ai() {
+            return Err("windowsAiUnsupported".into());
+        }
+        let lane = self.ai_lane.as_mut().ok_or("ccUnavailable")?;
+        let allowed = enabled && self.deadline_controller.is_allowed_now();
+        lane.relay.set_enabled(allowed);
+        lane.state = if allowed {
+            WindowsAiState::Prepared
+        } else {
+            WindowsAiState::NotEnabled
+        };
+        Ok(())
+    }
+
+    /// Independently tears down ONLY the Windows AI lane while leaving the
+    /// network forwarding lane running uninterrupted (D-F09 / T16).
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn disable_ai_lane(
+        &mut self,
+        deadline: Instant,
+    ) -> BridgeResult<()> {
+        if let Some(mut lane) = self.ai_lane.take() {
+            lane.relay.revoke();
+            let report = lane.relay.close_until(deadline);
+            if !report.complete() {
+                lane.state = WindowsAiState::CleanupIncomplete;
+                self.ai_lane = Some(lane);
+                return Err("relayCleanupFailed".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Migrates ONLY the Windows AI lane to a new verified local CC Switch
+    /// port/instance while keeping the fixed remote loopback entry and healthy
+    /// network lane uninterrupted (D-F07 / D-F09 / T17).
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn migrate_ai_lane_upstream(
+        &mut self,
+        next_upstream: ProxyEndpoint,
+        next_metadata: AiRouteMetadata,
+        allow_instance_switch: bool,
+        deadline: Instant,
+    ) -> BridgeResult<RouteBinding> {
+        if !self.enrolled.allows_ai() {
+            return Err("windowsAiUnsupported".into());
+        }
+        self.ensure_migration_authorized()?;
+        if !next_upstream
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err("ccNonLoopbackUnsupported".into());
+        }
+        if next_metadata
+            .install_identity
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err("ccUntrustedProcess".into());
+        }
+        let lane = self.ai_lane.as_mut().ok_or("ccUnavailable")?;
+        if !allow_instance_switch && lane.install_identity != next_metadata.install_identity {
+            return Err("ccInstanceSwitchRequired".into());
+        }
+        let handle = lane.relay.migration_handle();
+        let drain = handle.begin_route_migration(deadline)?;
+        if !drain.complete() {
+            handle.abort_route_migration_and_pause();
+            lane.state = WindowsAiState::CleanupIncomplete;
+            return Err("relayCleanupPending".into());
+        }
+        let next_install = next_metadata.install_identity.clone();
+        let binding = lane.relay.commit_ai_route_migration(
+            drain.staged_generation,
+            next_upstream,
+            next_metadata,
+        )?;
+        lane.install_identity = next_install;
+        lane.state = WindowsAiState::Prepared;
+        Ok(binding)
     }
 
     /// Production Windows managed terminal launch (C-R04).
@@ -662,8 +842,15 @@ impl WindowsSessionOwner {
             lc.stop();
         }
 
-        // Step 2: Confirm local relay gate revoked & active connections aborted.
+        // Step 2: Confirm local relay gate revoked & active connections aborted (including optional AI lane).
         self.revoker.revoke();
+        let ai_lane_cleanup_ok = if let Some(mut lane) = self.ai_lane.take() {
+            lane.relay.revoke();
+            let report = lane.relay.close_until(deadline);
+            report.complete()
+        } else {
+            true
+        };
 
         // Step 3: Stop remote managed terminal first (independent of network lane).
         let mut authority = AuthorityClient::new_authenticated(
@@ -714,6 +901,7 @@ impl WindowsSessionOwner {
                 .any(|p| p.error.kind() == std::io::ErrorKind::TimedOut);
         let all_clean = process_drained
             && terminal_ok
+            && ai_lane_cleanup_ok
             && pending_files.is_empty()
             && leftover_relay.is_none()
             && !timed_out;

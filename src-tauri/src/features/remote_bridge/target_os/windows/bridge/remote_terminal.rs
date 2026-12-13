@@ -118,7 +118,6 @@ impl RemoteWindowsShell {
 
 /// Exact child-scoped proxy environment mapping derived from a
 /// `VerifiedRemoteEndpoint` (mirrors `ProcessEnvironment::prepare` rules).
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RemoteProxyEnvPlan {
     pub http_proxy: Option<String>,
@@ -127,7 +126,6 @@ pub(super) struct RemoteProxyEnvPlan {
     pub required_no_proxy: [&'static str; 3],
 }
 
-#[cfg(test)]
 impl RemoteProxyEnvPlan {
     pub(super) fn from_verified(endpoint: &VerifiedRemoteEndpoint) -> Self {
         let authority = format!("127.0.0.1:{}", endpoint.remote_port);
@@ -147,6 +145,45 @@ impl RemoteProxyEnvPlan {
             all_proxy: all,
             required_no_proxy: ["localhost", "127.0.0.1", "::1"],
         }
+    }
+}
+
+/// Process-scoped proxy commands for a user's manual Windows SSH terminal,
+/// derived strictly from a `VerifiedRemoteEndpoint` (D-F06 / T15).
+/// Never uses `setx`, registry writes, WinHTTP, system proxy, or local relay ports.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::features::remote_bridge) struct WindowsSessionProxyEnvCommands {
+    pub remote_port: u16,
+    pub powershell: String,
+    pub cmd: String,
+}
+
+#[allow(dead_code)]
+pub(in crate::features::remote_bridge) fn session_proxy_env_commands(
+    endpoint: &VerifiedRemoteEndpoint,
+) -> WindowsSessionProxyEnvCommands {
+    let plan = RemoteProxyEnvPlan::from_verified(endpoint);
+    let no_proxy = plan.required_no_proxy.join(",");
+    let mut ps = Vec::new();
+    let mut cmd = Vec::new();
+    if let Some(http) = &plan.http_proxy {
+        ps.push(format!("$env:HTTP_PROXY='{http}'"));
+        ps.push(format!("$env:HTTPS_PROXY='{http}'"));
+        cmd.push(format!("set \"HTTP_PROXY={http}\""));
+        cmd.push(format!("set \"HTTPS_PROXY={http}\""));
+    }
+    if let Some(all) = &plan.all_proxy {
+        ps.push(format!("$env:ALL_PROXY='{all}'"));
+        cmd.push(format!("set \"ALL_PROXY={all}\""));
+    }
+    ps.push(format!("$env:NO_PROXY='{no_proxy}'"));
+    cmd.push(format!("set \"NO_PROXY={no_proxy}\""));
+    WindowsSessionProxyEnvCommands {
+        remote_port: endpoint.remote_port(),
+        powershell: ps.join("; "),
+        cmd: cmd.join(" && "),
     }
 }
 

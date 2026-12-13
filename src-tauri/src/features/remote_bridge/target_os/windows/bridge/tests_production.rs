@@ -4373,3 +4373,437 @@ fn df_t13_windows_authorized_keys_helper_preserves_existing_keys_and_strict_iden
     assert!(remove_managed_authorized_key_cas(&auth_keys, &canonical, &checksum).unwrap());
     assert_eq!(fs::read_to_string(&auth_keys).unwrap(), existing);
 }
+
+fn spawn_local_ai_http_fixture(
+    tag: &'static str,
+) -> (ProxyEndpoint, Arc<AtomicUsize>, Arc<AtomicBool>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind local AI fixture");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let h = Arc::clone(&hits);
+    let s = Arc::clone(&stop);
+    thread::spawn(move || {
+        while !s.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = format!("{{\"ok\":true,\"upstream\":\"{tag}\"}}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (
+        ProxyEndpoint {
+            host: "127.0.0.1".to_owned(),
+            port,
+            protocol: ProxyProtocol::Http,
+        },
+        hits,
+        stop,
+    )
+}
+
+fn establish_test_windows_session_with_caps(
+    root: &TempDirGuard,
+    review_id: &str,
+    capabilities: Vec<String>,
+    protocol: ProxyProtocol,
+) -> (
+    super::transport::WindowsSessionOwner,
+    Arc<AuthorityEngine>,
+    AuthorityServer,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+) {
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let ssh_dir = root.path().join(format!("ssh-{review_id}"));
+    fs::create_dir_all(&ssh_dir).unwrap();
+    let (bound, effective, _kh) =
+        make_bound_target_with_real_ssh_g(&ssh_dir, "192.0.2.77", "alice", 22, &blob, "");
+    let key_path = ssh_dir.join("id_ed25519");
+
+    let ingress_holder = Arc::new(std::sync::Mutex::new(0u16));
+    let ingress_for_receipt = Arc::clone(&ingress_holder);
+    let (engine_raw, pub_key) =
+        AuthorityEngine::init_new(root.path().join(format!("auth-{review_id}")))
+            .expect("init authority");
+    let engine = Arc::new(engine_raw.with_test_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |_port, payload| {
+            let ingress = *ingress_for_receipt.lock().unwrap();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress))
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            stream
+                .write_all(payload)
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            Ok(())
+        })),
+        Some(Arc::new(|_enrollment, _gen, _ctx| Ok(()))),
+    ));
+    let server = AuthorityServer::start(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+
+    let data_root = root.path().join(format!("data-{review_id}"));
+    let (client_pub, _) = init_test_client_key(&data_root);
+    let now = unix_now();
+    let mut payload = make_enrollment_payload_with_client(
+        review_id,
+        "192.0.2.77",
+        "alice",
+        22,
+        &blob,
+        sha,
+        client_pub,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    payload.capabilities = capabilities;
+    let bundle = engine.enroll(payload).expect("enroll");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "enrolled.json");
+
+    let (upstream, upstream_hits, upstream_stop) = spawn_local_upstream_proxy(protocol);
+    let proxy_ctx = make_active_proxy_context(&upstream, 11, "client-identity-df");
+    let ingress_for_spawn = Arc::clone(&ingress_holder);
+    let staged = establish_windows_network_bridge_at(
+        &data_root,
+        &bound,
+        &effective,
+        1,
+        18520,
+        11,
+        &proxy_ctx,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        move |args, _deadline, _cancel| {
+            let spec = &args[5];
+            let ingress_port: u16 = spec.rsplit(':').next().unwrap().parse().unwrap();
+            *ingress_for_spawn.lock().unwrap() = ingress_port;
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("192.0.2.77", &fp, &key_path),
+            })
+        },
+    )
+    .expect("establish staged windows session");
+
+    let owner = staged.activate().expect("activate session");
+    (owner, engine, server, upstream_hits, upstream_stop)
+}
+
+#[test]
+fn df_t14_and_t15_windows_network_wiring_mixed_traffic_revocation_and_honest_terminal_block() {
+    use super::remote_terminal::{
+        session_proxy_env_commands, WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE,
+    };
+
+    // T15 hard invariant: managed terminal gate MUST remain false until target-user PTY supervision exists.
+    const {
+        assert!(!WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE);
+    }
+
+    let root = TempDirGuard::new("df-t14-t15");
+    let (mut owner, _engine, mut server, hits, stop) = establish_test_windows_session_with_caps(
+        &root,
+        "rev-df-t14",
+        vec!["network".to_owned()],
+        ProxyProtocol::Mixed,
+    );
+
+    // T15: Attempting managed terminal launch fails closed WITHOUT disrupting active network lane!
+    assert_eq!(
+        owner
+            .launch_managed_terminal(RemoteWindowsShell::WindowsPowerShell51, None)
+            .unwrap_err(),
+        "windowsSupervisionOwnershipRequired"
+    );
+    assert!(owner.is_active());
+
+    // T15: Process-scoped proxy commands derive strictly from VerifiedRemoteEndpoint (never setx/registry/local relay port).
+    let verified = owner.verified_endpoint().expect("verified remote endpoint");
+    let env_cmds = session_proxy_env_commands(verified);
+    assert_eq!(env_cmds.remote_port, 18520);
+    assert!(env_cmds
+        .powershell
+        .contains("$env:HTTP_PROXY='http://127.0.0.1:18520'"));
+    assert!(env_cmds
+        .powershell
+        .contains("$env:ALL_PROXY='socks5h://127.0.0.1:18520'"));
+    assert!(env_cmds
+        .cmd
+        .contains("set \"HTTP_PROXY=http://127.0.0.1:18520\""));
+    assert!(!env_cmds.powershell.to_ascii_lowercase().contains("setx"));
+    assert!(!env_cmds.cmd.to_ascii_lowercase().contains("setx"));
+    assert!(!env_cmds
+        .powershell
+        .contains(&owner.ingress_port().unwrap().to_string()));
+
+    // T14: Real HTTP request passes through the unlocked Windows relay after failed terminal launch.
+    let ingress = owner.ingress_port().expect("ingress port");
+    {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = s.read(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("PONG"));
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+
+    // T14: Close cuts off traffic and cleans up completely.
+    let (report, leftover) = owner.close(End::Cancelled, Instant::now() + NORMAL_CLOSE_BUDGET);
+    assert!(report.is_complete());
+    assert!(leftover.is_none());
+    stop.store(true, Ordering::Release);
+    server.stop();
+}
+
+#[test]
+fn df_t16_and_t17_windows_ai_lane_capability_gate_dual_lane_hotplug_and_cc_migration() {
+    use crate::features::remote_bridge::authenticated_relay::{AiRouteMetadata, AiRoutePolicy};
+    use crate::features::remote_bridge::target_os::WindowsAiState;
+
+    let root = TempDirGuard::new("df-t16-t17");
+    let (cc1, cc1_hits, cc1_stop) = spawn_local_ai_http_fixture("cc-port-a");
+    let (cc2, cc2_hits, cc2_stop) = spawn_local_ai_http_fixture("cc-port-b");
+
+    // 1. Network-only enrollment MUST strictly block Windows AI lane!
+    let (mut net_only, _eng_net, mut srv_net, _net_hits, net_stop) =
+        establish_test_windows_session_with_caps(
+            &root,
+            "rev-df-netonly",
+            vec!["network".to_owned()],
+            ProxyProtocol::Http,
+        );
+    assert_eq!(net_only.view().ai, WindowsAiState::Unavailable);
+    assert_eq!(
+        net_only
+            .enable_ai_lane(
+                18530,
+                cc1.clone(),
+                AiRouteMetadata {
+                    instance_id: Some("cc-1".into()),
+                    install_identity: Some("install-alpha".into()),
+                    cc_service_revision: 1,
+                    policy: AiRoutePolicy::default(),
+                }
+            )
+            .unwrap_err(),
+        "windowsAiUnsupported"
+    );
+    let _ = net_only.close(End::Cancelled, Instant::now() + NORMAL_CLOSE_BUDGET);
+    net_stop.store(true, Ordering::Release);
+    srv_net.stop();
+
+    // 2. Owner-approved ["network", "ai"] enrollment enables independent AI lane + dual-lane hot-plug!
+    let (mut dual, _eng_dual, mut srv_dual, net_hits, dual_net_stop) =
+        establish_test_windows_session_with_caps(
+            &root,
+            "rev-df-dual",
+            vec!["network".to_owned(), "ai".to_owned()],
+            ProxyProtocol::Http,
+        );
+    assert_eq!(dual.view().ai, WindowsAiState::NotEnabled);
+
+    let verified_ai = dual
+        .enable_ai_lane(
+            18530,
+            cc1.clone(),
+            AiRouteMetadata {
+                instance_id: Some("cc-1".into()),
+                install_identity: Some("install-alpha".into()),
+                cc_service_revision: 1,
+                policy: AiRoutePolicy::default(),
+            },
+        )
+        .expect("enable approved Windows AI lane");
+    assert_eq!(verified_ai.remote_port(), 18530);
+    assert_eq!(dual.view().ai, WindowsAiState::Prepared);
+
+    let ai_ingress = dual.ai_lane().unwrap().local_ingress_port();
+    let ai_token = dual.ai_lane().unwrap().token();
+    let send_ai = |port: u16, token: &str| -> String {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-proxyenv-session: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let resp_a = send_ai(ai_ingress, &ai_token);
+    assert!(
+        resp_a.contains("cc-port-a"),
+        "AI request must reach CC Switch port A: {resp_a}"
+    );
+    assert!(cc1_hits.load(Ordering::SeqCst) >= 1);
+
+    // T17: Reject non-loopback, empty install identity (untrusted), and unconfirmed cross-install hijack!
+    assert_eq!(
+        dual.migrate_ai_lane_upstream(
+            ProxyEndpoint {
+                host: "192.0.2.99".into(),
+                port: 15722,
+                protocol: ProxyProtocol::Http,
+            },
+            AiRouteMetadata {
+                instance_id: Some("cc-2".into()),
+                install_identity: Some("install-alpha".into()),
+                cc_service_revision: 2,
+                policy: AiRoutePolicy::default(),
+            },
+            false,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err(),
+        "ccNonLoopbackUnsupported"
+    );
+    assert_eq!(
+        dual.migrate_ai_lane_upstream(
+            cc2.clone(),
+            AiRouteMetadata {
+                instance_id: Some("cc-2".into()),
+                install_identity: None,
+                cc_service_revision: 2,
+                policy: AiRoutePolicy::default(),
+            },
+            false,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err(),
+        "ccUntrustedProcess"
+    );
+    assert_eq!(
+        dual.migrate_ai_lane_upstream(
+            cc2.clone(),
+            AiRouteMetadata {
+                instance_id: Some("cc-hijack".into()),
+                install_identity: Some("install-rogue".into()),
+                cc_service_revision: 2,
+                policy: AiRoutePolicy::default(),
+            },
+            false,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err(),
+        "ccInstanceSwitchRequired"
+    );
+
+    // T17: Legal same-install CC Switch port migration switches AI traffic cleanly to port B while remote port stays 18530!
+    let migrated = dual
+        .migrate_ai_lane_upstream(
+            cc2.clone(),
+            AiRouteMetadata {
+                instance_id: Some("cc-2".into()),
+                install_identity: Some("install-alpha".into()),
+                cc_service_revision: 2,
+                policy: AiRoutePolicy::default(),
+            },
+            false,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("legal CC Switch port migration");
+    assert_eq!(migrated.route_generation, 3);
+    assert_eq!(dual.ai_lane().unwrap().remote_port(), 18530);
+    let resp_b = send_ai(ai_ingress, &ai_token);
+    assert!(
+        resp_b.contains("cc-port-b"),
+        "migrated AI traffic must reach CC Switch port B: {resp_b}"
+    );
+    assert!(cc2_hits.load(Ordering::SeqCst) >= 1);
+
+    // T16: Pausing and disabling AI lane NEVER interrupts the healthy Windows network lane!
+    dual.set_ai_lane_enabled(false).expect("pause AI lane");
+    assert_eq!(dual.view().ai, WindowsAiState::NotEnabled);
+    let paused_resp = send_ai(ai_ingress, &ai_token);
+    assert!(
+        !paused_resp.contains("cc-port-b"),
+        "paused AI lane must not forward to CC Switch: {paused_resp}"
+    );
+    dual.disable_ai_lane(Instant::now() + Duration::from_secs(2))
+        .expect("disable AI lane cleanly");
+    assert!(dual.ai_lane().is_none());
+    assert!(
+        dual.is_active(),
+        "network lane remains active after AI lane disabled"
+    );
+    {
+        let net_ingress = dual.ingress_port().unwrap();
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, net_ingress)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = s.read(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("PONG"));
+    }
+    assert!(net_hits.load(Ordering::SeqCst) >= 1);
+
+    // Re-enable AI lane, then prove parent AuthorizationCutoff expiry immediately blocks BOTH lanes!
+    let _ = dual
+        .enable_ai_lane(
+            18530,
+            cc2.clone(),
+            AiRouteMetadata {
+                instance_id: Some("cc-2".into()),
+                install_identity: Some("install-alpha".into()),
+                cc_service_revision: 3,
+                policy: AiRoutePolicy::default(),
+            },
+        )
+        .expect("re-enable AI lane");
+    let ai_ingress_2 = dual.ai_lane().unwrap().local_ingress_port();
+    let ai_token_2 = dual.ai_lane().unwrap().token();
+    dual.force_cutoff_expired_for_test();
+    assert_eq!(dual.view().ai, WindowsAiState::Invalidated);
+    let expired_resp = send_ai(ai_ingress_2, &ai_token_2);
+    assert!(
+        !expired_resp.contains("cc-port-b"),
+        "parent cutoff expiry must immediately cut off AI lane: {expired_resp}"
+    );
+
+    let (close_report, leftover) = dual.close(End::Cancelled, Instant::now() + NORMAL_CLOSE_BUDGET);
+    assert!(close_report.is_complete());
+    assert!(leftover.is_none());
+    dual_net_stop.store(true, Ordering::Release);
+    cc1_stop.store(true, Ordering::Release);
+    cc2_stop.store(true, Ordering::Release);
+    srv_dual.stop();
+}

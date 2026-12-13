@@ -68,7 +68,11 @@ struct Session {
     secret: Zeroizing<[u8; 32]>,
     revoked: AtomicBool,
     enabled: AtomicBool,
-    cutoff: OnceLock<Arc<AuthorizationCutoff>>,
+    /// `(cutoff, propagate_revoke)`: primary session lanes propagate revocation
+    /// to the shared cutoff; independent child lanes (such as the Windows AI
+    /// lane) observe parent expiry/revocation fail-closed without revoking
+    /// sibling lanes when hot-unplugged individually (D-F09).
+    cutoff: OnceLock<(Arc<AuthorizationCutoff>, bool)>,
     next_connection: AtomicU64,
     connections: Mutex<SessionConnections>,
 }
@@ -246,8 +250,10 @@ impl Session {
     fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
         self.enabled.store(false, Ordering::Release);
-        if let Some(cutoff) = self.cutoff.get() {
-            cutoff.revoke();
+        if let Some((cutoff, propagate_revoke)) = self.cutoff.get() {
+            if *propagate_revoke {
+                cutoff.revoke();
+            }
         }
         if let Ok(mut state) = self.connections.lock() {
             state.gate_state = RelayGateState::Revoked;
@@ -261,7 +267,7 @@ impl Session {
             && self
                 .cutoff
                 .get()
-                .is_none_or(|cutoff| cutoff.is_allowed_now(unix_now_secs(), Instant::now()))
+                .is_none_or(|(cutoff, _)| cutoff.is_allowed_now(unix_now_secs(), Instant::now()))
     }
 
     fn has_cutoff(&self) -> bool {
@@ -269,9 +275,13 @@ impl Session {
     }
 
     #[cfg(windows)]
-    fn attach_authorization_cutoff(&self, cutoff: Arc<AuthorizationCutoff>) -> BridgeResult<()> {
+    fn attach_authorization_cutoff(
+        &self,
+        cutoff: Arc<AuthorizationCutoff>,
+        propagate_revoke: bool,
+    ) -> BridgeResult<()> {
         self.cutoff
-            .set(cutoff)
+            .set((cutoff, propagate_revoke))
             .map_err(|_| "stateUnavailable".into())
     }
 
@@ -892,7 +902,18 @@ impl AuthenticatedRelay {
         &self,
         cutoff: Arc<AuthorizationCutoff>,
     ) -> BridgeResult<()> {
-        self.session.attach_authorization_cutoff(cutoff)
+        self.session.attach_authorization_cutoff(cutoff, true)
+    }
+
+    /// Attaches a shared session `AuthorizationCutoff` in observer-only mode so
+    /// parent revocation/expiry immediately cuts off this lane fail-closed,
+    /// while closing this lane independently never revokes sibling lanes (D-F09).
+    #[cfg(windows)]
+    pub(super) fn attach_observed_authorization_cutoff(
+        &self,
+        cutoff: Arc<AuthorizationCutoff>,
+    ) -> BridgeResult<()> {
+        self.session.attach_authorization_cutoff(cutoff, false)
     }
 
     #[cfg(windows)]
