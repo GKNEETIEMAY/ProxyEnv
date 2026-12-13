@@ -15,7 +15,7 @@ import { useNotification } from "../../../shared/state/notifications";
 // Operate: inherit the warm Overview vocabulary; separate preparation, proof and risk.
 // Two columns at desktop widths; all actions use the page's existing command handlers.
 const props = defineProps<{ copy:RemoteBridgeCopy; summary:BridgeSummary; busy:boolean; connected:boolean; active:boolean; diagnosing:boolean; sessionCommand:string; commandLoading:boolean; copying:boolean; copied:boolean }>();
-const emit = defineEmits<{ copyEnvironment:[]; manualTerminal:[]; openConfig:[]; revealConfig:[]; vscodeSettings:[]; clearCredential:[]; runDiagnostics:[]; openReport:[]; openLogs:[] }>();
+const emit = defineEmits<{ copyEnvironment:[]; manualTerminal:[]; openConfig:[]; revealConfig:[]; vscodeSettings:[]; clearCredential:[]; runDiagnostics:[]; openReport:[]; openLogs:[]; restoreRetained:[] }>();
 const timingDialog = ref<HTMLDialogElement>();
 const errorLabels = computed(() => bridgeErrorLabels(props.copy));
 const recentEvents = ref<BridgeEvent[]>([]);
@@ -202,6 +202,7 @@ const installationTools = computed(() => remoteToolAdapters.map(adapter => ({id:
         <button class="secondary-action" type="button" :title="copy.rbOpenSshConfig" :disabled="busy" @click="emit('openConfig')">{{ copy.rbOpenSshConfig }}</button>
         <button class="secondary-action" type="button" :title="copy.rbRevealConfig" :disabled="busy" @click="emit('revealConfig')">{{ copy.rbRevealConfig }}</button>
         <button v-if="summary.target?.source === 'vscode'" class="secondary-action" type="button" :title="copy.rbOpenVscodeSettings" :disabled="busy" @click="emit('vscodeSettings')">{{ copy.rbOpenVscodeSettings }}</button>
+        <button class="secondary-action" type="button" :title="copy.rbRestoreOpenRetainedEntry" :disabled="busy" @click="emit('restoreRetained')">{{ copy.rbRestoreOpenRetainedEntry }}</button>
       </div><p v-else class="advanced-note">{{ copy.rbAdvNoConfig }}</p></div>
       <div v-if="summary.sshAuth.passwordStored" class="advanced-group"><h3>{{ copy.rbAdvSecurityActions }}</h3><button class="secondary-action" type="button" :disabled="busy" @click="emit('clearCredential')">{{ copy.rbAdvClearCache }}</button></div>
     </section>

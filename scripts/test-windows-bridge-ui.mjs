@@ -40,6 +40,61 @@ try {
         if (command === "remote_bridge_detect_cc") return structuredClone(window.fixtureCc);
         if (command === "remote_bridge_clear_session_credential") return undefined;
         if (command === "save_app_settings") return args?.settings;
+        if (command === "remote_bridge_disconnect_preview") {
+          const modeObj = args?.mode ?? { mode: "partialRestore", retainResourceIds: [] };
+          const retain = new Set(modeObj.mode === "partialRestore" ? (modeObj.retainResourceIds ?? []) : []);
+          const baseItems = [
+            { resourceId: "res-openssh", kind: "openSshServerInstall", scope: "OpenSSH.Server~~~~0.0.1.0", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: true, dependencies: [] },
+            { resourceId: "res-sshd", kind: "sshdServiceState", scope: "sshd", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: ["res-openssh"] },
+            { resourceId: "res-fw", kind: "firewallRule", scope: "RouteSpan-OpenSSH-In-Public-22-192-0-2-42", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: ["res-sshd"] },
+            { resourceId: "res-net", kind: "networkProfileCategory", scope: "Wi-Fi (Public -> Private)", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [] },
+            { resourceId: "res-kh", kind: "knownHostsEntry", scope: "192.0.2.50 ssh-ed25519", ownership: "managedBySession", privilege: "user", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [] },
+            { resourceId: "res-ext", kind: "firewallRule", scope: "ThirdParty-Rule", ownership: "externalManual", privilege: "elevatedAdmin", state: "manualOnly", autoRestorable: false, retainable: false, defaultRetain: false, nonRestorableReason: "externalManualChange", dependencies: [] },
+          ];
+          const items = baseItems.map(item => ({
+            ...item,
+            selectedAction: !item.autoRestorable ? "manualOnly"
+              : modeObj.mode === "retainConfiguration" ? "retain"
+              : modeObj.mode === "partialRestore" && retain.has(item.resourceId) ? "retain"
+              : "restore",
+          }));
+          const conflicts = [];
+          if (modeObj.mode === "partialRestore" && retain.has("res-sshd") && !retain.has("res-openssh")) {
+            conflicts.push({ resourceId: "res-sshd", dependsOnId: "res-openssh", code: "requiresOpenSshInstall" });
+          }
+          return {
+            deviceId: "manual|win-office",
+            platform: "windows",
+            generation: 7,
+            changeSetDigest: "sha256-fixture-digest-7",
+            mode: modeObj.mode,
+            dataPlaneCutoffAlways: true,
+            items,
+            conflicts,
+            canExecute: conflicts.length === 0,
+          };
+        }
+        if (command === "remote_bridge_disconnect_with_mode") {
+          window.lastDisconnectRequest = args?.request;
+          return {
+            summary: { ...structuredClone(window.fixtureSummary), status: "disconnected", target: null, proxy: null, cc: null },
+            report: {
+              deviceId: "manual|win-office",
+              generation: 7,
+              mode: args?.request?.mode?.mode ?? "partialRestore",
+              dataPlaneClosed: true,
+              haltedByRevocation: false,
+              items: [
+                { resourceId: "res-openssh", kind: "openSshServerInstall", scope: "OpenSSH.Server~~~~0.0.1.0", finalState: "retained" },
+                { resourceId: "res-sshd", kind: "sshdServiceState", scope: "sshd", finalState: "restored" },
+                { resourceId: "res-fw", kind: "firewallRule", scope: "RouteSpan-OpenSSH-In-Public-22-192-0-2-42", finalState: "restored" },
+                { resourceId: "res-net", kind: "networkProfileCategory", scope: "Wi-Fi", finalState: "pending", reason: "privilegeRequired", manualGuidance: "Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Public" },
+                { resourceId: "res-kh", kind: "knownHostsEntry", scope: "192.0.2.50 ssh-ed25519", finalState: "restored" },
+                { resourceId: "res-ext", kind: "firewallRule", scope: "ThirdParty-Rule", finalState: "manualOnly", reason: "externalManualChange" },
+              ],
+            },
+          };
+        }
         if (command.startsWith("remote_bridge_") || command.startsWith("ssh_auth_")) {
           window.unexpectedBridgeCalls.push(command);
         }
@@ -450,6 +505,95 @@ try {
     await helpDialog.getByRole("button", { name: copy.rbWinGuideReturn, exact: true }).click();
     await addDialog.getByRole("button", { name: copy.rbCancel, exact: true }).click();
   }
+
+  // T33: Three-mode Disconnect & Configuration Restore Dialog real visual + interaction verification!
+  await page.setViewportSize({ width: 880, height: 720 });
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "warm";
+    document.documentElement.dataset.theme = "light";
+    Object.assign(window.fixtureSummary, {
+      status: "connected",
+      targetPlatform: "linux",
+      target: { id: "openssh|demo|aliyun-dev", displayName: "aliyun-dev", source: "openssh", sourceLabel: "OpenSSH", configPath: "", sshAlias: "aliyun-dev", host: "192.0.2.50", user: "alice", port: 22, identityFile: null, authenticationMethod: "identityFile", available: true, compatibility: "compatible", unavailableReason: null, canOpenVscode: true, canOpenMobaxterm: false },
+      proxy: { local: { host: "127.0.0.1", port: 7897, protocol: "http" }, remotePort: 17897 },
+      proxyStatus: "connected",
+      sshAuth: { mode: "nonInteractive", method: "identityFile", authenticated: true, passwordStored: false },
+    });
+  });
+  const disconnectBtn = page.locator(".remote-disconnect");
+  await disconnectBtn.waitFor({ state: "visible" });
+  await disconnectBtn.click();
+  const restoreDialog = page.locator("dialog.remote-restore-dialog");
+  await restoreDialog.waitFor({ state: "visible" });
+  assert.equal(await restoreDialog.evaluate(el => el.open), true);
+  // Default is Partial Restore (recommended) with OpenSSH checked and sshd/firewall/network/known_hosts unchecked.
+  assert.equal(await restoreDialog.locator('input[value="partialRestore"]').isChecked(), true);
+  await restoreDialog.locator(".restore-item-row").first().waitFor({ state: "visible" });
+  assert.equal(await restoreDialog.locator(".restore-item-row").count(), 6);
+  assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(0).isChecked(), true, "OpenSSH install kept by default in Partial mode");
+  assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).isChecked(), false, "sshd stopped by default");
+  assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(5).isDisabled(), true, "external manual rule disabled");
+  assert.equal((await restoreDialog.locator(".restore-confirm-action").innerText()).trim(), "断开并恢复");
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-partial-warm-light.png") });
+
+  // T24 UI: Uncheck OpenSSH + check sshd -> dependency conflict blocks confirmation!
+  await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(0).uncheck();
+  await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).check();
+  await restoreDialog.locator(".restore-conflicts").waitFor({ state: "visible" });
+  assert.equal(await restoreDialog.locator(".restore-confirm-action").isDisabled(), true, "dependency conflict disables confirm");
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-conflict-light.png") });
+
+  // Switch back to valid T20 preset and inspect dark/palette & narrow layouts.
+  await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(0).check();
+  await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).uncheck();
+  assert.equal(await restoreDialog.locator(".restore-confirm-action").isEnabled(), true);
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "blue";
+    document.documentElement.dataset.theme = "dark";
+  });
+  await page.waitForFunction(() => {
+    const d = document.querySelector("dialog.remote-restore-dialog");
+    return d && getComputedStyle(d).backgroundColor === "rgb(44, 48, 55)";
+  });
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-partial-blue-dark.png") });
+
+  // Retain Configuration switches primary CTA to "断开并保留" while keeping mandatory cutoff notice.
+  await restoreDialog.locator('input[value="retainConfiguration"]').check();
+  assert.equal((await restoreDialog.locator(".restore-confirm-action").innerText()).trim(), "断开并保留");
+  await page.setViewportSize({ width: 420, height: 640 });
+  assert.ok(await restoreDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "restore dialog has zero horizontal overflow at 420px");
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-retain-narrow-dark.png") });
+
+  // Execute T20 Partial Restore -> shows per-item result report (Retained / Restored / Pending with manual guidance & Retry).
+  await page.setViewportSize({ width: 880, height: 720 });
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "warm";
+    document.documentElement.dataset.theme = "light";
+  });
+  await page.waitForFunction(() => {
+    const d = document.querySelector("dialog.remote-restore-dialog");
+    return d && getComputedStyle(d).backgroundColor === "rgb(255, 255, 255)";
+  });
+  await restoreDialog.locator('input[value="partialRestore"]').check();
+  await restoreDialog.locator(".restore-confirm-action").click();
+  await restoreDialog.locator(".restore-result-list").waitFor({ state: "visible" });
+  const resultText = await restoreDialog.locator(".restore-result-list").innerText();
+  assert.match(resultText, /已保留/);
+  assert.match(resultText, /已恢复/);
+  assert.match(resultText, /待恢复/);
+  assert.match(resultText, /Set-NetConnectionProfile/);
+  assert.equal(await restoreDialog.getByRole("button", { name: "重试待恢复项" }).isVisible(), true);
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-report-warm-light.png") });
+  await restoreDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  assert.equal(await restoreDialog.evaluate(el => el.open), false);
+
+  await page.evaluate(() => {
+    Object.assign(window.fixtureSummary, {
+      status: "disconnected", targetPlatform: null, target: null, proxy: null, proxyStatus: null,
+    });
+  });
 
   // Linux target connection behavior remains completely unchanged without pre-connect unknown-platform probe clutter.
   assert.equal(await platform.count(), 0);

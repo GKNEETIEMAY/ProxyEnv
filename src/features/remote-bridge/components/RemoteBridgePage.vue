@@ -12,6 +12,7 @@ import FieldValidation from "../../../shared/components/FieldValidation.vue";
 import RemoteToolDialog from "./RemoteToolDialog.vue";
 import RemoteToolInstallDialog from "./RemoteToolInstallDialog.vue";
 import WindowsConnectionHelpDialog from "./WindowsConnectionHelpDialog.vue";
+import DisconnectRestoreDialog from "./DisconnectRestoreDialog.vue";
 import { canToggleRemoteTool } from "../tool-adapters";
 import { connectionNameLimit, destinationInputValid, displayNameInputValid, identityPathInputValid } from "../connection-validation";
 import { applyTargetCopies, readTargetCopies, writeTargetCopies } from "../target-copies";
@@ -54,7 +55,7 @@ const emit = defineEmits<{ refresh: []; connected: [summary: BridgeSummary]; ope
 const toolDialog = ref<InstanceType<typeof RemoteToolDialog>>();
 const installDialog = ref<InstanceType<typeof RemoteToolInstallDialog>>();
 const connectionHelpDialog = ref<InstanceType<typeof WindowsConnectionHelpDialog>>();
-const confirmation = ref<HTMLDialogElement>();
+const restoreDialog = ref<InstanceType<typeof DisconnectRestoreDialog>>();
 const authDialog = ref<HTMLDialogElement>();
 const authInput = ref<HTMLInputElement>();
 const connectionDialog = ref<HTMLDialogElement>();
@@ -831,16 +832,19 @@ async function copySessionEnvironment() {
   }
 }
 
-function confirmDisconnect() {
+function onDisconnected() {
   readinessAnnouncementTarget.value = undefined;
   networkRefreshRevision += 1;
   networkCheckPending.value = false;
-  confirmation.value?.close();
-  void perform(async () => {
-    await remoteBackend.disconnect();
-    checked.value = false;
-    await load();
-  });
+  checked.value = false;
+  void load();
+}
+
+function openRetainedRestore() {
+  const target = props.summary.target ?? selectedTarget.value;
+  if (!target) return;
+  const platform = props.summary.targetPlatform === "linux" ? "linux" : "windows";
+  void restoreDialog.value?.openForRetained(target.id, platform);
 }
 
 watch(targetId, (nextTarget, previousTarget) => {
@@ -961,7 +965,7 @@ onBeforeUnmount(() => {
             <button type="button" :class="{ active: advancedView }" :aria-pressed="advancedView" @click="advancedView = true">{{ copy.rbAdvancedView }}</button>
           </div>
           <button class="secondary-action" type="button" :disabled="busy || diagnosing || !sshConnected" :aria-busy="diagnosing" @click="runDiagnostics">{{ copy.rbRefreshStatus }}</button>
-          <button class="secondary-action remote-danger remote-disconnect" type="button" :disabled="busy" @click="confirmation?.showModal()"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 15-1.5 1.5a3.5 3.5 0 0 1-5-5L6 8m9 1 1.5-1.5a3.5 3.5 0 0 1 5 5L18 16M9 3v3M3 9h3m9 12v-3m6-3h-3M4 20 20 4"/></svg>{{ copy.rbDisconnect }}</button>
+          <button class="secondary-action remote-danger remote-disconnect" type="button" :disabled="busy" @click="restoreDialog?.openForDisconnect()"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 15-1.5 1.5a3.5 3.5 0 0 1-5-5L6 8m9 1 1.5-1.5a3.5 3.5 0 0 1 5 5L18 16M9 3v3M3 9h3m9 12v-3m6-3h-3M4 20 20 4"/></svg>{{ copy.rbDisconnect }}</button>
         </div>
       </div>
       <header v-else class="remote-page-intro">
@@ -1115,7 +1119,7 @@ onBeforeUnmount(() => {
             @copy-environment="copySessionEnvironment" @manual-terminal="perform(() => remoteBackend.launchManualTerminal())"
             @open-config="perform(() => remoteBackend.openTargetConfig(summary.target!.id))" @reveal-config="perform(() => remoteBackend.revealTargetConfig(summary.target!.id))"
             @vscode-settings="perform(() => remoteBackend.openVscodeSettings())" @clear-credential="perform(() => remoteBackend.clearSessionCredential())"
-            @run-diagnostics="runDiagnostics" @open-report="emit('openReport')" @open-logs="perform(() => remoteBackend.openLogDirectory())" />
+            @run-diagnostics="runDiagnostics" @open-report="emit('openReport')" @open-logs="perform(() => remoteBackend.openLogDirectory())" @restore-retained="openRetainedRestore" />
         </template>
       </fieldset>
 
@@ -1167,14 +1171,7 @@ onBeforeUnmount(() => {
       <div class="confirmation-actions"><button class="secondary-action" type="button" autofocus @click="closeTrayConfirmation">{{ copy.rbCancel }}</button><button class="primary-action" type="submit" :disabled="busy || updateLocked">{{ copy.rbConfirm }}</button></div>
     </form>
   </dialog>
-  <dialog ref="confirmation" class="confirmation-dialog remote-disconnect-dialog" aria-labelledby="remote-confirm-title" @cancel.prevent="confirmation?.close()">
-    <form @submit.prevent="confirmDisconnect">
-      <h2 id="remote-confirm-title">{{ copy.rbDisconnect }}</h2>
-      <p>{{ copy.rbDisconnectHint }}</p>
-      <p class="notice notice-warning">{{ copy.rbDisconnectDetails }}</p>
-      <div class="confirmation-actions"><button class="secondary-action" type="button" autofocus @click="confirmation?.close()">{{ copy.rbCancel }}</button><button class="primary-action" type="submit" :disabled="busy">{{ copy.rbConfirm }}</button></div>
-    </form>
-  </dialog>
+  <DisconnectRestoreDialog ref="restoreDialog" :copy="copy" :busy="busy" @disconnected="onDisconnected" @refresh="emit('refresh')" />
   <dialog ref="authDialog" class="confirmation-dialog remote-auth-dialog" aria-labelledby="remote-auth-title" @cancel.prevent="cancelInteractiveAuth">
     <form @submit.prevent="submitInteractiveAuth">
       <header class="remote-auth-heading">

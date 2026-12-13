@@ -118,6 +118,114 @@ export interface BridgeSummary {
 }
 export type BridgeCapability = "proxy" | "cc";
 export interface BridgeCapabilityChange { targetId: string; capability: BridgeCapability; enabled: boolean; expectedRevision: number; ccLocalPort: number }
+export type TargetPlatformKind = "windows" | "linux" | "macOsReserved";
+export type ExitRestoreModeKind = "fullRestore" | "partialRestore" | "retainConfiguration";
+export type ExitRestoreMode =
+  | { mode: "fullRestore" }
+  | { mode: "partialRestore"; retainResourceIds: string[] }
+  | { mode: "retainConfiguration" };
+export type ManagedResourceKind =
+  | "openSshServerInstall"
+  | "sshdServiceState"
+  | "sshdStartupType"
+  | "firewallRule"
+  | "networkProfileCategory"
+  | "knownHostsEntry"
+  | "dedicatedAuthorizedKey"
+  | "helperStaticFiles"
+  | "aiToolConfig"
+  | "aiToolTemplate"
+  | "projectedSkill";
+export type ResourceOwnership = "managedBySession" | "retainedFromPriorSession" | "externalManual";
+export type PrivilegeLevel = "user" | "elevatedAdmin";
+export type ResourceState = "prepared" | "applied" | "retained" | "restoring" | "restored" | "conflict" | "pending" | "failed" | "manualOnly";
+export type PreviewItemAction = "restore" | "retain" | "manualOnly";
+export interface DependencyConflict { resourceId: string; dependsOnId: string; code: string }
+export interface RestorePreviewItem {
+  resourceId: string;
+  kind: ManagedResourceKind;
+  scope: string;
+  ownership: ResourceOwnership;
+  privilege: PrivilegeLevel;
+  state: ResourceState;
+  autoRestorable: boolean;
+  retainable: boolean;
+  defaultRetain: boolean;
+  selectedAction: PreviewItemAction;
+  nonRestorableReason?: string | null;
+  dependencies?: string[];
+  manualGuidance?: string | null;
+}
+export interface RestorePreview {
+  deviceId: string;
+  platform: TargetPlatformKind;
+  generation: number;
+  changeSetDigest: string;
+  mode: ExitRestoreModeKind;
+  dataPlaneCutoffAlways: boolean;
+  items: RestorePreviewItem[];
+  conflicts: DependencyConflict[];
+  canExecute: boolean;
+}
+export interface RestoreItemResult {
+  resourceId: string;
+  kind: ManagedResourceKind;
+  scope: string;
+  finalState: ResourceState;
+  reason?: string | null;
+  manualGuidance?: string | null;
+}
+export interface RestoreReport {
+  deviceId: string;
+  generation: number;
+  mode: ExitRestoreModeKind;
+  dataPlaneClosed: boolean;
+  haltedByRevocation: boolean;
+  items: RestoreItemResult[];
+}
+export interface ManagedResourceRecord {
+  deviceId: string;
+  hostFingerprint: string;
+  account: string;
+  platform: TargetPlatformKind;
+  sessionId: string;
+  generation: number;
+  resourceId: string;
+  kind: ManagedResourceKind;
+  scope: string;
+  ownership: ResourceOwnership;
+  privilege: PrivilegeLevel;
+  retainable: boolean;
+  state: ResourceState;
+  updatedAt: number;
+  manualGuidance?: string | null;
+}
+export interface DeviceRecoveryProfile {
+  version: number;
+  deviceId: string;
+  platform: TargetPlatformKind;
+  defaultMode: ExitRestoreModeKind;
+  defaultRetainKinds: ManagedResourceKind[];
+  records: ManagedResourceRecord[];
+  revision: number;
+  updatedAt: number;
+}
+export interface DisconnectWithModeRequest {
+  confirmed: boolean;
+  generation: number;
+  changeSetDigest: string;
+  mode: ExitRestoreMode;
+}
+export interface DisconnectWithModeResult {
+  summary: BridgeSummary;
+  report: RestoreReport;
+}
+export interface RestoreRetainedRequest {
+  deviceId: string;
+  expectedRevision: number;
+  changeSetDigest: string;
+  mode: ExitRestoreMode;
+}
 export interface PortAllocation { proxyPort: number; ccPort: number; runtimeExpectedProxyPort?: number | null; runtimePortConflict?: boolean }
 export interface CcDetection {
   state: "confirmed" | "listeningUnknown" | "notDetected";
@@ -230,6 +338,11 @@ export const remoteBackend = {
   revealTargetConfig: (targetId:string) => invoke<void>("remote_bridge_reveal_target_config",{targetId}),
   openTargetConfig: (targetId:string) => invoke<void>("remote_bridge_open_target_config",{targetId}),
   launchMobaxterm: (targetId:string) => invoke<void>("remote_bridge_launch_mobaxterm", { targetId }),
+  disconnectPreview: (mode: ExitRestoreMode) => invoke<RestorePreview>("remote_bridge_disconnect_preview", { mode }),
+  disconnectWithMode: (request: DisconnectWithModeRequest) => invoke<DisconnectWithModeResult>("remote_bridge_disconnect_with_mode", { request }),
+  deviceRecoveryProfile: (deviceId: string, platform?: TargetPlatformKind) => invoke<DeviceRecoveryProfile>("remote_bridge_device_recovery_profile", { deviceId, platform }),
+  saveRestorePreference: (deviceId: string, platform: TargetPlatformKind | undefined, defaultMode: ExitRestoreModeKind, defaultRetainKinds: ManagedResourceKind[]) => invoke<DeviceRecoveryProfile>("remote_bridge_save_restore_preference", { deviceId, platform, defaultMode, defaultRetainKinds }),
+  restoreRetained: (request: RestoreRetainedRequest) => invoke<RestoreReport>("remote_bridge_restore_retained", { request }),
 };
 export function useRemoteBridge() {
   const summary = ref<BridgeSummary>(emptySummary());
