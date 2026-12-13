@@ -459,4 +459,37 @@ impl AdminClient {
             _ => Err("windowsAuthorityAdminUnavailable".into()),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attest_ssh_source(
+        &self,
+        review_id: &str,
+        service_instance_id: &str,
+        target_addr: &str,
+        ssh_port: u16,
+        account: &str,
+        source_addr: &str,
+        generation: u64,
+        ttl_secs: u64,
+        deadline: Instant,
+    ) -> BridgeResult<u64> {
+        match self.exchange(
+            &AdminWireRequest::AttestSshSource {
+                version: 1,
+                token_hex: self.token_hex.clone(),
+                review_id: review_id.to_owned(),
+                service_instance_id: service_instance_id.to_owned(),
+                target_addr: target_addr.to_owned(),
+                ssh_port,
+                account: account.to_owned(),
+                source_addr: source_addr.to_owned(),
+                generation,
+                ttl_secs,
+            },
+            deadline,
+        )? {
+            AdminWireResponse::Attested { expires_unix, .. } => Ok(expires_unix),
+            _ => Err("windowsAuthorityAdminUnavailable".into()),
+        }
+    }
 }

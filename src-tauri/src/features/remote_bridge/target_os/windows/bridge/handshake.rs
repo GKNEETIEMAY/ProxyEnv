@@ -416,3 +416,145 @@ fn read_bounded_text(path: &Path) -> std::io::Result<String> {
     }
     fs::read_to_string(path)
 }
+
+/// Resolves the target Windows OpenSSH `authorized_keys` path based on whether
+/// the target account belongs to the local Administrators group (D-F04 / T13).
+#[allow(dead_code)]
+pub(in crate::features::remote_bridge) fn resolve_windows_authorized_keys_path(
+    account_is_admin: bool,
+    user_home: &Path,
+    program_data: &Path,
+) -> PathBuf {
+    if account_is_admin {
+        program_data
+            .join("ssh")
+            .join("administrators_authorized_keys")
+    } else {
+        user_home.join(".ssh").join("authorized_keys")
+    }
+}
+
+/// Validates and formats a dedicated RouteSpan-managed Ed25519 public key line
+/// for surgical append/removal. Rejects private keys, passwords, forced
+/// commands/options, control characters, or non-Ed25519 keys (D-F04 / T13).
+#[allow(dead_code)]
+pub(in crate::features::remote_bridge) fn format_managed_authorized_key_line(
+    public_key_line: &str,
+    tag: &str,
+) -> BridgeResult<(String, String)> {
+    let trimmed = public_key_line.trim();
+    let tag = tag.trim();
+    if trimmed.is_empty()
+        || tag.is_empty()
+        || !tag.starts_with("routespan-managed-")
+        || trimmed.chars().any(char::is_control)
+        || tag.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalidRequest".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("private key") || lower.contains("command=") {
+        return Err("windowsAuthUnsupported".into());
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() < 2 || parts[0] != "ssh-ed25519" {
+        return Err("windowsAuthUnsupported".into());
+    }
+    let blob = parts[1];
+    if blob.len() < 40
+        || blob.len() > 256
+        || !blob
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+    {
+        return Err("windowsAuthUnsupported".into());
+    }
+    let canonical = format!("ssh-ed25519 {blob} {tag}");
+    let checksum = hex::encode(Sha256::digest(canonical.as_bytes()));
+    Ok((canonical, checksum))
+}
+
+fn verify_regular_non_symlink(path: &Path) -> BridgeResult<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("unsafePath".into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err("unsafePath".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends ONLY a dedicated RouteSpan-managed Ed25519 public key entry without
+/// overwriting or altering any existing authorized_keys entries (D-F04 / T13).
+#[allow(dead_code)]
+pub(in crate::features::remote_bridge) fn append_managed_authorized_key(
+    path: &Path,
+    public_key_line: &str,
+    tag: &str,
+) -> BridgeResult<(String, String, bool)> {
+    verify_regular_non_symlink(path)?;
+    let (canonical, checksum) = format_managed_authorized_key_line(public_key_line, tag)?;
+    let existing = if path.exists() {
+        read_bounded_text(path).map_err(|_| "readFailed")?
+    } else {
+        String::new()
+    };
+    if existing.lines().any(|line| line.trim() == canonical) {
+        return Ok((canonical, checksum, false));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| "writeFailed")?;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&canonical);
+    updated.push('\n');
+    fs::write(path, updated.as_bytes()).map_err(|_| "writeFailed")?;
+    Ok((canonical, checksum, true))
+}
+
+/// Surgically removes ONLY the exact unmodified RouteSpan-managed public key
+/// line matching `canonical` + `expected_checksum` (CAS), preserving every
+/// pre-existing key in the file (D-F04 / T13).
+#[allow(dead_code)]
+pub(in crate::features::remote_bridge) fn remove_managed_authorized_key_cas(
+    path: &Path,
+    canonical: &str,
+    expected_checksum: &str,
+) -> BridgeResult<bool> {
+    verify_regular_non_symlink(path)?;
+    if hex::encode(Sha256::digest(canonical.as_bytes())) != expected_checksum {
+        return Err("configConflict".into());
+    }
+    if !path.exists() {
+        return Ok(false);
+    }
+    let existing = read_bounded_text(path).map_err(|_| "readFailed")?;
+    let mut removed = false;
+    let mut kept = Vec::new();
+    for line in existing.lines() {
+        if line == canonical && !removed {
+            removed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !removed {
+        return Ok(false);
+    }
+    let mut rewritten = kept.join("\n");
+    if !rewritten.is_empty() {
+        rewritten.push('\n');
+    }
+    fs::write(path, rewritten.as_bytes()).map_err(|_| "writeFailed")?;
+    Ok(true)
+}

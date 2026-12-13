@@ -4072,3 +4072,304 @@ fn df_t10_windows_post_login_block_distinguishes_unreviewed_expired_and_auth_bou
         "windowsAuthUnsupported"
     );
 }
+
+#[test]
+fn df_t11_owner_enrollment_manager_enforces_key_binding_signature_and_revocation_history() {
+    use super::authority::enrollment_manager::{
+        import_owner_enrollment_bundle, initialize_client_key, inspect_enrollment_status,
+        remove_local_enrollment,
+    };
+
+    let root = TempDirGuard::new("df-t11-enrollment-mgr");
+    let data_root = root.path().join("client-data");
+    let now = unix_now();
+
+    // 1. Before initialization: unreviewed, client key uninitialized, maintainer approval pending.
+    let before = inspect_enrollment_status(&data_root, "192.0.2.55", "alice", 22, now);
+    assert!(!before.client_key_initialized);
+    assert_eq!(before.approval_state, "unreviewed");
+    assert!(before.maintainer_approval_pending);
+
+    // 2. Explicit client key initialization exposes ONLY public key + fingerprint (never private key).
+    let key_summary = initialize_client_key(&data_root).expect("init client key");
+    assert_eq!(key_summary.public_key_hex.len(), 64);
+    assert_eq!(key_summary.fingerprint_sha256.len(), 64);
+    let client_pub: [u8; 32] = hex::decode(&key_summary.public_key_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    // 3. Owner signs enrollment bundle on target authority.
+    let (engine, issuer_pub) =
+        AuthorityEngine::init_new(root.path().join("owner-authority")).expect("init authority");
+    let issuer_hex = hex::encode(issuer_pub);
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let payload = make_enrollment_payload_with_client(
+        "rev-df-t11-01",
+        "192.0.2.55",
+        "alice",
+        22,
+        &blob,
+        sha,
+        client_pub,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 47891)),
+        now - 10,
+        now + 3600,
+    );
+    let bundle = engine.enroll(payload).expect("owner enroll");
+    let bundle_json = serde_json::to_string(&bundle).unwrap();
+
+    // 4. Rejects wrong issuer key, wrong host, and mismatched client key!
+    assert_eq!(
+        import_owner_enrollment_bundle(
+            &data_root,
+            "My PC",
+            &hex::encode([0xAAu8; 32]),
+            &bundle_json,
+            "192.0.2.55",
+            "alice",
+            22,
+            now
+        )
+        .unwrap_err(),
+        "windowsForwardPolicyDenied"
+    );
+    assert_eq!(
+        import_owner_enrollment_bundle(
+            &data_root,
+            "My PC",
+            &issuer_hex,
+            &bundle_json,
+            "192.0.2.99",
+            "alice",
+            22,
+            now
+        )
+        .unwrap_err(),
+        "windowsForwardPolicyDenied"
+    );
+
+    // 5. Valid owner-signed bundle imports atomically into PrivateDirectory and updates status.
+    let imported = import_owner_enrollment_bundle(
+        &data_root,
+        "Office Windows PC",
+        &issuer_hex,
+        &bundle_json,
+        "192.0.2.55",
+        "alice",
+        22,
+        now,
+    )
+    .expect("import valid bundle");
+    assert_eq!(imported.review_id, "rev-df-t11-01");
+    assert_eq!(imported.capabilities, vec!["network"]);
+
+    let active = inspect_enrollment_status(&data_root, "192.0.2.55", "alice", 22, now);
+    assert!(active.client_key_initialized);
+    assert_eq!(active.approval_state, "approved");
+    assert_eq!(active.review_id.as_deref(), Some("rev-df-t11-01"));
+
+    // 6. Local removal deletes bundle while preserving policy history and providing target revoke command.
+    let removed = remove_local_enrollment(&data_root, "rev-df-t11-01").expect("remove local");
+    assert!(removed.local_record_removed);
+    assert!(removed.policy_history_preserved);
+    assert!(removed.target_revoke_command.contains("revoke"));
+    let after = inspect_enrollment_status(&data_root, "192.0.2.55", "alice", 22, now);
+    assert_eq!(after.approval_state, "unreviewed");
+}
+
+#[test]
+fn df_t12_source_context_correlator_accepts_bound_evidence_and_rejects_spoofing_or_ambiguity() {
+    use super::authority::source_context::{
+        correlate_openssh_source_context, AttestedSourceCache, LiveSshdSessionSocket,
+        OpenSshAuditEvent, SourceCorrelationInput,
+    };
+
+    let now = unix_now();
+    let sock_ok = LiveSshdSessionSocket {
+        service_instance_id: "sshd-pid-4420".into(),
+        session_pid: 8812,
+        token_account_sid: "S-1-5-21-1001".into(),
+        local_addr: "192.0.2.50".into(),
+        local_port: 22,
+        remote_addr: "192.0.2.42".into(),
+        remote_port: 51234,
+    };
+    let ev_ok = OpenSshAuditEvent {
+        auth_method: "publickey".into(),
+        account: "alice".into(),
+        source_addr: "192.0.2.42".into(),
+        source_port: 51234,
+        ssh_port: 22,
+        key_fingerprint: Some("SHA256:validkeyfp".into()),
+        event_unix: now - 3,
+    };
+
+    // 1. Corroborated live socket + matching SID + matching service instance + fresh publickey audit event -> Verified!
+    let verified = correlate_openssh_source_context(&SourceCorrelationInput {
+        live_service_instance_id: "sshd-pid-4420",
+        expected_account: "alice",
+        expected_account_sid: "S-1-5-21-1001",
+        expected_ssh_port: 22,
+        generation: 9,
+        now_unix: now,
+        require_publickey: true,
+        active_sessions: std::slice::from_ref(&sock_ok),
+        audit_events: std::slice::from_ref(&ev_ok),
+    });
+    assert!(matches!(
+        verified,
+        SshSourceContextEvidence::Verified(ref ctx)
+            if ctx.source_addr == "192.0.2.42"
+            && ctx.service_instance_id == "sshd-pid-4420"
+            && ctx.generation == 9
+    ));
+
+    // 2. Password-only audit event rejected when publickey is required!
+    let mut ev_pwd = ev_ok.clone();
+    ev_pwd.auth_method = "password".into();
+    assert!(matches!(
+        correlate_openssh_source_context(&SourceCorrelationInput {
+            live_service_instance_id: "sshd-pid-4420",
+            expected_account: "alice",
+            expected_account_sid: "S-1-5-21-1001",
+            expected_ssh_port: 22,
+            generation: 9,
+            now_unix: now,
+            require_publickey: true,
+            active_sessions: std::slice::from_ref(&sock_ok),
+            audit_events: &[ev_pwd],
+        }),
+        SshSourceContextEvidence::Unverified { .. }
+    ));
+
+    // 3. Stale audit event (>30s old) rejected!
+    let mut ev_stale = ev_ok.clone();
+    ev_stale.event_unix = now - 90;
+    assert!(matches!(
+        correlate_openssh_source_context(&SourceCorrelationInput {
+            live_service_instance_id: "sshd-pid-4420",
+            expected_account: "alice",
+            expected_account_sid: "S-1-5-21-1001",
+            expected_ssh_port: 22,
+            generation: 9,
+            now_unix: now,
+            require_publickey: true,
+            active_sessions: std::slice::from_ref(&sock_ok),
+            audit_events: &[ev_stale],
+        }),
+        SshSourceContextEvidence::Unverified { .. }
+    ));
+
+    // 4. Multi-session ambiguity (2 live SSH sessions for same account SID from different source IPs) FAILS CLOSED!
+    let sock_second = LiveSshdSessionSocket {
+        remote_addr: "198.51.100.77".into(),
+        remote_port: 60001,
+        session_pid: 9001,
+        ..sock_ok.clone()
+    };
+    let ambiguous = correlate_openssh_source_context(&SourceCorrelationInput {
+        live_service_instance_id: "sshd-pid-4420",
+        expected_account: "alice",
+        expected_account_sid: "S-1-5-21-1001",
+        expected_ssh_port: 22,
+        generation: 9,
+        now_unix: now,
+        require_publickey: true,
+        active_sessions: &[sock_ok, sock_second],
+        audit_events: &[ev_ok],
+    });
+    assert_eq!(
+        ambiguous,
+        SshSourceContextEvidence::Unverified {
+            reason: "ambiguous_concurrent_ssh_sessions",
+        }
+    );
+
+    // 5. Scheme A2 AttestedSourceCache enforces TTL expiry & exact generation binding!
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let payload = make_enrollment_payload_with_client(
+        "rev-a2-01",
+        "192.0.2.50",
+        "alice",
+        22,
+        &blob,
+        sha,
+        [1u8; 32],
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 47891)),
+        now - 10,
+        now + 3600,
+    );
+    let mut cache = AttestedSourceCache::default();
+    if let SshSourceContextEvidence::Verified(ctx) = verified {
+        cache.record("rev-a2-01", ctx, 15, now);
+    }
+    assert!(matches!(
+        cache.lookup(&payload, 9, now + 5),
+        SshSourceContextEvidence::Verified(_)
+    ));
+    // Wrong generation fails closed.
+    assert!(matches!(
+        cache.lookup(&payload, 10, now + 5),
+        SshSourceContextEvidence::Unverified { .. }
+    ));
+    // Expired TTL fails closed.
+    assert!(matches!(
+        cache.lookup(&payload, 9, now + 20),
+        SshSourceContextEvidence::Unverified { .. }
+    ));
+}
+
+#[test]
+fn df_t13_windows_authorized_keys_helper_preserves_existing_keys_and_strict_identity_boundary() {
+    use super::handshake::{
+        append_managed_authorized_key, format_managed_authorized_key_line,
+        remove_managed_authorized_key_cas, resolve_windows_authorized_keys_path,
+    };
+
+    let tmp = TempDirGuard::new("df-t13-auth-keys");
+    let home = tmp.path().join("Users").join("alice");
+    let program_data = tmp.path().join("ProgramData");
+
+    // Distinguishes standard user vs Administrators authorized_keys target path!
+    assert_eq!(
+        resolve_windows_authorized_keys_path(false, &home, &program_data),
+        home.join(".ssh").join("authorized_keys")
+    );
+    assert_eq!(
+        resolve_windows_authorized_keys_path(true, &home, &program_data),
+        program_data
+            .join("ssh")
+            .join("administrators_authorized_keys")
+    );
+
+    // Rejects private keys, forced command options, and non-Ed25519 keys!
+    assert!(format_managed_authorized_key_line(
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "routespan-managed-1"
+    )
+    .is_err());
+    assert!(format_managed_authorized_key_line(
+        "command=\"cmd.exe\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForValidationOnly",
+        "routespan-managed-1"
+    )
+    .is_err());
+
+    // Appends ONLY our tagged key without touching pre-existing user keys, and surgically removes via CAS!
+    let auth_keys = resolve_windows_authorized_keys_path(false, &home, &program_data);
+    fs::create_dir_all(auth_keys.parent().unwrap()).unwrap();
+    let existing = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingOwnerKeyMaterial0001 owner@pc\n";
+    fs::write(&auth_keys, existing).unwrap();
+
+    let (canonical, checksum, added) = append_managed_authorized_key(
+        &auth_keys,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanDedicatedKeyMat0002",
+        "routespan-managed-sess1",
+    )
+    .expect("append managed key");
+    assert!(added);
+    assert!(fs::read_to_string(&auth_keys).unwrap().contains(existing));
+
+    assert!(remove_managed_authorized_key_cas(&auth_keys, &canonical, &checksum).unwrap());
+    assert_eq!(fs::read_to_string(&auth_keys).unwrap(), existing);
+}

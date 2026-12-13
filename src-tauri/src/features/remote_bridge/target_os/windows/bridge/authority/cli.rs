@@ -30,6 +30,7 @@ Commands:
   inspect-sshd    --account <USER> --source-addr <CLIENT_IP> --target-addr <LISTEN_IP> [--ssh-port <PORT>] [--sshd-exe <PATH>] [--sshd-config <PATH>] [--authorized-keys <PATH>]
   enroll          --state-dir <DIR> --input <JSON> --output <BUNDLE_JSON>
   revoke          --state-dir <DIR> --review-id <ID>
+  attest-source   --state-dir <DIR> --review-id <ID> --service-instance <ID> --target-addr <IP> --source-addr <IP> --account <USER> [--ssh-port <PORT>] [--generation <GEN>] [--ttl <SECS>]
   serve           --state-dir <DIR> [--bind <IP:PORT>]
   --help
 ";
@@ -204,6 +205,64 @@ pub fn run_authority_cli(args: &[String]) -> BridgeResult<()> {
                     "reviewId": review_id,
                     "sequence": sequence,
                     "terminationOutcome": termination_outcome,
+                })
+            );
+            Ok(())
+        }
+        "attest-source" => {
+            let flags = parse_flags(
+                tail,
+                &[
+                    "--state-dir",
+                    "--review-id",
+                    "--service-instance",
+                    "--target-addr",
+                    "--source-addr",
+                    "--account",
+                    "--ssh-port",
+                    "--generation",
+                    "--ttl",
+                ],
+            )?;
+            let state_dir = PathBuf::from(flags.get("--state-dir").ok_or("missing --state-dir")?);
+            let review_id = flags.get("--review-id").ok_or("missing --review-id")?;
+            let service_instance = flags
+                .get("--service-instance")
+                .ok_or("missing --service-instance")?;
+            let target_addr = flags.get("--target-addr").ok_or("missing --target-addr")?;
+            let source_addr = flags.get("--source-addr").ok_or("missing --source-addr")?;
+            let account = flags.get("--account").ok_or("missing --account")?;
+            let ssh_port = match flags.get("--ssh-port") {
+                Some(raw) => raw.parse::<u16>().map_err(|_| "invalidPort")?,
+                None => 22,
+            };
+            let generation = match flags.get("--generation") {
+                Some(raw) => raw.parse::<u64>().map_err(|_| "invalidRequest")?,
+                None => 0,
+            };
+            let ttl = match flags.get("--ttl") {
+                Some(raw) => raw.parse::<u64>().map_err(|_| "invalidRequest")?,
+                None => 20,
+            };
+            let admin = AdminClient::open(&state_dir)?;
+            let expires_unix = admin.attest_ssh_source(
+                review_id,
+                service_instance,
+                target_addr,
+                ssh_port,
+                account,
+                source_addr,
+                generation,
+                ttl,
+                Instant::now() + Duration::from_secs(5),
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "attested": true,
+                    "reviewId": review_id,
+                    "generation": generation,
+                    "expiresUnix": expires_unix,
                 })
             );
             Ok(())

@@ -16,6 +16,7 @@ use super::super::{
 use super::policy::SshSourceContextEvidence;
 #[cfg(windows)]
 use super::policy::{enumerate_local_loopback_listeners, verify_production_sshd_policy_drift};
+use super::source_context::AttestedSourceCache;
 use super::{
     protocol::{
         decode_hex_32, read_frame_deadline, sign_record, unix_now, verify_privileged_proof,
@@ -121,6 +122,7 @@ pub struct AuthorityEngine {
     supervision: SupervisionManager,
     replay_cache: Mutex<ReplayCache>,
     policy_cache: Mutex<HashMap<PolicyCacheKey, Instant>>,
+    attested_sources: Arc<Mutex<AttestedSourceCache>>,
     listener_provider: ListenerAuditProvider,
     receipt_sender: ReceiptSender,
     policy_drift_verifier: PolicyDriftVerifier,
@@ -213,9 +215,20 @@ impl AuthorityEngine {
                     Err("targetUnsupported".into())
                 }
             });
+        let attested_sources = Arc::new(Mutex::new(AttestedSourceCache::default()));
+        let attested_for_provider = Arc::clone(&attested_sources);
+        // D-F03: Production source context provider checks the owner-admin
+        // attested source cache bound to (review_id, generation, service_instance_id)
+        // and STILL fails closed whenever no verified server-side source context
+        // is present (preserving d_t37 fail-closed guarantee).
         let source_context_provider: SshSourceContextProvider =
-            Arc::new(|_, _| SshSourceContextEvidence::Unverified {
-                reason: "server_sshd_peer_context_not_wired",
+            Arc::new(move |enrollment, generation| {
+                let Ok(mut cache) = attested_for_provider.lock() else {
+                    return SshSourceContextEvidence::Unverified {
+                        reason: "attested_source_cache_unavailable",
+                    };
+                };
+                cache.lookup(enrollment, generation, unix_now())
             });
         Self {
             state_store: Mutex::new(state_store),
@@ -225,6 +238,7 @@ impl AuthorityEngine {
             supervision: SupervisionManager::new(),
             replay_cache: Mutex::new(ReplayCache::default()),
             policy_cache: Mutex::new(HashMap::new()),
+            attested_sources,
             listener_provider,
             receipt_sender,
             policy_drift_verifier,
@@ -495,6 +509,70 @@ impl AuthorityEngine {
                 match self.enroll(*payload) {
                     Ok(bundle) => AdminWireResponse::Enrolled { bundle },
                     Err(code) => AdminWireResponse::Error { code },
+                }
+            }
+            AdminWireRequest::AttestSshSource {
+                version,
+                token_hex,
+                review_id,
+                service_instance_id,
+                target_addr,
+                ssh_port,
+                account,
+                source_addr,
+                generation,
+                ttl_secs,
+            } => {
+                if version != 1
+                    || !constant_time_eq(token_hex.as_bytes(), expected_token_hex.as_bytes())
+                {
+                    return AdminWireResponse::Error {
+                        code: "windowsAuthorityUnauthorized".into(),
+                    };
+                }
+                let enrollment = {
+                    let Ok(state) = self.state.lock() else {
+                        return AdminWireResponse::Error {
+                            code: "stateUnavailable".into(),
+                        };
+                    };
+                    match state
+                        .reviews
+                        .iter()
+                        .find(|r| r.enrollment.review_id == review_id && !r.revoked)
+                    {
+                        Some(rec) => rec.enrollment.clone(),
+                        None => {
+                            return AdminWireResponse::Error {
+                                code: "windowsForwardPolicyUnreviewed".into(),
+                            };
+                        }
+                    }
+                };
+                let context = super::policy::VerifiedSshConnectionContext {
+                    service_instance_id,
+                    target_addr,
+                    ssh_port,
+                    account,
+                    source_addr,
+                    generation,
+                };
+                if let Err(code) = context.validate_for_enrollment(&enrollment, generation) {
+                    return AdminWireResponse::Error { code };
+                }
+                let Ok(mut cache) = self.attested_sources.lock() else {
+                    return AdminWireResponse::Error {
+                        code: "stateUnavailable".into(),
+                    };
+                };
+                let now = unix_now();
+                let clamped_ttl =
+                    ttl_secs.clamp(1, super::source_context::MAX_ATTESTATION_TTL_SECS);
+                cache.record(&review_id, context, clamped_ttl, now);
+                AdminWireResponse::Attested {
+                    review_id,
+                    generation,
+                    expires_unix: now.saturating_add(clamped_ttl),
                 }
             }
         }

@@ -83,6 +83,61 @@ pub use target_os::{TargetPlatform, TargetPlatformProbe, WindowsBridgeView};
 pub fn run_windows_authority_cli(args: &[String]) -> Result<(), String> {
     target_os::windows_bridge::run_authority_cli(args)
 }
+
+#[cfg(windows)]
+pub fn windows_enrollment_status(
+    target_id: String,
+) -> BridgeResult<target_os::windows_bridge::enrollment_manager::WindowsEnrollmentStatus> {
+    let root = target_os::windows_bridge::production_data_root()?;
+    let (bound, _effective) = ssh::BoundTarget::capture_with_effective(&target_id, None)?;
+    let (host, account, port) = bound.endpoint_identity();
+    Ok(
+        target_os::windows_bridge::enrollment_manager::inspect_enrollment_status(
+            &root,
+            host,
+            account,
+            port,
+            target_os::windows_bridge::unix_now(),
+        ),
+    )
+}
+
+#[cfg(windows)]
+pub fn windows_init_client_key(
+) -> BridgeResult<target_os::windows_bridge::enrollment_manager::ClientKeySummary> {
+    let root = target_os::windows_bridge::production_data_root()?;
+    target_os::windows_bridge::enrollment_manager::initialize_client_key(&root)
+}
+
+#[cfg(windows)]
+pub fn windows_import_enrollment(
+    target_id: String,
+    issuer_label: String,
+    expected_issuer_public_key_hex: String,
+    bundle_json: String,
+) -> BridgeResult<target_os::windows_bridge::enrollment_manager::ImportedEnrollmentSummary> {
+    let root = target_os::windows_bridge::production_data_root()?;
+    let (bound, _effective) = ssh::BoundTarget::capture_with_effective(&target_id, None)?;
+    let (host, account, port) = bound.endpoint_identity();
+    target_os::windows_bridge::enrollment_manager::import_owner_enrollment_bundle(
+        &root,
+        &issuer_label,
+        &expected_issuer_public_key_hex,
+        &bundle_json,
+        host,
+        account,
+        port,
+        target_os::windows_bridge::unix_now(),
+    )
+}
+
+#[cfg(windows)]
+pub fn windows_remove_enrollment(
+    review_id: String,
+) -> BridgeResult<target_os::windows_bridge::enrollment_manager::LocalRemovalOutcome> {
+    let root = target_os::windows_bridge::production_data_root()?;
+    target_os::windows_bridge::enrollment_manager::remove_local_enrollment(&root, &review_id)
+}
 #[path = "tooling/tool_adapter.rs"]
 pub mod tool_adapter;
 #[path = "tooling/tool_discovery.rs"]

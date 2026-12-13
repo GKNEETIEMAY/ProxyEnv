@@ -137,6 +137,7 @@ pub struct EnrolledHost {
     pub client_public_key: [u8; 32],
     pub remote_port_min: u16,
     pub remote_port_max: u16,
+    pub capabilities: Vec<String>,
     pub valid_from: u64,
     pub expires_at: u64,
     pub issuer: PolicyIssuer,
@@ -196,6 +197,32 @@ impl EnrolledHost {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub fn allows_network(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "network")
+    }
+
+    #[allow(dead_code)]
+    pub fn allows_ai(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "ai")
+    }
+
+    fn capabilities_valid(caps: &[String]) -> bool {
+        if caps.is_empty() || caps.len() > 2 {
+            return false;
+        }
+        let mut seen_network = false;
+        let mut seen_ai = false;
+        for cap in caps {
+            match cap.as_str() {
+                "network" if !seen_network => seen_network = true,
+                "ai" if !seen_ai => seen_ai = true,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub fn verify_bundle(
         bundle: &SignedEnrollmentBundle,
         trusted_issuer_keys: &[[u8; 32]],
@@ -218,7 +245,7 @@ impl EnrolledHost {
             || payload.remote_port_min < 1024
             || payload.remote_port_min > payload.remote_port_max
             || payload.valid_from >= payload.expires_at
-            || payload.capabilities != ["network"]
+            || !Self::capabilities_valid(&payload.capabilities)
             || payload.sshd_service_digest.len() != 64
             || payload.sshd_config_digest.len() != 64
             || payload.max_worst_case_cutoff_secs == 0
@@ -269,6 +296,7 @@ impl EnrolledHost {
             client_public_key,
             remote_port_min: payload.remote_port_min,
             remote_port_max: payload.remote_port_max,
+            capabilities: payload.capabilities,
             valid_from: payload.valid_from,
             expires_at: payload.expires_at,
             issuer: PolicyIssuer {
@@ -710,6 +738,18 @@ pub(super) enum AdminWireRequest {
         token_hex: String,
         payload: Box<OwnerEnrollmentPayload>,
     },
+    AttestSshSource {
+        version: u8,
+        token_hex: String,
+        review_id: String,
+        service_instance_id: String,
+        target_addr: String,
+        ssh_port: u16,
+        account: String,
+        source_addr: String,
+        generation: u64,
+        ttl_secs: u64,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -723,6 +763,11 @@ pub(super) enum AdminWireResponse {
     },
     Enrolled {
         bundle: SignedEnrollmentBundle,
+    },
+    Attested {
+        review_id: String,
+        generation: u64,
+        expires_unix: u64,
     },
     Error {
         code: String,

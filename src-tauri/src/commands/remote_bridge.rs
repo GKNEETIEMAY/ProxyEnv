@@ -267,6 +267,109 @@ pub async fn remote_bridge_windows_status(
     .await
 }
 
+#[cfg(windows)]
+#[tauri::command]
+pub async fn remote_bridge_windows_enrollment_status(
+    target_id: String,
+) -> CommandResult<serde_json::Value> {
+    run("stateRead", Some("windows"), move || {
+        let status = bridge::windows_enrollment_status(target_id)?;
+        serde_json::to_value(status).map_err(|_| "stateUnavailable".into())
+    })
+    .await
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn remote_bridge_windows_enrollment_status(
+    _target_id: String,
+) -> CommandResult<serde_json::Value> {
+    Err(command_error(
+        "targetUnsupported".into(),
+        "stateRead",
+        Some("windows"),
+    ))
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn remote_bridge_windows_init_client_key() -> CommandResult<serde_json::Value> {
+    run("windowsEnrollment", Some("windows"), move || {
+        let summary = bridge::windows_init_client_key()?;
+        serde_json::to_value(summary).map_err(|_| "stateUnavailable".into())
+    })
+    .await
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn remote_bridge_windows_init_client_key() -> CommandResult<serde_json::Value> {
+    Err(command_error(
+        "targetUnsupported".into(),
+        "windowsEnrollment",
+        Some("windows"),
+    ))
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn remote_bridge_windows_import_enrollment(
+    target_id: String,
+    issuer_label: String,
+    expected_issuer_public_key_hex: String,
+    bundle_json: String,
+) -> CommandResult<serde_json::Value> {
+    run("windowsEnrollment", Some("windows"), move || {
+        let imported = bridge::windows_import_enrollment(
+            target_id,
+            issuer_label,
+            expected_issuer_public_key_hex,
+            bundle_json,
+        )?;
+        serde_json::to_value(imported).map_err(|_| "stateUnavailable".into())
+    })
+    .await
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn remote_bridge_windows_import_enrollment(
+    _target_id: String,
+    _issuer_label: String,
+    _expected_issuer_public_key_hex: String,
+    _bundle_json: String,
+) -> CommandResult<serde_json::Value> {
+    Err(command_error(
+        "targetUnsupported".into(),
+        "windowsEnrollment",
+        Some("windows"),
+    ))
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn remote_bridge_windows_remove_enrollment(
+    review_id: String,
+) -> CommandResult<serde_json::Value> {
+    run("windowsEnrollment", Some("windows"), move || {
+        let outcome = bridge::windows_remove_enrollment(review_id)?;
+        serde_json::to_value(outcome).map_err(|_| "stateUnavailable".into())
+    })
+    .await
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn remote_bridge_windows_remove_enrollment(
+    _review_id: String,
+) -> CommandResult<serde_json::Value> {
+    Err(command_error(
+        "targetUnsupported".into(),
+        "windowsEnrollment",
+        Some("windows"),
+    ))
+}
+
 #[tauri::command]
 pub async fn remote_bridge_launch_windows_terminal(
     shell: String,

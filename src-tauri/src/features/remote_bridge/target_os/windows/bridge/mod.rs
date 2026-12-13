@@ -20,7 +20,11 @@ pub(in crate::features::remote_bridge) mod safety;
 #[cfg(windows)]
 pub(in crate::features::remote_bridge) mod transport;
 #[cfg(windows)]
-pub(in crate::features::remote_bridge) use authority::run_authority_cli;
+pub(in crate::features::remote_bridge) use authority::enrollment_manager;
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) use authority::{
+    production_data_root, run_authority_cli, unix_now,
+};
 #[cfg(all(windows, test))]
 mod tests_production;
 #[cfg(all(windows, test))]

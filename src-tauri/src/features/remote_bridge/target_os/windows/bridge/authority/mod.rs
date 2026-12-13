@@ -16,9 +16,12 @@
 #[cfg(windows)]
 mod cli;
 mod client;
+#[cfg(windows)]
+pub mod enrollment_manager;
 mod policy;
 mod protocol;
 mod server;
+pub mod source_context;
 mod state;
 mod supervision;
 
