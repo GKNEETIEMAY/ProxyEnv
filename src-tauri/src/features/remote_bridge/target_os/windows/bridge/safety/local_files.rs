@@ -290,7 +290,7 @@ fn pin_ancestors(parent: &Path) -> io::Result<Vec<File>> {
     Ok(handles)
 }
 
-pub(in super::super) struct PrivateDirectory {
+pub(in crate::features::remote_bridge) struct PrivateDirectory {
     // These handles prevent ancestor rename and deletion while this instance uses paths.
     _ancestors: Vec<File>,
     pub(super) directory: File,
@@ -300,7 +300,11 @@ pub(in super::super) struct PrivateDirectory {
 }
 
 impl PrivateDirectory {
-    pub(in super::super) fn new(path: &Path, create: bool, access: u32) -> io::Result<Self> {
+    pub(in crate::features::remote_bridge) fn new(
+        path: &Path,
+        create: bool,
+        access: u32,
+    ) -> io::Result<Self> {
         Self::open_tracked(path, create, access, &mut false)
     }
 

@@ -1,0 +1,1213 @@
+//! Comprehensive behavioral tests covering T18–T32 & T35 for the unified
+//! three-mode configuration restore engine.
+
+use super::{
+    engine::{ObservedResource, ResourceAdapter, RestoreEngine, UndoReceipt},
+    journal::{contains_secret_material, RecoveryJournal},
+    known_hosts::{
+        append_managed_known_host, remove_managed_known_host_cas, KnownHostsRemovalOutcome,
+    },
+    model::{
+        compute_change_set_digest, ExitRestoreMode, ManagedResourceKind, ManagedResourceRecord,
+        OriginalValue, PreviewItemAction, ResourceOwnership, ResourceState, TargetPlatformKind,
+        UndoAction,
+    },
+};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Barrier, Mutex,
+    },
+    thread,
+};
+
+struct TempRecoveryDir(PathBuf);
+
+impl TempRecoveryDir {
+    fn new(label: &str) -> Self {
+        let mut nonce = [0u8; 6];
+        let _ = getrandom::fill(&mut nonce);
+        let dir =
+            std::env::temp_dir().join(format!("routespan-rec-{label}-{}", hex::encode(nonce)));
+        fs::create_dir_all(&dir).expect("create temp recovery dir");
+        Self(dir)
+    }
+
+    fn journal_root(&self) -> PathBuf {
+        self.0.join("private-journal")
+    }
+}
+
+impl Drop for TempRecoveryDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct MockSystemState {
+    values: HashMap<String, Option<String>>,
+    in_use: HashMap<String, bool>,
+    reachable: bool,
+    privileged: bool,
+    auth_active: bool,
+    revoke_after_undo_of: Option<String>,
+    unverified_ids: HashMap<String, String>,
+    events: Vec<String>,
+}
+
+impl MockSystemState {
+    fn new() -> Self {
+        Self {
+            values: HashMap::new(),
+            in_use: HashMap::new(),
+            reachable: true,
+            privileged: true,
+            auth_active: true,
+            revoke_after_undo_of: None,
+            unverified_ids: HashMap::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl ResourceAdapter for MockSystemState {
+    fn inspect(&mut self, record: &ManagedResourceRecord) -> ObservedResource {
+        ObservedResource {
+            reachable: self.reachable,
+            privileged: self.privileged,
+            authorization_active: self.auth_active,
+            in_use_by_others: *self.in_use.get(&record.resource_id).unwrap_or(&false),
+            current_value: self.values.get(&record.resource_id).cloned().flatten(),
+        }
+    }
+
+    fn apply_undo(&mut self, record: &ManagedResourceRecord) -> UndoReceipt {
+        self.events.push(format!("undo:{}", record.resource_id));
+        if let Some(guidance) = self.unverified_ids.get(&record.resource_id) {
+            return UndoReceipt::UnverifiedPending {
+                guidance: guidance.clone(),
+            };
+        }
+        match &record.original_value {
+            OriginalValue::Known(val) => {
+                self.values
+                    .insert(record.resource_id.clone(), Some(val.clone()));
+            }
+            OriginalValue::Absent => {
+                self.values.insert(record.resource_id.clone(), None);
+            }
+            OriginalValue::Unknown => {
+                return UndoReceipt::Failed {
+                    reason: "unknownOriginalSnapshot".into(),
+                };
+            }
+        }
+        if self.revoke_after_undo_of.as_deref() == Some(record.resource_id.as_str()) {
+            self.auth_active = false;
+        }
+        UndoReceipt::Verified
+    }
+}
+
+fn seed_windows_session_journal(
+    journal: &RecoveryJournal,
+    device_id: &str,
+    openssh_was_preexisting: bool,
+) -> MockSystemState {
+    let mut sys = MockSystemState::new();
+    let now = 1_770_000_000u64;
+
+    // 1. OpenSSH Server install
+    let (install_orig, install_undo) = if openssh_was_preexisting {
+        (
+            OriginalValue::Known("Installed".into()),
+            UndoAction::ManualOnly,
+        )
+    } else {
+        (OriginalValue::Absent, UndoAction::UninstallPackage)
+    };
+    journal
+        .record_intent(
+            device_id,
+            "SHA256:test-fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-1",
+            1,
+            "res-openssh-install",
+            ManagedResourceKind::OpenSshServerInstall,
+            "OpenSSH.Server~~~~0.0.1.0",
+            install_orig,
+            "Installed",
+            if openssh_was_preexisting {
+                ResourceOwnership::ExternalManual
+            } else {
+                ResourceOwnership::ManagedBySession
+            },
+            vec![],
+            true,
+            install_undo,
+            Some("owner-approved".into()),
+            Some("Remove-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0".into()),
+            now,
+        )
+        .unwrap();
+    if !openssh_was_preexisting {
+        journal
+            .mark_applied(
+                device_id,
+                TargetPlatformKind::Windows,
+                "res-openssh-install",
+                "Installed",
+                now,
+            )
+            .unwrap();
+    }
+    sys.values
+        .insert("res-openssh-install".into(), Some("Installed".into()));
+
+    // 2. sshd service running (was Stopped)
+    journal
+        .record_intent(
+            device_id,
+            "SHA256:test-fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-1",
+            1,
+            "res-sshd-state",
+            ManagedResourceKind::SshdServiceState,
+            "sshd",
+            OriginalValue::Known("Stopped".into()),
+            "Running",
+            ResourceOwnership::ManagedBySession,
+            vec!["res-openssh-install".into()],
+            true,
+            UndoAction::StopService,
+            Some("owner-approved".into()),
+            Some("Stop-Service sshd".into()),
+            now,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            device_id,
+            TargetPlatformKind::Windows,
+            "res-sshd-state",
+            "Running",
+            now,
+        )
+        .unwrap();
+    sys.values
+        .insert("res-sshd-state".into(), Some("Running".into()));
+
+    // 3. Managed scoped firewall rule (was Absent)
+    journal
+        .record_intent(
+            device_id,
+            "SHA256:test-fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-1",
+            1,
+            "res-fw-rule",
+            ManagedResourceKind::FirewallRule,
+            "RouteSpan-OpenSSH-In-Public-22-192-0-2-42",
+            OriginalValue::Absent,
+            "Enabled:Public:TCP:22:192.0.2.42",
+            ResourceOwnership::ManagedBySession,
+            vec!["res-sshd-state".into()],
+            true,
+            UndoAction::RemoveCreated,
+            Some("single-ip-192.0.2.42".into()),
+            Some("Remove-NetFirewallRule -Name RouteSpan-OpenSSH-In-Public-22-192-0-2-42".into()),
+            now,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            device_id,
+            TargetPlatformKind::Windows,
+            "res-fw-rule",
+            "Enabled:Public:TCP:22:192.0.2.42",
+            now,
+        )
+        .unwrap();
+    sys.values.insert(
+        "res-fw-rule".into(),
+        Some("Enabled:Public:TCP:22:192.0.2.42".into()),
+    );
+
+    // 4. Network profile (was Public, changed by owner-approved action to Private)
+    journal
+        .record_intent(
+            device_id,
+            "SHA256:test-fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-1",
+            1,
+            "res-net-profile",
+            ManagedResourceKind::NetworkProfileCategory,
+            "Wi-Fi",
+            OriginalValue::Known("Public".into()),
+            "Private",
+            ResourceOwnership::ManagedBySession,
+            vec![],
+            true,
+            UndoAction::RestoreValue,
+            Some("owner-approved".into()),
+            Some("Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Public".into()),
+            now,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            device_id,
+            TargetPlatformKind::Windows,
+            "res-net-profile",
+            "Private",
+            now,
+        )
+        .unwrap();
+    sys.values
+        .insert("res-net-profile".into(), Some("Private".into()));
+
+    // 5. Newly added known_hosts entry (was Absent)
+    journal
+        .record_intent(
+            device_id,
+            "SHA256:test-fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-1",
+            1,
+            "res-known-hosts",
+            ManagedResourceKind::KnownHostsEntry,
+            "192.0.2.50 ssh-ed25519",
+            OriginalValue::Absent,
+            "192.0.2.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest routespan-managed-1",
+            ResourceOwnership::ManagedBySession,
+            vec![],
+            true,
+            UndoAction::RemoveLine,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            device_id,
+            TargetPlatformKind::Windows,
+            "res-known-hosts",
+            "192.0.2.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest routespan-managed-1",
+            now,
+        )
+        .unwrap();
+    sys.values.insert(
+        "res-known-hosts".into(),
+        Some("192.0.2.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest routespan-managed-1".into()),
+    );
+
+    // 6. AI tool config (was original-claude-cfg)
+    journal
+        .record_intent(
+            device_id,
+            "SHA256:test-fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-1",
+            1,
+            "res-ai-config",
+            ManagedResourceKind::AiToolConfig,
+            "claude/settings.json",
+            OriginalValue::Known("original-claude-cfg".into()),
+            "bridged-claude-cfg",
+            ResourceOwnership::ManagedBySession,
+            vec![],
+            true,
+            UndoAction::RestoreValue,
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            device_id,
+            TargetPlatformKind::Windows,
+            "res-ai-config",
+            "bridged-claude-cfg",
+            now,
+        )
+        .unwrap();
+    sys.values
+        .insert("res-ai-config".into(), Some("bridged-claude-cfg".into()));
+
+    sys
+}
+
+#[test]
+fn df_t18_and_t19_full_restore_respects_preexisting_software_and_rolls_back_session_additions() {
+    let tmp = TempRecoveryDir::new("t18-t19");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+
+    // T18: Pre-existing OpenSSH is NEVER uninstalled on FullRestore.
+    let mut sys_pre = seed_windows_session_journal(&journal, "dev-preexisting", true);
+    let profile_pre = journal
+        .load_profile("dev-preexisting", TargetPlatformKind::Windows, 100)
+        .unwrap();
+    let preview_pre = RestoreEngine::build_preview(&profile_pre, 1, &ExitRestoreMode::FullRestore);
+    assert!(preview_pre.can_execute);
+    let openssh_item = preview_pre
+        .items
+        .iter()
+        .find(|i| i.resource_id == "res-openssh-install")
+        .unwrap();
+    assert_eq!(openssh_item.selected_action, PreviewItemAction::ManualOnly);
+    assert!(!openssh_item.auto_restorable);
+
+    let report_pre = RestoreEngine::execute(
+        &journal,
+        "dev-preexisting",
+        TargetPlatformKind::Windows,
+        1,
+        &preview_pre.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        101,
+        || {},
+        &mut sys_pre,
+    )
+    .unwrap();
+    assert!(report_pre.data_plane_closed);
+    assert_eq!(
+        sys_pre
+            .values
+            .get("res-openssh-install")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Installed"),
+        "T18: pre-existing OpenSSH installation must NOT be uninstalled"
+    );
+    assert_eq!(
+        sys_pre
+            .values
+            .get("res-sshd-state")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Stopped")
+    );
+    assert_eq!(sys_pre.values.get("res-fw-rule").cloned().flatten(), None);
+
+    // T19: Newly installed OpenSSH with valid Absent snapshot and zero dependencies IS rolled back last on FullRestore.
+    let mut sys_new = seed_windows_session_journal(&journal, "dev-newly-installed", false);
+    let profile_new = journal
+        .load_profile("dev-newly-installed", TargetPlatformKind::Windows, 200)
+        .unwrap();
+    let preview_new = RestoreEngine::build_preview(&profile_new, 2, &ExitRestoreMode::FullRestore);
+    let report_new = RestoreEngine::execute(
+        &journal,
+        "dev-newly-installed",
+        TargetPlatformKind::Windows,
+        2,
+        &preview_new.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        201,
+        || {},
+        &mut sys_new,
+    )
+    .unwrap();
+    assert!(report_new
+        .items
+        .iter()
+        .all(|i| i.final_state == ResourceState::Restored));
+    assert_eq!(
+        sys_new.values.get("res-openssh-install").cloned().flatten(),
+        None
+    );
+    // T30: Inverse order verified — AI config first, firewall/sshd/network/OpenSSH install strictly last!
+    assert_eq!(
+        sys_new.events,
+        vec![
+            "undo:res-ai-config",
+            "undo:res-known-hosts",
+            "undo:res-fw-rule",
+            "undo:res-sshd-state",
+            "undo:res-net-profile",
+            "undo:res-openssh-install",
+        ]
+    );
+}
+
+#[test]
+fn df_t20_partial_restore_acceptance_keeps_openssh_restores_sshd_public_fw_and_new_known_hosts() {
+    let tmp = TempRecoveryDir::new("t20");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let mut sys = seed_windows_session_journal(&journal, "dev-t20", false);
+
+    let mode = ExitRestoreMode::PartialRestore {
+        retain_resource_ids: vec!["res-openssh-install".into()],
+    };
+    let profile = journal
+        .load_profile("dev-t20", TargetPlatformKind::Windows, 300)
+        .unwrap();
+    let preview = RestoreEngine::build_preview(&profile, 3, &mode);
+    assert!(preview.can_execute);
+    assert!(preview.conflicts.is_empty());
+
+    let mut cutoff_called = false;
+    let report = RestoreEngine::execute(
+        &journal,
+        "dev-t20",
+        TargetPlatformKind::Windows,
+        3,
+        &preview.change_set_digest,
+        &mode,
+        301,
+        || {
+            cutoff_called = true;
+        },
+        &mut sys,
+    )
+    .unwrap();
+    assert!(cutoff_called);
+    assert!(report.data_plane_closed);
+
+    // Core T20 acceptance assertions:
+    // - OpenSSH Server installation RETAINED
+    assert_eq!(
+        sys.values
+            .get("res-openssh-install")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Installed")
+    );
+    // - sshd STOPPED
+    assert_eq!(
+        sys.values
+            .get("res-sshd-state")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Stopped")
+    );
+    // - Network category RESTORED to Public
+    assert_eq!(
+        sys.values
+            .get("res-net-profile")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Public")
+    );
+    // - Product-managed firewall rule REMOVED
+    assert_eq!(sys.values.get("res-fw-rule").cloned().flatten(), None);
+    // - Newly added known_hosts record REMOVED
+    assert_eq!(sys.values.get("res-known-hosts").cloned().flatten(), None);
+    // - AI config RESTORED
+    assert_eq!(
+        sys.values
+            .get("res-ai-config")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("original-claude-cfg")
+    );
+
+    let find = |id: &str| {
+        report
+            .items
+            .iter()
+            .find(|i| i.resource_id == id)
+            .unwrap()
+            .final_state
+    };
+    assert_eq!(find("res-openssh-install"), ResourceState::Retained);
+    assert_eq!(find("res-sshd-state"), ResourceState::Restored);
+    assert_eq!(find("res-net-profile"), ResourceState::Restored);
+    assert_eq!(find("res-fw-rule"), ResourceState::Restored);
+    assert_eq!(find("res-known-hosts"), ResourceState::Restored);
+    assert_eq!(find("res-ai-config"), ResourceState::Restored);
+}
+
+#[test]
+fn df_t21_retain_mode_always_cuts_off_data_plane_and_keeps_only_static_configs() {
+    let tmp = TempRecoveryDir::new("t21");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let mut sys = seed_windows_session_journal(&journal, "dev-t21", false);
+    let profile = journal
+        .load_profile("dev-t21", TargetPlatformKind::Windows, 400)
+        .unwrap();
+    let preview = RestoreEngine::build_preview(&profile, 4, &ExitRestoreMode::RetainConfiguration);
+    assert!(preview.data_plane_cutoff_always);
+
+    let cutoff_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&cutoff_hits);
+    let report = RestoreEngine::execute(
+        &journal,
+        "dev-t21",
+        TargetPlatformKind::Windows,
+        4,
+        &preview.change_set_digest,
+        &ExitRestoreMode::RetainConfiguration,
+        401,
+        move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        },
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(cutoff_hits.load(Ordering::SeqCst), 1);
+    assert!(report.data_plane_closed);
+    assert!(sys.events.is_empty());
+    assert!(report
+        .items
+        .iter()
+        .all(|i| i.final_state == ResourceState::Retained));
+}
+
+#[test]
+fn df_t22_and_t26_unknown_snapshot_and_manual_changes_are_never_guessed_or_overwritten() {
+    let tmp = TempRecoveryDir::new("t22-t26");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let mut sys = MockSystemState::new();
+    journal
+        .record_intent(
+            "dev-manual",
+            "fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "s1",
+            1,
+            "res-unknown-net",
+            ManagedResourceKind::NetworkProfileCategory,
+            "Ethernet",
+            OriginalValue::Unknown,
+            "Private",
+            ResourceOwnership::ManagedBySession,
+            vec![],
+            true,
+            UndoAction::RestoreValue,
+            None,
+            Some("Check network profile manually".into()),
+            500,
+        )
+        .unwrap();
+    journal
+        .record_intent(
+            "dev-manual",
+            "fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "s1",
+            1,
+            "res-external-fw",
+            ManagedResourceKind::FirewallRule,
+            "ThirdParty-SSH-Rule",
+            OriginalValue::Known("Enabled".into()),
+            "Enabled",
+            ResourceOwnership::ExternalManual,
+            vec![],
+            false,
+            UndoAction::RemoveCreated,
+            None,
+            Some("Manually created outside RouteSpan".into()),
+            500,
+        )
+        .unwrap();
+    sys.values
+        .insert("res-unknown-net".into(), Some("Private".into()));
+    sys.values
+        .insert("res-external-fw".into(), Some("Enabled".into()));
+
+    let profile = journal
+        .load_profile("dev-manual", TargetPlatformKind::Windows, 501)
+        .unwrap();
+    let preview = RestoreEngine::build_preview(&profile, 1, &ExitRestoreMode::FullRestore);
+    let report = RestoreEngine::execute(
+        &journal,
+        "dev-manual",
+        TargetPlatformKind::Windows,
+        1,
+        &preview.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        502,
+        || {},
+        &mut sys,
+    )
+    .unwrap();
+    assert!(
+        sys.events.is_empty(),
+        "never auto-write unknown or external manual resources"
+    );
+    assert!(report
+        .items
+        .iter()
+        .all(|i| i.final_state == ResourceState::ManualOnly));
+    assert_eq!(
+        sys.values
+            .get("res-unknown-net")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Private")
+    );
+    assert_eq!(
+        sys.values
+            .get("res-external-fw")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Enabled")
+    );
+}
+
+#[test]
+fn df_t23_external_modification_and_multi_user_occupancy_trigger_conflict_without_overwriting() {
+    let tmp = TempRecoveryDir::new("t23");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let mut sys = seed_windows_session_journal(&journal, "dev-t23", true);
+
+    // Simulate external modification to AI config & another user actively using sshd!
+    sys.values
+        .insert("res-ai-config".into(), Some("user-hand-edited-cfg".into()));
+    sys.in_use.insert("res-sshd-state".into(), true);
+
+    let profile = journal
+        .load_profile("dev-t23", TargetPlatformKind::Windows, 600)
+        .unwrap();
+    let preview = RestoreEngine::build_preview(&profile, 1, &ExitRestoreMode::FullRestore);
+    let report = RestoreEngine::execute(
+        &journal,
+        "dev-t23",
+        TargetPlatformKind::Windows,
+        1,
+        &preview.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        601,
+        || {},
+        &mut sys,
+    )
+    .unwrap();
+    let ai_res = report
+        .items
+        .iter()
+        .find(|i| i.resource_id == "res-ai-config")
+        .unwrap();
+    let sshd_res = report
+        .items
+        .iter()
+        .find(|i| i.resource_id == "res-sshd-state")
+        .unwrap();
+    assert_eq!(ai_res.final_state, ResourceState::Conflict);
+    assert_eq!(ai_res.reason.as_deref(), Some("externalModification"));
+    assert_eq!(sshd_res.final_state, ResourceState::Conflict);
+    assert_eq!(sshd_res.reason.as_deref(), Some("inUseByOtherSession"));
+    assert_eq!(
+        sys.values
+            .get("res-ai-config")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("user-hand-edited-cfg")
+    );
+    assert_eq!(
+        sys.values
+            .get("res-sshd-state")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Running")
+    );
+}
+
+#[test]
+fn df_t24_partial_restore_blocks_illegal_dependency_combinations() {
+    let tmp = TempRecoveryDir::new("t24");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let mut sys = seed_windows_session_journal(&journal, "dev-t24", false);
+
+    // Illegal: retain sshd running while uninstalling OpenSSH Server!
+    let illegal_mode = ExitRestoreMode::PartialRestore {
+        retain_resource_ids: vec!["res-sshd-state".into()],
+    };
+    let profile = journal
+        .load_profile("dev-t24", TargetPlatformKind::Windows, 700)
+        .unwrap();
+    let preview = RestoreEngine::build_preview(&profile, 1, &illegal_mode);
+    assert!(!preview.can_execute);
+    assert!(!preview.conflicts.is_empty());
+
+    let err = RestoreEngine::execute(
+        &journal,
+        "dev-t24",
+        TargetPlatformKind::Windows,
+        1,
+        &preview.change_set_digest,
+        &illegal_mode,
+        701,
+        || {},
+        &mut sys,
+    )
+    .unwrap_err();
+    assert_eq!(err, "restoreDependencyConflict");
+    assert!(sys.events.is_empty());
+}
+
+#[test]
+fn df_t25_known_hosts_surgical_removal_preserves_existing_records_and_rejects_system_keys() {
+    let tmp = TempRecoveryDir::new("t25");
+    let kh_path = tmp.0.join("known_hosts");
+    let preexisting = "192.0.2.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPreExistingHostKey\n198.51.100.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherHost\n";
+    fs::write(&kh_path, preexisting).unwrap();
+
+    let (entry, added) = append_managed_known_host(
+        &kh_path,
+        "192.0.2.50",
+        "ssh-ed25519",
+        "AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanAddedKey",
+        "routespan-managed-1",
+    )
+    .unwrap();
+    assert!(added);
+
+    // Surgical removal removes ONLY our exact line and leaves pre-existing same-IP line intact!
+    let outcome =
+        remove_managed_known_host_cas(&kh_path, &entry.canonical_line, &entry.line_checksum)
+            .unwrap();
+    assert_eq!(outcome, KnownHostsRemovalOutcome::Removed);
+    let after = fs::read_to_string(&kh_path).unwrap();
+    assert_eq!(after, preexisting);
+
+    // Re-add, then externally tamper with our line -> CAS refuses removal with ConflictModified!
+    let (entry2, _) = append_managed_known_host(
+        &kh_path,
+        "192.0.2.50",
+        "ssh-ed25519",
+        "AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanAddedKey2",
+        "routespan-managed-2",
+    )
+    .unwrap();
+    let tampered = fs::read_to_string(&kh_path).unwrap().replace(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanAddedKey2",
+        "AAAAC3NzaC1lZDI1NTE5AAAAITampered",
+    );
+    fs::write(&kh_path, &tampered).unwrap();
+    assert_eq!(
+        remove_managed_known_host_cas(&kh_path, &entry2.canonical_line, &entry2.line_checksum)
+            .unwrap(),
+        KnownHostsRemovalOutcome::ConflictModified
+    );
+
+    // System host key files MUST NEVER be touched.
+    let sys_key = tmp.0.join("ssh_host_ed25519_key.pub");
+    assert_eq!(
+        remove_managed_known_host_cas(&sys_key, &entry2.canonical_line, &entry2.line_checksum)
+            .unwrap_err(),
+        "unsafePath"
+    );
+}
+
+#[test]
+fn df_t27_repeated_retain_and_reconnect_preserves_earliest_original_baseline() {
+    let tmp = TempRecoveryDir::new("t27");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let mut sys = seed_windows_session_journal(&journal, "dev-t27", false);
+
+    // Session 1: Retain everything (OpenSSH was Absent, Network was Public, sshd was Stopped).
+    let p1 = journal
+        .load_profile("dev-t27", TargetPlatformKind::Windows, 800)
+        .unwrap();
+    let prev1 = RestoreEngine::build_preview(&p1, 1, &ExitRestoreMode::RetainConfiguration);
+    RestoreEngine::execute(
+        &journal,
+        "dev-t27",
+        TargetPlatformKind::Windows,
+        1,
+        &prev1.change_set_digest,
+        &ExitRestoreMode::RetainConfiguration,
+        801,
+        || {},
+        &mut sys,
+    )
+    .unwrap();
+
+    // Session 2: Reconnect observes "Private" (the previously retained value) as current,
+    // and records new intent — earliest original ("Public") MUST be preserved!
+    journal
+        .record_intent(
+            "dev-t27",
+            "SHA256:test-fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-2",
+            2,
+            "res-net-profile",
+            ManagedResourceKind::NetworkProfileCategory,
+            "Wi-Fi",
+            OriginalValue::Known("Private".into()), // would clobber if T27 guard were missing!
+            "Private",
+            ResourceOwnership::ManagedBySession,
+            vec![],
+            true,
+            UndoAction::RestoreValue,
+            Some("owner-approved".into()),
+            None,
+            810,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            "dev-t27",
+            TargetPlatformKind::Windows,
+            "res-net-profile",
+            "Private",
+            811,
+        )
+        .unwrap();
+
+    // Now run FullRestore later -> network profile MUST return to original "Public"!
+    let p2 = journal
+        .load_profile("dev-t27", TargetPlatformKind::Windows, 812)
+        .unwrap();
+    let net_rec = p2
+        .records
+        .iter()
+        .find(|r| r.resource_id == "res-net-profile")
+        .unwrap();
+    assert_eq!(
+        net_rec.original_value,
+        OriginalValue::Known("Public".into())
+    );
+    assert_eq!(
+        net_rec.ownership,
+        ResourceOwnership::RetainedFromPriorSession
+    );
+
+    let prev2 = RestoreEngine::build_preview(&p2, 2, &ExitRestoreMode::FullRestore);
+    RestoreEngine::execute(
+        &journal,
+        "dev-t27",
+        TargetPlatformKind::Windows,
+        2,
+        &prev2.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        813,
+        || {},
+        &mut sys,
+    )
+    .unwrap();
+    assert_eq!(
+        sys.values
+            .get("res-net-profile")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Public")
+    );
+}
+
+#[test]
+fn df_t28_t29_t30_t32_crash_reconciliation_offline_pending_unverified_and_mid_restore_revocation() {
+    let tmp = TempRecoveryDir::new("t28-32");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+
+    // T28: Crash before write (Prepared, live value still at Original) & crash after write before receipt (Prepared, live value == written).
+    let mut sys = MockSystemState::new();
+    journal
+        .record_intent(
+            "dev-crash",
+            "fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "s1",
+            1,
+            "res-before-write",
+            ManagedResourceKind::FirewallRule,
+            "RuleA",
+            OriginalValue::Absent,
+            "Enabled",
+            ResourceOwnership::ManagedBySession,
+            vec![],
+            true,
+            UndoAction::RemoveCreated,
+            None,
+            None,
+            900,
+        )
+        .unwrap();
+    journal
+        .record_intent(
+            "dev-crash",
+            "fp",
+            "alice",
+            TargetPlatformKind::Windows,
+            "s1",
+            1,
+            "res-after-write",
+            ManagedResourceKind::SshdServiceState,
+            "sshd",
+            OriginalValue::Known("Stopped".into()),
+            "Running",
+            ResourceOwnership::ManagedBySession,
+            vec![],
+            true,
+            UndoAction::StopService,
+            None,
+            None,
+            900,
+        )
+        .unwrap();
+    sys.values.insert("res-before-write".into(), None); // never written before crash
+    sys.values
+        .insert("res-after-write".into(), Some("Running".into())); // written before crash
+
+    let p_crash = journal
+        .load_profile("dev-crash", TargetPlatformKind::Windows, 901)
+        .unwrap();
+    let prev_crash = RestoreEngine::build_preview(&p_crash, 1, &ExitRestoreMode::FullRestore);
+    let rep_crash = RestoreEngine::execute(
+        &journal,
+        "dev-crash",
+        TargetPlatformKind::Windows,
+        1,
+        &prev_crash.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        902,
+        || {},
+        &mut sys,
+    )
+    .unwrap();
+    assert!(rep_crash
+        .items
+        .iter()
+        .all(|i| i.final_state == ResourceState::Restored));
+    assert_eq!(
+        sys.events,
+        vec!["undo:res-after-write"],
+        "only actually written resource gets undone"
+    );
+
+    // T29: Offline / unreachable device -> data plane STILL closes, resources honestly Pending with retry!
+    let mut sys_offline = seed_windows_session_journal(&journal, "dev-offline", true);
+    sys_offline.reachable = false;
+    let p_off = journal
+        .load_profile("dev-offline", TargetPlatformKind::Windows, 910)
+        .unwrap();
+    let prev_off = RestoreEngine::build_preview(&p_off, 1, &ExitRestoreMode::FullRestore);
+    let rep_off = RestoreEngine::execute(
+        &journal,
+        "dev-offline",
+        TargetPlatformKind::Windows,
+        1,
+        &prev_off.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        911,
+        || {},
+        &mut sys_offline,
+    )
+    .unwrap();
+    assert!(rep_off.data_plane_closed);
+    assert!(rep_off.has_pending_or_conflict());
+    assert!(rep_off
+        .items
+        .iter()
+        .filter(|i| i.resource_id != "res-openssh-install")
+        .all(|i| i.final_state == ResourceState::Pending));
+
+    // Retry once target comes back online -> cleanly completes!
+    sys_offline.reachable = true;
+    let p_retry = journal
+        .load_profile("dev-offline", TargetPlatformKind::Windows, 912)
+        .unwrap();
+    let prev_retry = RestoreEngine::build_preview(&p_retry, 2, &ExitRestoreMode::FullRestore);
+    let rep_retry = RestoreEngine::execute(
+        &journal,
+        "dev-offline",
+        TargetPlatformKind::Windows,
+        2,
+        &prev_retry.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        913,
+        || {},
+        &mut sys_offline,
+    )
+    .unwrap();
+    assert!(!rep_retry.has_pending_or_conflict());
+
+    // T30 unverified receipt + T32 mid-restore authorization revocation stop!
+    let mut sys_revoke = seed_windows_session_journal(&journal, "dev-revoke", false);
+    sys_revoke.unverified_ids.insert(
+        "res-known-hosts".into(),
+        "Verify known_hosts manually".into(),
+    );
+    sys_revoke.revoke_after_undo_of = Some("res-ai-config".into());
+    let p_rev = journal
+        .load_profile("dev-revoke", TargetPlatformKind::Windows, 920)
+        .unwrap();
+    let prev_rev = RestoreEngine::build_preview(&p_rev, 1, &ExitRestoreMode::FullRestore);
+    let rep_rev = RestoreEngine::execute(
+        &journal,
+        "dev-revoke",
+        TargetPlatformKind::Windows,
+        1,
+        &prev_rev.change_set_digest,
+        &ExitRestoreMode::FullRestore,
+        921,
+        || {},
+        &mut sys_revoke,
+    )
+    .unwrap();
+    assert!(rep_rev.halted_by_revocation);
+    assert_eq!(
+        sys_revoke.events,
+        vec!["undo:res-ai-config"],
+        "T32: once authorization is revoked mid-restore, ZERO subsequent resources may be mutated"
+    );
+    assert!(rep_rev
+        .items
+        .iter()
+        .filter(|i| i.resource_id != "res-ai-config")
+        .all(|i| i.final_state == ResourceState::Pending));
+}
+
+#[test]
+fn df_t31_and_t35_stale_digest_concurrent_guard_and_secret_redaction() {
+    let tmp = TempRecoveryDir::new("t31-t35");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+
+    // T35: Journal rejects any secret-like content (private keys, tokens, passwords).
+    for secret in [
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "x-proxyenv-session: abc123",
+        "Authorization: Bearer sk-secret",
+        "password=my-secret",
+    ] {
+        assert!(contains_secret_material(secret));
+        let err = journal
+            .record_intent(
+                "dev-secret",
+                "fp",
+                "alice",
+                TargetPlatformKind::Windows,
+                "s1",
+                1,
+                "res-bad",
+                ManagedResourceKind::AiToolConfig,
+                "cfg",
+                OriginalValue::Absent,
+                secret,
+                ResourceOwnership::ManagedBySession,
+                vec![],
+                true,
+                UndoAction::RestoreValue,
+                None,
+                None,
+                1000,
+            )
+            .unwrap_err();
+        assert_eq!(err, "unsafePath");
+    }
+
+    // T31: Concurrent exit attempts racing on the same preview digest — only the single-flight winner executes; stale digest fails closed!
+    let _sys = seed_windows_session_journal(&journal, "dev-race", false);
+    let profile = journal
+        .load_profile("dev-race", TargetPlatformKind::Windows, 1010)
+        .unwrap();
+    let digest = compute_change_set_digest("dev-race", &profile.records);
+    let gate = Arc::new(Mutex::new(false));
+    let barrier = Arc::new(Barrier::new(2));
+    let successes = Arc::new(AtomicUsize::new(0));
+    let rejected = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let j = journal.clone();
+        let d = digest.clone();
+        let g = Arc::clone(&gate);
+        let b = Arc::clone(&barrier);
+        let ok = Arc::clone(&successes);
+        let err = Arc::clone(&rejected);
+        handles.push(thread::spawn(move || {
+            let mut local_sys = MockSystemState::new();
+            local_sys
+                .values
+                .insert("res-openssh-install".into(), Some("Installed".into()));
+            local_sys
+                .values
+                .insert("res-sshd-state".into(), Some("Running".into()));
+            local_sys.values.insert(
+                "res-fw-rule".into(),
+                Some("Enabled:Public:TCP:22:192.0.2.42".into()),
+            );
+            local_sys
+                .values
+                .insert("res-net-profile".into(), Some("Private".into()));
+            local_sys.values.insert(
+                "res-known-hosts".into(),
+                Some(
+                    "192.0.2.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest routespan-managed-1"
+                        .into(),
+                ),
+            );
+            local_sys
+                .values
+                .insert("res-ai-config".into(), Some("bridged-claude-cfg".into()));
+            b.wait();
+            // Serialize under single-flight lock (mirroring Store single-flight guard).
+            let mut in_flight = g.lock().unwrap();
+            if *in_flight {
+                err.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            *in_flight = true;
+            let res = RestoreEngine::execute(
+                &j,
+                "dev-race",
+                TargetPlatformKind::Windows,
+                1,
+                &d,
+                &ExitRestoreMode::FullRestore,
+                1011,
+                || {},
+                &mut local_sys,
+            );
+            *in_flight = false;
+            drop(in_flight);
+            if res.is_ok() {
+                ok.fetch_add(1, Ordering::SeqCst);
+            } else {
+                err.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(successes.load(Ordering::SeqCst), 1);
+    assert_eq!(rejected.load(Ordering::SeqCst), 1);
+
+    // D-F19: macOS reserved contract fails closed cleanly.
+    let mut sys_mac = MockSystemState::new();
+    let mac_err = RestoreEngine::execute(
+        &journal,
+        "dev-mac",
+        TargetPlatformKind::MacOsReserved,
+        1,
+        "any",
+        &ExitRestoreMode::FullRestore,
+        1020,
+        || {},
+        &mut sys_mac,
+    )
+    .unwrap_err();
+    assert_eq!(mac_err, "platformReserved");
+    let _ = AtomicBool::new(false);
+}

@@ -22,6 +22,8 @@ use migration::{migrate_network_upstream_with, migrate_network_upstream_with_tx}
 mod codex_relay;
 #[path = "configuration/config_transaction.rs"]
 mod config_transaction;
+#[path = "configuration/recovery/mod.rs"]
+pub mod recovery;
 use config_transaction::{config_apply_locked, config_preview_locked, verify_tool_for_generation};
 pub use config_transaction::{config_restore, config_restore_preview};
 #[path = "runtime/connections.rs"]
@@ -489,6 +491,7 @@ struct Store {
     profile_syncing: Option<ProfileSyncTask>,
     profile_sync_ticket: u64,
     connect_started_at: Option<Instant>,
+    recovery_in_flight: bool,
 }
 
 impl Default for Store {
@@ -540,6 +543,7 @@ impl Default for Store {
             profile_syncing: None,
             profile_sync_ticket: 0,
             connect_started_at: None,
+            recovery_in_flight: false,
         }
     }
 }
@@ -3883,6 +3887,163 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     ssh::cancel_probes(None, None);
     ssh::clear_verified_platforms();
     Ok(exposed_state_summary(&state))
+}
+
+struct RecoveryFlightGuard;
+impl Drop for RecoveryFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = lock() {
+            state.recovery_in_flight = false;
+        }
+    }
+}
+
+fn recovery_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn disconnect_preview(
+    mode: recovery::ExitRestoreMode,
+) -> BridgeResult<recovery::RestorePreview> {
+    let (device_id, platform, generation) = {
+        let state = lock()?;
+        let device_id = state
+            .summary
+            .target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .ok_or("bridgeUnavailable")?;
+        let platform = recovery::platform_kind_from_target(state.summary.target_platform);
+        (device_id, platform, state.connection_generation)
+    };
+    let journal = recovery::RecoveryJournal::open_default()?;
+    let profile = journal.load_profile(&device_id, platform, recovery_now_secs())?;
+    Ok(recovery::RestoreEngine::build_preview(
+        &profile, generation, &mode,
+    ))
+}
+
+pub fn disconnect_with_mode(
+    request: recovery::DisconnectWithModeRequest,
+) -> BridgeResult<recovery::DisconnectWithModeResult> {
+    if !request.confirmed {
+        return Err("confirmationRequired".into());
+    }
+    let (device_id, platform, generation, reachable) = {
+        let mut state = lock()?;
+        if state.recovery_in_flight {
+            return Err("restoreInProgress".into());
+        }
+        if state.connection_generation != request.generation {
+            return Err("restorePreviewStale".into());
+        }
+        let device_id = state
+            .summary
+            .target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .ok_or("bridgeUnavailable")?;
+        let platform = recovery::platform_kind_from_target(state.summary.target_platform);
+        let reachable = state.reachable;
+        state.recovery_in_flight = true;
+        (device_id, platform, state.connection_generation, reachable)
+    };
+    let _guard = RecoveryFlightGuard;
+
+    let journal = recovery::RecoveryJournal::open_default()?;
+    let mut adapter = recovery::LiveRecoveryAdapter::new(None, reachable);
+    let mut disconnected_summary: Option<Summary> = None;
+    let mut disconnect_error: Option<String> = None;
+
+    let report = recovery::RestoreEngine::execute(
+        &journal,
+        &device_id,
+        platform,
+        generation,
+        &request.change_set_digest,
+        &request.mode,
+        recovery_now_secs(),
+        || match disconnect(true) {
+            Ok(summary) => disconnected_summary = Some(summary),
+            Err(err) => disconnect_error = Some(err),
+        },
+        &mut adapter,
+    )?;
+
+    if let Some(err) = disconnect_error {
+        return Err(err);
+    }
+    let summary = match disconnected_summary {
+        Some(summary) => summary,
+        None => summary()?,
+    };
+    Ok(recovery::DisconnectWithModeResult { summary, report })
+}
+
+pub fn device_recovery_profile(
+    device_id: String,
+    platform: Option<recovery::TargetPlatformKind>,
+) -> BridgeResult<recovery::DeviceRecoveryProfile> {
+    let journal = recovery::RecoveryJournal::open_default()?;
+    journal.load_profile(
+        &device_id,
+        platform.unwrap_or(recovery::TargetPlatformKind::Windows),
+        recovery_now_secs(),
+    )
+}
+
+pub fn save_restore_preference(
+    device_id: String,
+    platform: Option<recovery::TargetPlatformKind>,
+    default_mode: recovery::ExitRestoreModeKind,
+    default_retain_kinds: Vec<recovery::ManagedResourceKind>,
+) -> BridgeResult<recovery::DeviceRecoveryProfile> {
+    let journal = recovery::RecoveryJournal::open_default()?;
+    journal.save_preference(
+        &device_id,
+        platform.unwrap_or(recovery::TargetPlatformKind::Windows),
+        default_mode,
+        default_retain_kinds,
+        recovery_now_secs(),
+    )
+}
+
+pub fn restore_retained_settings(
+    request: recovery::RestoreRetainedRequest,
+) -> BridgeResult<recovery::RestoreReport> {
+    {
+        let mut state = lock()?;
+        if state.recovery_in_flight {
+            return Err("restoreInProgress".into());
+        }
+        state.recovery_in_flight = true;
+    }
+    let _guard = RecoveryFlightGuard;
+
+    let journal = recovery::RecoveryJournal::open_default()?;
+    let now = recovery_now_secs();
+    let profile = journal.load_profile(
+        &request.device_id,
+        recovery::TargetPlatformKind::Windows,
+        now,
+    )?;
+    if profile.revision != request.expected_revision {
+        return Err("restorePreviewStale".into());
+    }
+    let mut adapter = recovery::LiveRecoveryAdapter::new(None, false);
+    recovery::RestoreEngine::execute(
+        &journal,
+        &request.device_id,
+        profile.platform,
+        profile.revision,
+        &request.change_set_digest,
+        &request.mode,
+        now,
+        || {},
+        &mut adapter,
+    )
 }
 
 pub fn retry_reconnect() -> BridgeResult<Summary> {

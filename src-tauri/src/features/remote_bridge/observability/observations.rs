@@ -65,7 +65,10 @@ impl ErrorCategory {
             | "aiMigrationInProgress"
             | "ccInstanceAmbiguous"
             | "ccPortOccupied"
-            | "reconnectInProgress" => Self::Conflict,
+            | "reconnectInProgress"
+            | "restorePreviewStale"
+            | "restoreDependencyConflict"
+            | "restoreInProgress" => Self::Conflict,
             "remoteUnsupported"
             | "proxyProtocolIncompatible"
             | "ccVersionUnknown"

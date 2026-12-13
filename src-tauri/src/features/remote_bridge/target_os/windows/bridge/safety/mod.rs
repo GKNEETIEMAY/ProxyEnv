@@ -4,6 +4,8 @@ pub(super) mod frozen_resources;
 #[cfg(windows)]
 pub(super) mod local_files;
 #[cfg(windows)]
+pub(in crate::features::remote_bridge) use local_files::PrivateDirectory;
+#[cfg(windows)]
 pub(super) mod owned_process;
 #[cfg(all(windows, test))]
 pub(in crate::features::remote_bridge) use owned_process::capture_ssh_probe;
