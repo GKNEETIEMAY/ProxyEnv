@@ -107,6 +107,11 @@ function resetSessionCopyFeedback() {
 }
 const vscodeOpened = ref(false);
 const mobaOpened = ref(false);
+let autoDiscoverInFlight = false;
+let lastAutoDiscoverAt = 0;
+let autoDiscoverAfterVscodeCount = 0;
+const AUTO_DISCOVER_COOLDOWN_MS = 15_000;
+const MAX_POST_VSCODE_AUTO_DISCOVERS = 6;
 const authCopyState = ref<"idle" | "copied" | "failed">("idle");
 const advancedView = ref(false);
 const contentFields = ref<HTMLFieldSetElement>();
@@ -394,8 +399,54 @@ useNotification(() => vscodeSetupWarning.value ? `${props.copy.rbVscodeSetupWarn
 async function openVscode() {
   const warning = await remoteBackend.openVscode(props.summary.target!.id);
   vscodeOpened.value = true;
+  autoDiscoverAfterVscodeCount = 0;
+  lastAutoDiscoverAt = 0;
   vscodeSetupWarning.value = warning ?? undefined;
 }
+
+function shouldAutoRediscoverOnFocus(): boolean {
+  if (props.reviewPreview || !sshConnected.value || busy.value || diagnosing.value || autoDiscoverInFlight) return false;
+  if (props.summary.targetPlatform === "windows" || !props.summary.target) return false;
+  if (props.summary.postConnectStatus === "preparing") return false;
+  if (document.querySelector("dialog[open]")) return false;
+  const now = Date.now();
+  if (now - lastAutoDiscoverAt < AUTO_DISCOVER_COOLDOWN_MS) return false;
+  const installations = props.summary.toolInstallations ?? [];
+  const anyChecking = installations.some((t) => t.state === "checking" || t.extensionState === "checking");
+  if (anyChecking) return false;
+  const detectedCount = installations.filter((t) => t.state === "installed" || t.extensionState === "installed").length;
+  if (props.summary.vscodeState === "warning" && vscodeOpened.value) return true;
+  if (detectedCount === 0) return true;
+  if (vscodeOpened.value && autoDiscoverAfterVscodeCount < MAX_POST_VSCODE_AUTO_DISCOVERS) {
+    const anyMissingExtension = installations.some(
+      (t) => t.state !== "installed" && t.extensionState !== "installed",
+    );
+    return anyMissingExtension;
+  }
+  return false;
+}
+
+function onWindowFocus() {
+  if (!shouldAutoRediscoverOnFocus()) return;
+  const target = props.summary.target;
+  if (!target) return;
+  autoDiscoverInFlight = true;
+  lastAutoDiscoverAt = Date.now();
+  if (vscodeOpened.value) autoDiscoverAfterVscodeCount += 1;
+  void remoteBackend.discoverTools(target.id)
+    .catch(() => undefined)
+    .finally(() => {
+      autoDiscoverInFlight = false;
+      emit("refresh");
+    });
+}
+watch(sshConnected, (connected, _previous, onCleanup) => {
+  if (!connected || props.reviewPreview || typeof window === "undefined") return;
+  window.addEventListener?.("focus", onWindowFocus);
+  onCleanup(() => {
+    window.removeEventListener?.("focus", onWindowFocus);
+  });
+}, { immediate: true });
 async function openMobaxterm() {
   await remoteBackend.launchMobaxterm(props.summary.target!.id);
   mobaOpened.value = true;
@@ -872,6 +923,8 @@ watch(targetId, (nextTarget, previousTarget) => {
   runtimePortConflict.value = false;
   vscodeOpened.value = false;
   mobaOpened.value = false;
+  autoDiscoverAfterVscodeCount = 0;
+  lastAutoDiscoverAt = 0;
   sshCheck.value = { state: "idle", checkedAt: null };
 });
 watch([() => props.ccDetection, live, establishingBridge], () => initializeCapabilities(false), { immediate: true });
@@ -897,6 +950,11 @@ watch(sshConnected, (connected) => {
 });
 watch(() => props.visible, (visible) => {
   if (visible && !live.value && !busy.value) void initializeCapabilities(false);
+});
+watch(live, (isLive, wasLive) => {
+  if (!isLive && wasLive && targetId.value && !targets.value.some((target) => target.id === targetId.value)) {
+    targetId.value = targets.value.find((target) => target.available)?.id ?? targets.value[0]?.id ?? "";
+  }
 });
 watch(() => JSON.stringify([props.summary.target?.id,props.summary.proxy,props.summary.proxyStatus,props.summary.reconnectState]), () => {
   sessionCopyRevision++;

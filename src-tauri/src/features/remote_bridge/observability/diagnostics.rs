@@ -91,9 +91,18 @@ pub fn run_all() -> BridgeResult<RuntimeDiagnostics> {
     };
     super::logging::debug_diagnostics();
     // A failed lane must not prevent the other lane from being checked.
-    let mut jobs: Vec<Box<dyn FnOnce() + Send>> = vec![Box::new(move || {
-        let _ = super::check_remote_network_for_generation(target_id, Some(generation));
-    })];
+    // Re-discover remote CLI & VS Code Remote extensions and complete any pending
+    // post-bootstrap VS Code network isolation so newly installed plugins work in-session.
+    let target_for_discover = target_id.clone();
+    let mut jobs: Vec<Box<dyn FnOnce() + Send>> = vec![
+        Box::new(move || {
+            let _ = super::check_remote_network_for_generation(target_id, Some(generation));
+        }),
+        Box::new(move || {
+            let _ = super::discover_tools_for_generation(target_for_discover, Some(generation));
+            let _ = super::refresh_vscode_network_if_needed_for_generation(generation);
+        }),
+    ];
     if summary.proxy_status == Some(Status::Connected) {
         jobs.push(Box::new(move || {
             let _ = super::test_for_generation(Some(generation));

@@ -365,6 +365,16 @@ fn disable(
                 if !state.paused_tools.contains(&tool) {
                     state.paused_tools.push(tool);
                 }
+                if let Ok(rec_journal) = recovery::RecoveryJournal::open_default() {
+                    let rec_platform = state.resolved_target_platform();
+                    let rec_resource_id = format!("ai-config:{}", tool.as_str());
+                    let _ = rec_journal.mark_restored(
+                        target_id,
+                        rec_platform,
+                        &rec_resource_id,
+                        recovery_now_secs(),
+                    );
+                }
                 tool_adapter::by_id(tool).restore(&mut state.summary);
                 clear_cached_profile(state, tool);
             }

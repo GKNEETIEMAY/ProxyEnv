@@ -66,7 +66,14 @@ pub(super) fn restore(target: &str) -> BridgeResult<()> {
     let Some(index) = owners.iter().position(|owner| owner.target == target) else {
         return Ok(());
     };
-    restore_owner(&owners[index], &ssh::fingerprint(target)?)?;
+    match restore_owner(&owners[index], &ssh::fingerprint(target)?) {
+        Ok(()) => {}
+        Err(code) if code == "vscodeServerMissing" => {
+            // Remote VS Code Server directory does not exist, so no managed
+            // Machine/settings.json exists to restore; retire the stale owner.
+        }
+        Err(code) => return Err(code),
+    }
     owners.remove(index);
     save(&owners)
 }
@@ -83,12 +90,17 @@ pub(super) fn apply(
             return Err("sshConfigChanged".into());
         }
         if owner.session != session {
-            restore_owner(owner, fingerprint)?;
+            match restore_owner(owner, fingerprint) {
+                Ok(()) => {}
+                Err(code) if code == "vscodeServerMissing" => {}
+                Err(code) => return Err(code),
+            }
             owners.remove(index);
             save(&owners)?;
         }
     }
-    if !owners.iter().any(|owner| owner.target == target) {
+    let newly_owned = !owners.iter().any(|owner| owner.target == target);
+    if newly_owned {
         if owners.len() >= 32 {
             return Err("stateUnavailable".into());
         }
@@ -100,11 +112,27 @@ pub(super) fn apply(
         // Persist before sending: a lost SSH reply must not lose restoration ownership.
         save(&owners)?;
     }
-    ssh::extension_remote(
+    if let Err(code) = ssh::extension_remote(
         target,
         &json!({"operation":"network-apply", "sessionId":session,
             "proxyPort":proxy.map(|endpoint| endpoint.remote_port),
             "proxyProtocol":proxy.map(|endpoint| endpoint.local.protocol)}),
-    )?;
+    ) {
+        if newly_owned
+            && matches!(
+                code.as_str(),
+                "vscodeServerMissing" | "remoteNodeMissing" | "remoteNodeUnsupported"
+            )
+        {
+            // Failed strictly before opening or modifying any remote VS Code file;
+            // roll back the newly created owner entry so disconnect does not chase
+            // a non-existent remote state.
+            if let Ok(mut current) = load() {
+                current.retain(|owner| !(owner.target == target && owner.session == session));
+                let _ = save(&current);
+            }
+        }
+        return Err(code);
+    }
     Ok(())
 }

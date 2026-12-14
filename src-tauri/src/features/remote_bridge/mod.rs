@@ -523,6 +523,7 @@ struct Store {
     ai_migration_state: AiMigrationState,
     paused_tools: Vec<tool_adapter::RemoteToolId>,
     capability_vscode_managed: bool,
+    vscode_bootstrap_pending: bool,
     proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
     ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
     retiring_relays: Vec<authenticated_relay::AuthenticatedRelay>,
@@ -577,6 +578,7 @@ impl Default for Store {
             ai_migration_state: AiMigrationState::Idle,
             paused_tools: Vec::new(),
             capability_vscode_managed: false,
+            vscode_bootstrap_pending: false,
             proxy_relay: None,
             ai_relay: None,
             retiring_relays: Vec::new(),
@@ -647,11 +649,13 @@ struct StateStore {
     inner: Mutex<Store>,
     tray: tray_state::Cache,
     report: Mutex<Report>,
+    summary_cache: Mutex<Summary>,
 }
 struct StoreGuard<'a> {
     inner: std::sync::MutexGuard<'a, Store>,
     tray: &'a tray_state::Cache,
     report: &'a Mutex<Report>,
+    summary_cache: &'a Mutex<Summary>,
 }
 impl StateStore {
     fn lock(&self) -> BridgeResult<StoreGuard<'_>> {
@@ -661,6 +665,7 @@ impl StateStore {
                 inner,
                 tray: &self.tray,
                 report: &self.report,
+                summary_cache: &self.summary_cache,
             })
             .map_err(|_| "stateUnavailable".into())
     }
@@ -671,6 +676,7 @@ impl StateStore {
                 inner,
                 tray: &self.tray,
                 report: &self.report,
+                summary_cache: &self.summary_cache,
             })
             .map_err(|_| "stateUnavailable".into())
     }
@@ -680,11 +686,18 @@ impl StateStore {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+    fn cached_summary(&self) -> Summary {
+        self.summary_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
     fn retire_for_shutdown(&self) -> Store {
         let mut state = StoreGuard {
             inner: self.inner.lock().unwrap_or_else(|e| e.into_inner()),
             tray: &self.tray,
             report: &self.report,
+            summary_cache: &self.summary_cache,
         };
         if let Some(retry) = state.reconnect.as_mut() {
             retry.cancel_in_flight();
@@ -717,6 +730,8 @@ impl Drop for StoreGuard<'_> {
             // Cache only the existing allowlisted projection, never the private Store.
             let report = project_report(&self.inner);
             *self.report.lock().unwrap_or_else(|e| e.into_inner()) = report;
+            let cached_summary = exposed_state_summary_in_memory(&self.inner);
+            *self.summary_cache.lock().unwrap_or_else(|e| e.into_inner()) = cached_summary;
             self.tray.publish(&self.inner);
         }
     }
@@ -1698,6 +1713,19 @@ fn sync_changed_profile(task: ProfileSyncTask) {
         finish_profile_sync(task, settings::ProfileSyncState::Conflict);
         return;
     }
+    if let Some(applied_hash) = applied["appliedHash"].as_str() {
+        if let Ok(rec_journal) = recovery::RecoveryJournal::open_default() {
+            let rec_resource_id = format!("ai-config:{}", tool.as_str());
+            let _ = rec_journal.mark_applied_with_backup(
+                &snapshot.0,
+                recovery::TargetPlatformKind::Linux,
+                &rec_resource_id,
+                &format!("managedRoute:{applied_hash}"),
+                applied["backupHash"].as_str().map(ToOwned::to_owned),
+                recovery_now_secs(),
+            );
+        }
+    }
     if profile.stamp_changed().unwrap_or(true) {
         finish_profile_sync(task, settings::ProfileSyncState::LocalChanged);
         return;
@@ -1783,7 +1811,7 @@ fn observe_user_proxy_setting(snapshot: &mut Summary) {
     };
 }
 
-fn exposed_state_summary(state: &Store) -> Summary {
+fn exposed_state_summary_in_memory(state: &Store) -> Summary {
     let mut snapshot = exposed_summary(&state.summary);
     #[cfg(windows)]
     if let Some(session) = state.windows_session.as_ref() {
@@ -1793,7 +1821,6 @@ fn exposed_state_summary(state: &Store) -> Summary {
         return snapshot;
     }
     snapshot.target_platform = state.child.as_ref().map(|_| TargetPlatform::Linux);
-    observe_user_proxy_setting(&mut snapshot);
     // Read-only projection: displaying or copying an already-ready command
     // must not launch SSH or prepare env.sh again.
     snapshot.session_environment_command = projected_session_command(
@@ -1801,6 +1828,14 @@ fn exposed_state_summary(state: &Store) -> Summary {
         state.child.is_some(),
         state.proxy_relay.as_ref().map(|relay| relay.session_id()),
     );
+    snapshot
+}
+
+fn exposed_state_summary(state: &Store) -> Summary {
+    let mut snapshot = exposed_state_summary_in_memory(state);
+    if snapshot.target_platform != Some(TargetPlatform::Windows) {
+        observe_user_proxy_setting(&mut snapshot);
+    }
     snapshot
 }
 
@@ -1961,16 +1996,45 @@ pub fn disable_skill(id: String) -> BridgeResult<SkillView> {
     result
 }
 pub fn summary() -> BridgeResult<Summary> {
-    let mut state = lock()?;
-    if state.tool_discovery_fingerprint.is_some() {
-        let fingerprint = state
-            .summary
-            .target
-            .as_ref()
-            .and_then(|target| ssh::fingerprint(&target.id).ok());
-        invalidate_tool_discovery(&mut state, fingerprint.as_deref());
+    // UI summary polls every 2s and must never hang behind an in-flight SSH
+    // operation or spawn `ssh -G` while holding the global Store mutex.
+    let (target_for_fp, mut snapshot) = match store().try_lock() {
+        Ok(state) => {
+            let target_for_fp = state.tool_discovery_fingerprint.as_ref().and_then(|_| {
+                state
+                    .summary
+                    .target
+                    .as_ref()
+                    .map(|target| target.id.clone())
+            });
+            (target_for_fp, exposed_state_summary_in_memory(&state))
+        }
+        Err(_) => {
+            let mut cached = store().cached_summary();
+            if cached.target_platform != Some(TargetPlatform::Windows) {
+                observe_user_proxy_setting(&mut cached);
+            }
+            return Ok(cached);
+        }
+    };
+    if let Some(target_id) = target_for_fp {
+        let fingerprint = ssh::fingerprint(&target_id).ok();
+        if let Ok(mut state) = store().try_lock() {
+            if state
+                .summary
+                .target
+                .as_ref()
+                .is_some_and(|target| target.id == target_id)
+            {
+                invalidate_tool_discovery(&mut state, fingerprint.as_deref());
+            }
+            snapshot = exposed_state_summary_in_memory(&state);
+        }
     }
-    Ok(exposed_state_summary(&state))
+    if snapshot.target_platform != Some(TargetPlatform::Windows) {
+        observe_user_proxy_setting(&mut snapshot);
+    }
+    Ok(snapshot)
 }
 
 fn record_inactive_tool_route(state: &mut Store, tool: tool_adapter::RemoteToolId) {
@@ -2070,7 +2134,7 @@ pub fn discover_tools(
     discover_tools_for_generation(target_id, None)
 }
 
-fn discover_tools_for_generation(
+pub(super) fn discover_tools_for_generation(
     target_id: String,
     expected_generation: Option<u64>,
 ) -> BridgeResult<tool_discovery::RemoteToolDiscoverySnapshot> {
@@ -2186,9 +2250,13 @@ fn discover_tools_for_generation(
                 );
             }
         }
+        let vscode_bootstrap_pending = state.vscode_bootstrap_pending;
         drop(state);
         if result.is_ok() {
             configure_discovered_tools(&target_id, &fingerprint, generation, ticket);
+        }
+        if result.is_ok() && vscode_bootstrap_pending {
+            let _ = refresh_vscode_network_if_needed_for_generation(generation);
         }
     }
     result
@@ -3481,6 +3549,7 @@ pub(super) fn complete_interactive_connect(
     state.ai_relay = ai_relay;
     state.reachable = true;
     state.target_fingerprint = Some(fingerprint);
+    state.vscode_bootstrap_pending = false;
     state.ssh_auth = auth;
     state.events.push(
         EventComponent::Ssh,
@@ -3834,6 +3903,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                 state.summary.ssh_auth = auth;
                 state.reachable = true;
                 state.target_fingerprint = Some(fingerprint);
+                state.vscode_bootstrap_pending = false;
                 run_linux_post_connect = true;
                 Ok(exposed_state_summary(&state))
             }
@@ -3946,103 +4016,189 @@ fn disconnect_inner(
     if !confirmed {
         return Err("confirmationRequired".into());
     }
-    let mut state = lock()?;
-    // Invalidate in-flight recovery before revoking credentials or cleanup.
-    state.connection_generation = state.connection_generation.wrapping_add(1);
-    if let Some(retry) = state.reconnect.as_mut() {
-        retry.cancel_in_flight();
+    // Phase 1 (under Store lock, <1ms, ZERO blocking I/O):
+    // Immediately invalidate generation, revoke relays, detach live transport
+    // handles, and mark Store disconnected so UI summary polling never freezes.
+    struct DisconnectDetached {
+        disconnect_generation: u64,
+        child: Option<Box<dyn ssh::ManagedSsh>>,
+        additional_tunnels: Vec<Box<dyn ssh::ManagedSsh>>,
+        #[cfg(windows)]
+        windows_session: Option<target_os::windows_bridge::transport::WindowsSessionOwner>,
+        teardown_state: Store,
+        target_id: Option<String>,
+        session_id: Option<String>,
+        environment_write: Option<String>,
     }
-    if let Some(cancel) = state.connect_cancel.take() {
-        cancel.store(true, std::sync::atomic::Ordering::Release);
-    }
-    state.interactive_connect = None;
-    state.connect_started_at = None;
-    state.last_request = None;
-    state.reconnect = None;
-    state.summary.reconnect_state = reconnect::State::Idle;
+
+    let mut detached = {
+        let mut state = lock()?;
+        // Invalidate in-flight recovery before revoking credentials or cleanup.
+        state.connection_generation = state.connection_generation.wrapping_add(1);
+        let disconnect_generation = state.connection_generation;
+        if let Some(retry) = state.reconnect.as_mut() {
+            retry.cancel_in_flight();
+        }
+        if let Some(cancel) = state.connect_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        state.interactive_connect = None;
+        state.connect_started_at = None;
+        state.last_request = None;
+        state.reconnect = None;
+        state.summary.reconnect_state = reconnect::State::Idle;
+        #[cfg(windows)]
+        let windows_session = state.windows_session.take();
+        let target_id = state
+            .summary
+            .target
+            .as_ref()
+            .map(|target| target.id.clone());
+        let session_id = state
+            .proxy_relay
+            .as_ref()
+            .map(|relay| relay.session_id().to_owned());
+        let environment_write = state.environment_write.take();
+        // Revoke both relays immediately under lock so zero traffic passes while
+        // detached cleanup drains sockets outside the global Store mutex.
+        if let Some(relay) = state.ai_relay.as_ref() {
+            relay.revoke();
+        }
+        if let Some(relay) = state.proxy_relay.as_ref() {
+            relay.revoke();
+        }
+        let teardown_state = Store {
+            summary: Summary {
+                target: state.summary.target.clone(),
+                ..Summary::default()
+            },
+            ai_relay: state.ai_relay.take(),
+            proxy_relay: state.proxy_relay.take(),
+            retiring_relays: std::mem::take(&mut state.retiring_relays),
+            ..Store::default()
+        };
+        let child = state.child.take();
+        let additional_tunnels = std::mem::take(&mut state.additional_tunnels);
+        state.pending = None;
+        state.extension_pending = None;
+        state.profile_syncing = None;
+        state.paused_proxy = None;
+        state.bound_proxy_client_identity = None;
+        state.migration_in_flight = None;
+        state.network_migration_state = NetworkMigrationState::Idle;
+        state.summary.route_generation = None;
+        state.summary.network_migration_state = None;
+        state.summary.network_migration_candidate = None;
+        state.paused_cc = None;
+        state.bound_cc_instance = None;
+        state.ai_migration_in_flight = None;
+        state.ai_migration_state = AiMigrationState::Idle;
+        state.summary.ai_route_generation = None;
+        state.summary.ai_migration_state = None;
+        state.summary.ai_migration_candidate = None;
+        state.paused_tools.clear();
+        state.capability_vscode_managed = false;
+        state.vscode_bootstrap_pending = false;
+        state.local_codex_profile = None;
+        state.local_claude_profile = None;
+        state.summary.claude_profile_state = settings::ProfileSyncState::NotStarted;
+        state.summary.codex_profile_state = if state.follow_local_codex_profile {
+            settings::ProfileSyncState::NotStarted
+        } else {
+            settings::ProfileSyncState::Disabled
+        };
+        state.summary.status = Status::Disconnected;
+        state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| Status::Disconnected);
+        state.summary.cc_status = state.summary.cc.as_ref().map(|_| Status::Disconnected);
+        state.proxy_status = Status::Disconnected;
+        state.cc_status = Status::Disconnected;
+        invalidate_tool_verification(&mut state.summary);
+        state.summary.diagnostics.general_proxy_egress.reset();
+        state.summary.diagnostics.server_direct.reset();
+        state.summary.diagnostics.server_internet = None;
+        DisconnectDetached {
+            disconnect_generation,
+            child,
+            additional_tunnels,
+            #[cfg(windows)]
+            windows_session,
+            teardown_state,
+            target_id,
+            session_id,
+            environment_write,
+        }
+    };
+
+    // Phase 2 (OUTSIDE Store lock):
+    // Kill reverse-forward SSH tunnels first so remote VS Code / Claude TCP
+    // sockets receive EOF immediately instead of holding relays for the full 5s
+    // shutdown budget, then drain relays and run remote cleanup concurrently.
+    drop(detached.child);
+    drop(detached.additional_tunnels);
+
     #[cfg(windows)]
-    let windows_cleanup_error = if let Some(mut session) = state.windows_session.take() {
+    let (windows_cleanup_error, windows_view) = if let Some(mut session) = detached.windows_session
+    {
         let (report, leftover_relay) = session.close(
             target_os::windows_bridge::safety::runtime::local::End::Cancelled,
             Instant::now() + target_os::windows_bridge::transport::NORMAL_CLOSE_BUDGET,
         );
         if let Some(relay) = leftover_relay {
-            state.retiring_relays.push(relay);
+            detached.teardown_state.retiring_relays.push(relay);
         }
-        state.summary.windows_bridge = Some(session.view());
-        if !report.is_complete() {
+        let view = Some(session.view());
+        let err = if !report.is_complete() {
             Some("windowsCleanupIncomplete".to_owned())
         } else {
             None
-        }
+        };
+        (err, view)
     } else {
-        None
+        (None, None)
     };
     #[cfg(not(windows))]
     let windows_cleanup_error: Option<String> = None;
-    let target_id = state
-        .summary
-        .target
-        .as_ref()
-        .map(|target| target.id.clone());
-    let session_id = state
-        .proxy_relay
-        .as_ref()
-        .map(|relay| relay.session_id().to_owned());
-    let environment_write = state.environment_write.take();
-    // Revoke both local capabilities before any potentially slow SSH cleanup.
+
+    // Revoke and drain both local capabilities before any potentially slow SSH cleanup.
     let relay_cleanup = close_bridge_relays(
-        &mut state,
+        &mut detached.teardown_state,
         Instant::now() + authenticated_relay::SHUTDOWN_BUDGET,
     );
-    let vscode_restore_error = restore_vscode_network(&mut state).err();
-    if let (Some(target_id), Some(session_id)) = (target_id.as_deref(), session_id.as_deref()) {
-        if environment_write.as_deref() != Some(session_id) {
-            let _ = remove_session_environment(target_id, session_id);
+    let vscode_restore_error = std::thread::scope(|scope| {
+        let env_job = match (
+            detached.target_id.as_deref(),
+            detached.session_id.as_deref(),
+        ) {
+            (Some(tid), Some(sid)) if detached.environment_write.as_deref() != Some(sid) => {
+                Some(scope.spawn(move || {
+                    let _ = remove_session_environment(tid, sid);
+                }))
+            }
+            _ => None,
+        };
+        let vscode_restore_error = restore_vscode_network(&mut detached.teardown_state).err();
+        if let Some(job) = env_job {
+            let _ = job.join();
         }
-    }
-    state.child = None;
-    state.pending = None;
-    state.extension_pending = None;
-    state.profile_syncing = None;
-    state.additional_tunnels.clear();
-    state.paused_proxy = None;
-    state.bound_proxy_client_identity = None;
-    state.migration_in_flight = None;
-    state.network_migration_state = NetworkMigrationState::Idle;
-    state.summary.route_generation = None;
-    state.summary.network_migration_state = None;
-    state.summary.network_migration_candidate = None;
-    state.paused_cc = None;
-    state.bound_cc_instance = None;
-    state.ai_migration_in_flight = None;
-    state.ai_migration_state = AiMigrationState::Idle;
-    state.summary.ai_route_generation = None;
-    state.summary.ai_migration_state = None;
-    state.summary.ai_migration_candidate = None;
-    state.paused_tools.clear();
-    state.capability_vscode_managed = false;
-    state.local_codex_profile = None;
-    state.local_claude_profile = None;
-    state.summary.claude_profile_state = settings::ProfileSyncState::NotStarted;
-    state.summary.codex_profile_state = if state.follow_local_codex_profile {
-        settings::ProfileSyncState::NotStarted
-    } else {
-        settings::ProfileSyncState::Disabled
-    };
-    state.summary.status = Status::Disconnected;
-    state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| Status::Disconnected);
-    state.summary.cc_status = state.summary.cc.as_ref().map(|_| Status::Disconnected);
-    state.proxy_status = Status::Disconnected;
-    state.cc_status = Status::Disconnected;
-    invalidate_tool_verification(&mut state.summary);
-    state.summary.diagnostics.general_proxy_egress.reset();
-    state.summary.diagnostics.server_direct.reset();
-    state.summary.diagnostics.server_internet = None;
+        vscode_restore_error
+    });
+
+    // Phase 3 (brief Store lock): commit cleanup outcome & retiring relays.
+    let mut state = lock()?;
+    state
+        .retiring_relays
+        .extend(detached.teardown_state.retiring_relays);
     let fatal_cleanup_err =
         windows_cleanup_error.or_else(|| relay_cleanup.relay_error().map(String::from));
-    state.summary.error = fatal_cleanup_err.clone().or(vscode_restore_error);
-    let cleanup_error = state.summary.error.as_deref().map(ErrorCategory::from_code);
+    let combined_error = fatal_cleanup_err.clone().or(vscode_restore_error);
+    let cleanup_error = combined_error.as_deref().map(ErrorCategory::from_code);
+    if state.connection_generation == detached.disconnect_generation {
+        #[cfg(windows)]
+        if let Some(view) = windows_view {
+            state.summary.windows_bridge = Some(view);
+        }
+        state.summary.error = combined_error;
+    }
     state.events.push(
         EventComponent::Ssh,
         EventAction::Disconnect,
@@ -4164,23 +4320,31 @@ fn build_authoritative_preview(
             authorized_keys_path: None,
         };
         let mut live_adapter = recovery::LiveRecoveryAdapter::with_context(ctx, now);
-        recovery::RestoreEngine::build_live_preview(
+        let (mut fresh_preview, fresh_observations) = recovery::RestoreEngine::build_live_preview(
             &profile,
             generation,
             mode,
             is_live_session,
             now,
             &mut live_adapter,
-        )
+        );
+        // Stamp observation & TTL at completion so slow SSH inspections never
+        // expire the 15s observation reuse cache before the next mode/checkbox read.
+        let finished_at = recovery_now_secs().max(now);
+        fresh_preview.observed_at = finished_at;
+        fresh_preview.expires_at =
+            finished_at.saturating_add(recovery::engine::PREVIEW_PLAN_TTL_SECS);
+        (fresh_preview, fresh_observations)
     };
     preview.target_display_name = target_display_name;
     preview.target_address = target_address;
 
+    let cache_now = recovery_now_secs().max(now);
     {
         let mut state = lock()?;
         state
             .active_restore_plans
-            .retain(|_, plan| plan.expires_at > now);
+            .retain(|_, plan| plan.expires_at > cache_now);
         while state.active_restore_plans.len() >= MAX_CACHED_RESTORE_PLANS {
             if let Some(oldest_key) = state
                 .active_restore_plans
@@ -4923,51 +5087,146 @@ fn refresh_owned_vscode_network(
     vscode_network::apply(target_id, session_id, fingerprint, proxy)
 }
 
+pub(super) fn refresh_vscode_network_if_needed_for_generation(generation: u64) -> BridgeResult<()> {
+    let (target_id, fingerprint, session_id, proxy, bootstrap_pending) = {
+        let state = lock()?;
+        if is_stopping() || state.connection_generation != generation || state.child.is_none() {
+            return Ok(());
+        }
+        let Some(target) = state.summary.target.as_ref() else {
+            return Ok(());
+        };
+        if !target.can_open_vscode || (state.summary.proxy.is_none() && state.summary.cc.is_none())
+        {
+            return Ok(());
+        }
+        let Some(fingerprint) = state.target_fingerprint.clone() else {
+            return Ok(());
+        };
+        let Some(session_id) = state
+            .ai_relay
+            .as_ref()
+            .or(state.proxy_relay.as_ref())
+            .map(|relay| relay.session_id().to_owned())
+        else {
+            return Ok(());
+        };
+        (
+            target.id.clone(),
+            fingerprint,
+            session_id,
+            state.summary.proxy.clone(),
+            state.vscode_bootstrap_pending,
+        )
+    };
+    if !bootstrap_pending && !vscode_network::is_managed(&target_id)? {
+        return Ok(());
+    }
+    if ssh::fingerprint(&target_id)? != fingerprint {
+        return Err("sshConfigChanged".into());
+    }
+    let result = vscode_network::apply(&target_id, &session_id, &fingerprint, proxy.as_ref());
+    if let Ok(mut state) = lock() {
+        if state.connection_generation == generation && state.child.is_some() {
+            match &result {
+                Ok(()) => {
+                    state.vscode_bootstrap_pending = false;
+                    state.summary.vscode_state = RuntimeState::Ready;
+                }
+                Err(code)
+                    if matches!(
+                        code.as_str(),
+                        "vscodeServerMissing" | "remoteNodeMissing" | "remoteNodeUnsupported"
+                    ) =>
+                {
+                    state.summary.vscode_state = RuntimeState::Warning;
+                }
+                Err(_) => {
+                    state.summary.vscode_state = RuntimeState::Warning;
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Configure only the connected remote VS Code Server, never local user settings.
 /// The user invokes this through Open in VS Code; credentials stay out of IPC.
 pub fn open_vscode(target: String) -> BridgeResult<Option<String>> {
-    let mut state = lock()?;
-    refresh(&mut state);
-    if state.child.is_none()
-        || state.summary.target.as_ref().map(|item| item.id.as_str()) != Some(target.as_str())
-    {
-        return Err("bridgeUnavailable".into());
-    }
-    if !state
-        .summary
-        .target
-        .as_ref()
-        .is_some_and(|item| item.can_open_vscode)
-    {
-        return Err("vscodeConfigMismatch".into());
-    }
+    let (generation, expected_fingerprint, has_capabilities, session_id, proxy) = {
+        let mut state = lock()?;
+        refresh(&mut state);
+        if state.child.is_none()
+            || state.summary.target.as_ref().map(|item| item.id.as_str()) != Some(target.as_str())
+        {
+            return Err("bridgeUnavailable".into());
+        }
+        if !state
+            .summary
+            .target
+            .as_ref()
+            .is_some_and(|item| item.can_open_vscode)
+        {
+            return Err("vscodeConfigMismatch".into());
+        }
+        let expected_fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+        let has_capabilities = state.summary.proxy.is_some() || state.summary.cc.is_some();
+        let session_id = if has_capabilities {
+            Some(
+                state
+                    .ai_relay
+                    .as_ref()
+                    .or(state.proxy_relay.as_ref())
+                    .ok_or("bridgeUnavailable")?
+                    .session_id()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        (
+            state.connection_generation,
+            expected_fingerprint,
+            has_capabilities,
+            session_id,
+            state.summary.proxy.clone(),
+        )
+    };
     let fingerprint = ssh::fingerprint(&target)?;
-    if state.target_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+    if expected_fingerprint != fingerprint {
         return Err("sshConfigChanged".into());
     }
-    if state.summary.proxy.is_none() && state.summary.cc.is_none() {
+    if !has_capabilities {
         return vscode::open(target).map(|_| None);
     }
-    // Apply the remote VS Code network isolation before the window starts. If the
-    // server already exists, launching first lets extensions inherit stale proxy
-    // settings and can trigger a proxy-authentication loop until the window reloads.
-    open_vscode_with_setup(
+    let session_id = session_id.ok_or("bridgeUnavailable")?;
+    // Apply the remote VS Code network isolation before the window starts,
+    // strictly outside the global Store mutex so UI polling and Disconnect stay responsive.
+    let result = open_vscode_with_setup(
         || vscode::open(target.clone()),
-        || {
-            let relay = state
-                .ai_relay
-                .as_ref()
-                .or(state.proxy_relay.as_ref())
-                .ok_or("bridgeUnavailable")?;
-            vscode_network::apply(
-                &target,
-                relay.session_id(),
-                &fingerprint,
-                state.summary.proxy.as_ref(),
-            )?;
-            Ok(())
-        },
-    )
+        || vscode_network::apply(&target, &session_id, &fingerprint, proxy.as_ref()),
+    );
+    if let Ok(mut state) = lock() {
+        if state.connection_generation == generation && state.child.is_some() {
+            match &result {
+                Ok(None) => {
+                    state.vscode_bootstrap_pending = false;
+                    state.summary.vscode_state = RuntimeState::Ready;
+                }
+                Ok(Some(code))
+                    if matches!(
+                        code.as_str(),
+                        "vscodeServerMissing" | "remoteNodeMissing" | "remoteNodeUnsupported"
+                    ) =>
+                {
+                    state.vscode_bootstrap_pending = true;
+                    state.summary.vscode_state = RuntimeState::Warning;
+                }
+                _ => {}
+            }
+        }
+    }
+    result
 }
 
 fn open_vscode_with_setup(
@@ -5124,6 +5383,82 @@ mod vscode_launch_tests {
             ShutdownOutcome::Completed
         );
         assert!(state.retiring_relays.is_empty());
+    }
+
+    #[test]
+    fn state_store_publishes_cached_summary_so_reads_never_block_behind_lock() {
+        struct DummySsh;
+        impl ssh::ManagedSsh for DummySsh {
+            fn is_running(&mut self) -> BridgeResult<bool> {
+                Ok(true)
+            }
+        }
+
+        let store = StateStore::default();
+        {
+            let mut guard = store.lock().unwrap();
+            guard.child = Some(Box::new(DummySsh));
+            guard.summary.status = Status::Connected;
+        }
+        // Hold the exclusive mutex while verifying cached summary reads stay lock-free.
+        let _held = store.lock().unwrap();
+        assert!(store.try_lock().is_err());
+        let cached = store.cached_summary();
+        assert_eq!(cached.status, Status::Connected);
+        assert_eq!(cached.target_platform, Some(TargetPlatform::Linux));
+    }
+
+    #[test]
+    fn killing_tunnel_before_relay_drain_unblocks_active_remote_sockets_quickly() {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        struct TunnelHoldingSocket(Option<TcpStream>);
+        impl ssh::ManagedSsh for TunnelHoldingSocket {
+            fn is_running(&mut self) -> BridgeResult<bool> {
+                Ok(true)
+            }
+        }
+        impl Drop for TunnelHoldingSocket {
+            fn drop(&mut self) {
+                self.0.take();
+            }
+        }
+
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = ProxyEndpoint {
+            host: "127.0.0.1".into(),
+            port: upstream.local_addr().unwrap().port(),
+            protocol: ProxyProtocol::Http,
+        };
+        let relay = authenticated_relay::AuthenticatedRelay::start(
+            endpoint,
+            authenticated_relay::RelayMode::AiHttp,
+        )
+        .unwrap();
+        let port = relay.port();
+        let held = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let tunnel: Option<Box<dyn ssh::ManagedSsh>> =
+            Some(Box::new(TunnelHoldingSocket(Some(held))));
+        let mut teardown = Store {
+            ai_relay: Some(relay),
+            ..Store::default()
+        };
+
+        let started = Instant::now();
+        // Matches disconnect_inner Phase 2: revoke, drop SSH tunnel first, then drain relays.
+        if let Some(r) = teardown.ai_relay.as_ref() {
+            r.revoke();
+        }
+        drop(tunnel);
+        let outcome = close_bridge_relays(
+            &mut teardown,
+            Instant::now() + authenticated_relay::SHUTDOWN_BUDGET,
+        );
+        assert_eq!(outcome, ShutdownOutcome::Completed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "relay should drain promptly once SSH tunnel closes"
+        );
     }
 }
 fn capability_ready(ssh_running: bool, status: Option<Status>) -> bool {

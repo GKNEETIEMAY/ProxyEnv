@@ -381,7 +381,7 @@ async function refreshPreview(initializeDefaults = false) {
       retainIds.value = next.items
         .filter((item) => item.defaultRetain && item.retainable)
         .map((item) => item.resourceId);
-      if (selectedMode.value === "partialRestore") {
+      if (selectedMode.value === "partialRestore" && retainIds.value.length > 0) {
         const synced = await fetchAuthoritativePreview(currentModePayload());
         if (rev !== loadRevision) return;
         preview.value = synced;
@@ -667,7 +667,20 @@ defineExpose({ openForDisconnect, openForRetained, close });
               </span>
             </div>
 
-            <div v-if="preview && activeItems.length" class="restore-diff-table">
+            <div v-if="loading && !preview" class="restore-loading-state" role="status" aria-live="polite">
+              <svg class="restore-spinner" aria-hidden="true" viewBox="0 0 20 20">
+                <circle cx="10" cy="10" r="7" />
+                <path d="M10 3a7 7 0 0 1 7 7" />
+              </svg>
+              <span>{{ copy.rbRestoreLoadingPreview }}</span>
+            </div>
+
+            <div
+              v-else-if="preview && activeItems.length"
+              class="restore-diff-table"
+              :class="{ 'is-refreshing': loading }"
+              :aria-busy="loading"
+            >
               <div class="restore-diff-cols" :class="{ 'has-keep': selectedMode === 'partialRestore' }" aria-hidden="true">
                 <span>{{ copy.rbRestoreColItem }}</span>
                 <span>{{ copy.rbRestoreColDiff }}</span>
@@ -843,11 +856,17 @@ defineExpose({ openForDisconnect, openForRetained, close });
             </button>
             <button
               class="primary-action restore-confirm-action"
+              :class="{ 'is-loading': executing }"
               type="button"
+              :aria-busy="executing"
               :disabled="!canConfirm"
               @click="confirmAction"
             >
-              {{ primaryActionLabel }}
+              <svg v-if="executing" class="restore-spinner" aria-hidden="true" viewBox="0 0 20 20">
+                <circle cx="10" cy="10" r="7" />
+                <path d="M10 3a7 7 0 0 1 7 7" />
+              </svg>
+              <span>{{ executing ? copy.rbRestoreExecuting : primaryActionLabel }}</span>
             </button>
           </div>
         </template>
@@ -1058,6 +1077,60 @@ defineExpose({ openForDisconnect, openForRetained, close });
 .restore-items-count {
   color: var(--faint);
   font-size: 0.78rem;
+}
+
+.restore-loading-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.restore-diff-table.is-refreshing {
+  opacity: 0.72;
+  transition: opacity 120ms ease;
+}
+
+.restore-confirm-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.restore-spinner {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  animation: restore-spin 0.85s linear infinite;
+}
+
+.restore-spinner circle {
+  opacity: 0.25;
+}
+
+.restore-spinner path {
+  stroke-linecap: round;
+}
+
+@keyframes restore-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .restore-spinner {
+    animation: none;
+  }
 }
 
 .restore-diff-table {

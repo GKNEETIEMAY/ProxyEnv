@@ -31,6 +31,23 @@ use crate::features::remote_bridge::{
 use serde_json::json;
 use std::{collections::HashMap, path::PathBuf};
 
+const LINUX_STATUS_PROBE_TOKEN: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn linux_status_shows_unmanaged(status: &serde_json::Value) -> bool {
+    status["owned"].as_bool() == Some(false)
+        && status["previousPort"].is_null()
+        && status["configured"].as_bool() == Some(false)
+}
+
+fn build_linux_status_probe_request(tool: &str) -> serde_json::Value {
+    json!({
+        "operation": "status",
+        "tool": tool,
+        "sessionToken": LINUX_STATUS_PROBE_TOKEN,
+    })
+}
+
 /// Optional owner-authorized target-side dispatcher for privileged system
 /// resources (wired by DF-C one-shot target finalize contract).
 pub trait TargetFinalizeDispatcher {
@@ -294,11 +311,11 @@ impl LiveRecoveryAdapter {
             ),
             Err(code) if code == "noBackup" => {
                 // Verify live status before concluding already-restored vs external drift.
-                match ssh::remote(
-                    &ctx.target_id,
-                    json!({ "operation": "status", "tool": tool }),
-                ) {
-                    Ok(status) if status["configured"].as_bool() == Some(false) => {
+                // Linux frozen `status` payload requires a syntactically valid 64-hex
+                // sessionToken; check `owned == false && previousPort == null` so a
+                // probe token never masks an active managed marker or bridge port.
+                match ssh::remote(&ctx.target_id, build_linux_status_probe_request(&tool)) {
+                    Ok(status) if linux_status_shows_unmanaged(&status) => {
                         let current = record.original_value.canonical_str().map(ToOwned::to_owned);
                         ObservedResource::live(
                             true,
@@ -408,14 +425,12 @@ impl LiveRecoveryAdapter {
             }),
         ) {
             Ok(_) => {
-                // Readback verification: confirm configuration is no longer active managed route.
+                // Readback verification: confirm marker and managed route are both removed.
                 match ssh::remote(
                     &ctx.target_id,
-                    json!({ "operation": "status", "tool": restore_ctx.tool }),
+                    build_linux_status_probe_request(&restore_ctx.tool),
                 ) {
-                    Ok(status) if status["configured"].as_bool() == Some(false) => {
-                        UndoReceipt::Verified
-                    }
+                    Ok(status) if linux_status_shows_unmanaged(&status) => UndoReceipt::Verified,
                     Ok(_) => UndoReceipt::UnverifiedPending {
                         guidance: format!(
                             "Verify {} configuration readback on target device.",
@@ -859,5 +874,50 @@ impl ResourceAdapter for LiveRecoveryAdapter {
                 }),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::remote_bridge::target_os::linux;
+
+    #[test]
+    fn linux_status_probe_request_satisfies_frozen_linux_wire_contract() {
+        for tool in ["claude", "codex"] {
+            let req = build_linux_status_probe_request(tool);
+            let (payload, operation) = linux::remote_payload(&req)
+                .expect("status probe request must satisfy frozen Linux wire validation");
+            assert_eq!(operation, "status");
+            assert!(payload.contains(&format!("tool='{tool}'")));
+        }
+    }
+
+    #[test]
+    fn linux_status_unmanaged_check_requires_marker_and_port_cleared() {
+        assert!(linux_status_shows_unmanaged(&json!({
+            "configured": false,
+            "owned": false,
+            "previousPort": null,
+            "remoteModel": null,
+            "profileHash": "a".repeat(64)
+        })));
+        // Probe token makes `configured` false even when an active route exists:
+        // owned=true or non-null previousPort MUST NOT be treated as restored!
+        assert!(!linux_status_shows_unmanaged(&json!({
+            "configured": false,
+            "owned": true,
+            "previousPort": 15721
+        })));
+        assert!(!linux_status_shows_unmanaged(&json!({
+            "configured": false,
+            "owned": false,
+            "previousPort": 15721
+        })));
+        assert!(!linux_status_shows_unmanaged(&json!({
+            "configured": true,
+            "owned": false,
+            "previousPort": null
+        })));
     }
 }
