@@ -658,3 +658,90 @@ pub(in crate::features::remote_bridge) fn revoke_managed_authorized_key_transact
     );
     Ok(removed)
 }
+
+/// Verified existing-account dedicated SSH public-key initialization outcome (DF-D R06 / F27).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::features::remote_bridge) struct DedicatedKeyInitOutcome {
+    pub authorized_keys_path: PathBuf,
+    pub canonical_line: String,
+    pub checksum: String,
+    pub added_new_entry: bool,
+}
+
+/// Complete, bounded existing-account dedicated SSH key initialization flow (DF-D R06 / F27):
+/// 1. Requires verified host key SHA-256 match (rejects mismatch BEFORE any write).
+/// 2. Resolves exact `authorized_keys` vs `administrators_authorized_keys` path for
+///    the existing Windows account (never creates a new OS user, never stores passwords,
+///    never copies any private key to the target).
+/// 3. Persists pre-write intent -> appends ONLY the dedicated Ed25519 public key ->
+///    reads back -> marks Applied.
+/// 4. Runs real public-key authentication verification (`verify_publickey_auth`); if
+///    verification fails, rolls back ONLY the newly added line via CAS while keeping
+///    all pre-existing owner keys and ACLs intact.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(in crate::features::remote_bridge) fn initialize_dedicated_ssh_key_for_existing_account<F>(
+    journal: &crate::features::remote_bridge::recovery::RecoveryJournal,
+    device_id: &str,
+    observed_host_key_sha256: [u8; 32],
+    expected_host_key_sha256: [u8; 32],
+    account: &str,
+    account_is_admin: bool,
+    user_home: &Path,
+    program_data: &Path,
+    session_id: &str,
+    generation: u64,
+    dedicated_public_key_line: &str,
+    tag: &str,
+    now: u64,
+    verify_publickey_auth: F,
+) -> BridgeResult<DedicatedKeyInitOutcome>
+where
+    F: FnOnce(&str) -> BridgeResult<()>,
+{
+    if observed_host_key_sha256 != expected_host_key_sha256 {
+        return Err("hostKeyChanged".into());
+    }
+    if !crate::features::remote_bridge::ssh::safe_ssh_user(account) {
+        return Err("invalidRequest".into());
+    }
+    let host_fp = format!("SHA256:{}", hex::encode(expected_host_key_sha256));
+    let auth_keys_path =
+        resolve_windows_authorized_keys_path(account_is_admin, user_home, program_data);
+
+    let (canonical_line, checksum, added_new_entry) = install_managed_authorized_key_transactional(
+        journal,
+        device_id,
+        &host_fp,
+        account,
+        session_id,
+        generation,
+        &auth_keys_path,
+        account_is_admin,
+        dedicated_public_key_line,
+        tag,
+        now,
+    )?;
+
+    if let Err(auth_err) = verify_publickey_auth(&canonical_line) {
+        if added_new_entry {
+            let _ = revoke_managed_authorized_key_transactional(
+                journal,
+                device_id,
+                account,
+                &auth_keys_path,
+                &canonical_line,
+                &checksum,
+                now.saturating_add(1),
+            );
+        }
+        return Err(auth_err);
+    }
+
+    Ok(DedicatedKeyInitOutcome {
+        authorized_keys_path: auth_keys_path,
+        canonical_line,
+        checksum,
+        added_new_entry,
+    })
+}

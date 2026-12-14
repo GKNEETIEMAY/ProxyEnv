@@ -217,18 +217,44 @@ impl AuthorityEngine {
             });
         let attested_sources = Arc::new(Mutex::new(AttestedSourceCache::default()));
         let attested_for_provider = Arc::clone(&attested_sources);
-        // D-F03: Production source context provider checks the owner-admin
-        // attested source cache bound to (review_id, generation, service_instance_id)
-        // and STILL fails closed whenever no verified server-side source context
-        // is present (preserving d_t37 fail-closed guarantee).
+        // DF-D (R05 / F28 / F29): Production source context provider tries real
+        // read-only Scheme A1 OS corroboration FIRST, then falls back ONLY to
+        // live-service-instance-bound Scheme A2 admin attestation when explicitly
+        // attested for the running sshd instance. Always fails closed when unverified.
         let source_context_provider: SshSourceContextProvider =
             Arc::new(move |enrollment, generation| {
-                let Ok(mut cache) = attested_for_provider.lock() else {
-                    return SshSourceContextEvidence::Unverified {
-                        reason: "attested_source_cache_unavailable",
+                let now = unix_now();
+                #[cfg(windows)]
+                {
+                    let a1 = super::source_context::collect_live_windows_openssh_source_context(
+                        enrollment, generation, now,
+                    );
+                    if matches!(a1, SshSourceContextEvidence::Verified(_)) {
+                        return a1;
+                    }
+                    let live_instance =
+                        super::source_context::query_live_sshd_service_instance_id();
+                    let Ok(mut cache) = attested_for_provider.lock() else {
+                        return SshSourceContextEvidence::Unverified {
+                            reason: "attested_source_cache_unavailable",
+                        };
                     };
-                };
-                cache.lookup(enrollment, generation, unix_now())
+                    cache.lookup_with_live_instance(
+                        enrollment,
+                        generation,
+                        live_instance.as_deref(),
+                        now,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let Ok(mut cache) = attested_for_provider.lock() else {
+                        return SshSourceContextEvidence::Unverified {
+                            reason: "attested_source_cache_unavailable",
+                        };
+                    };
+                    cache.lookup(enrollment, generation, now)
+                }
             });
         Self {
             state_store: Mutex::new(state_store),

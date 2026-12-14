@@ -4194,6 +4194,7 @@ fn df_t12_source_context_correlator_accepts_bound_evidence_and_rejects_spoofing_
         local_port: 22,
         remote_addr: "192.0.2.42".into(),
         remote_port: 51234,
+        process_start_unix: Some(now - 3),
     };
     let ev_ok = OpenSshAuditEvent {
         auth_method: "publickey".into(),
@@ -4211,6 +4212,7 @@ fn df_t12_source_context_correlator_accepts_bound_evidence_and_rejects_spoofing_
         expected_account: "alice",
         expected_account_sid: "S-1-5-21-1001",
         expected_ssh_port: 22,
+        expected_key_fingerprint: Some("SHA256:validkeyfp"),
         generation: 9,
         now_unix: now,
         require_publickey: true,
@@ -4234,6 +4236,7 @@ fn df_t12_source_context_correlator_accepts_bound_evidence_and_rejects_spoofing_
             expected_account: "alice",
             expected_account_sid: "S-1-5-21-1001",
             expected_ssh_port: 22,
+            expected_key_fingerprint: Some("SHA256:validkeyfp"),
             generation: 9,
             now_unix: now,
             require_publickey: true,
@@ -4252,6 +4255,7 @@ fn df_t12_source_context_correlator_accepts_bound_evidence_and_rejects_spoofing_
             expected_account: "alice",
             expected_account_sid: "S-1-5-21-1001",
             expected_ssh_port: 22,
+            expected_key_fingerprint: Some("SHA256:validkeyfp"),
             generation: 9,
             now_unix: now,
             require_publickey: true,
@@ -4273,6 +4277,7 @@ fn df_t12_source_context_correlator_accepts_bound_evidence_and_rejects_spoofing_
         expected_account: "alice",
         expected_account_sid: "S-1-5-21-1001",
         expected_ssh_port: 22,
+        expected_key_fingerprint: Some("SHA256:validkeyfp"),
         generation: 9,
         now_unix: now,
         require_publickey: true,
@@ -4806,4 +4811,255 @@ fn df_t16_and_t17_windows_ai_lane_capability_gate_dual_lane_hotplug_and_cc_migra
     cc1_stop.store(true, Ordering::Release);
     cc2_stop.store(true, Ordering::Release);
     srv_dual.stop();
+}
+
+#[test]
+fn dfd_f27_f28_f29_real_fingerprint_same_ip_ambiguity_pid_reuse_and_key_init_rollback() {
+    use super::authority::{
+        source_context::{
+            correlate_openssh_source_context, parse_openssh_accepted_message, AttestedSourceCache,
+            LiveSshdSessionSocket, OpenSshAuditEvent, SourceCorrelationInput,
+        },
+        SshSourceContextEvidence,
+    };
+    use super::handshake::initialize_dedicated_ssh_key_for_existing_account;
+    use crate::features::remote_bridge::recovery::RecoveryJournal;
+
+    let now = unix_now();
+    // F28: Parse real OpenSSH/Operational Accepted publickey message cleanly.
+    let parsed = parse_openssh_accepted_message(
+        "Accepted publickey for alice from 192.0.2.42 port 54321 ssh2: ED25519 SHA256:EnrolledKeyFp01",
+        22,
+        now - 2,
+    )
+    .expect("parse real OpenSSH audit message");
+    assert_eq!(parsed.account, "alice");
+    assert_eq!(parsed.source_addr, "192.0.2.42");
+    assert_eq!(parsed.source_port, 54321);
+    assert_eq!(
+        parsed.key_fingerprint.as_deref(),
+        Some("SHA256:EnrolledKeyFp01")
+    );
+
+    let sock_a = LiveSshdSessionSocket {
+        service_instance_id: "sshd-pid-5000".into(),
+        session_pid: 12001,
+        token_account_sid: "S-1-5-21-2001".into(),
+        local_addr: "192.0.2.50".into(),
+        local_port: 22,
+        remote_addr: "192.0.2.42".into(),
+        remote_port: 54321,
+        process_start_unix: Some(now - 2),
+    };
+
+    // F28: Mismatched key fingerprint (even when non-empty!) MUST FAIL CLOSED!
+    assert!(matches!(
+        correlate_openssh_source_context(&SourceCorrelationInput {
+            live_service_instance_id: "sshd-pid-5000",
+            expected_account: "alice",
+            expected_account_sid: "S-1-5-21-2001",
+            expected_ssh_port: 22,
+            expected_key_fingerprint: Some("SHA256:DIFFERENT_KEY_FP"),
+            generation: 1,
+            now_unix: now,
+            require_publickey: true,
+            active_sessions: std::slice::from_ref(&sock_a),
+            audit_events: std::slice::from_ref(&parsed),
+        }),
+        SshSourceContextEvidence::Unverified {
+            reason: "no_corroborated_openssh_audit_event"
+        }
+    ));
+
+    // F28: TWO concurrent sessions from the EXACT SAME IP & SAME account SID (different remote_port/PID)
+    // MUST FAIL CLOSED (`ambiguous_concurrent_ssh_sessions`), never merged into one proof!
+    let sock_same_ip_second = LiveSshdSessionSocket {
+        remote_port: 54399,
+        session_pid: 12002,
+        ..sock_a.clone()
+    };
+    assert_eq!(
+        correlate_openssh_source_context(&SourceCorrelationInput {
+            live_service_instance_id: "sshd-pid-5000",
+            expected_account: "alice",
+            expected_account_sid: "S-1-5-21-2001",
+            expected_ssh_port: 22,
+            expected_key_fingerprint: Some("SHA256:EnrolledKeyFp01"),
+            generation: 1,
+            now_unix: now,
+            require_publickey: true,
+            active_sessions: &[sock_a.clone(), sock_same_ip_second],
+            audit_events: std::slice::from_ref(&parsed),
+        }),
+        SshSourceContextEvidence::Unverified {
+            reason: "ambiguous_concurrent_ssh_sessions"
+        }
+    );
+
+    // F28: PID reuse (process started AFTER audit event beyond clock skew) MUST FAIL CLOSED!
+    let sock_pid_reused = LiveSshdSessionSocket {
+        process_start_unix: Some(now + 60),
+        ..sock_a.clone()
+    };
+    assert!(matches!(
+        correlate_openssh_source_context(&SourceCorrelationInput {
+            live_service_instance_id: "sshd-pid-5000",
+            expected_account: "alice",
+            expected_account_sid: "S-1-5-21-2001",
+            expected_ssh_port: 22,
+            expected_key_fingerprint: Some("SHA256:EnrolledKeyFp01"),
+            generation: 1,
+            now_unix: now,
+            require_publickey: true,
+            active_sessions: &[sock_pid_reused],
+            audit_events: std::slice::from_ref(&parsed),
+        }),
+        SshSourceContextEvidence::Unverified { .. }
+    ));
+
+    // F28: Long-lived session (>30s old) STILL correlates when bound to process_start_unix!
+    let old_ts = now - 600;
+    let long_sock = LiveSshdSessionSocket {
+        process_start_unix: Some(old_ts),
+        ..sock_a.clone()
+    };
+    let long_ev = OpenSshAuditEvent {
+        event_unix: old_ts,
+        ..parsed.clone()
+    };
+    assert!(matches!(
+        correlate_openssh_source_context(&SourceCorrelationInput {
+            live_service_instance_id: "sshd-pid-5000",
+            expected_account: "alice",
+            expected_account_sid: "S-1-5-21-2001",
+            expected_ssh_port: 22,
+            expected_key_fingerprint: Some("SHA256:EnrolledKeyFp01"),
+            generation: 1,
+            now_unix: now,
+            require_publickey: true,
+            active_sessions: &[long_sock],
+            audit_events: &[long_ev],
+        }),
+        SshSourceContextEvidence::Verified(_)
+    ));
+
+    // F28: Service restart invalidates A2 AttestedSourceCache immediately!
+    let (blob, sha, _fp) = synthetic_host_keypair();
+    let payload = make_enrollment_payload_with_client(
+        "rev-a2-restart",
+        "192.0.2.50",
+        "alice",
+        22,
+        &blob,
+        sha,
+        [2u8; 32],
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 47892)),
+        now - 10,
+        now + 3600,
+    );
+    let mut cache = AttestedSourceCache::default();
+    cache.record(
+        "rev-a2-restart",
+        super::authority::VerifiedSshConnectionContext {
+            service_instance_id: "sshd-pid-5000".into(),
+            target_addr: "192.0.2.50".into(),
+            ssh_port: 22,
+            account: "alice".into(),
+            source_addr: "192.0.2.42".into(),
+            generation: 1,
+        },
+        20,
+        now,
+    );
+    assert_eq!(
+        cache.lookup_with_live_instance(&payload, 1, Some("sshd-pid-9999"), now + 2),
+        SshSourceContextEvidence::Unverified {
+            reason: "sshd_service_instance_restarted"
+        }
+    );
+
+    // F27: Existing-account dedicated key init flow:
+    // - rejects host key mismatch before writing
+    // - rolls back newly added key cleanly when public-key auth verification fails, preserving owner keys
+    // - succeeds & marks journal Applied when public-key auth verifies!
+    let tmp = TempDirGuard::new("dfd-key-init");
+    let journal = RecoveryJournal::open_at(tmp.path().join("journal"));
+    let home = tmp.path().join("Users").join("alice");
+    let program_data = tmp.path().join("ProgramData");
+    let auth_keys = home.join(".ssh").join("authorized_keys");
+    fs::create_dir_all(auth_keys.parent().unwrap()).unwrap();
+    let pre_existing = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOriginalOwnerKey0001 owner@win\n";
+    fs::write(&auth_keys, pre_existing).unwrap();
+
+    let wrong_sha = [0xAA; 32];
+    assert_eq!(
+        initialize_dedicated_ssh_key_for_existing_account(
+            &journal,
+            "dev-dfd",
+            wrong_sha,
+            sha,
+            "alice",
+            false,
+            &home,
+            &program_data,
+            "sess-init",
+            1,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDedicatedRouteSpanKey02",
+            "routespan-managed-dfd",
+            now,
+            |_| Ok(()),
+        )
+        .unwrap_err(),
+        "hostKeyChanged"
+    );
+    assert_eq!(fs::read_to_string(&auth_keys).unwrap(), pre_existing);
+
+    // Publickey auth failure rolls back ONLY the newly added dedicated key and keeps pre_existing!
+    assert_eq!(
+        initialize_dedicated_ssh_key_for_existing_account(
+            &journal,
+            "dev-dfd",
+            sha,
+            sha,
+            "alice",
+            false,
+            &home,
+            &program_data,
+            "sess-init",
+            1,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDedicatedRouteSpanKey02",
+            "routespan-managed-dfd",
+            now,
+            |_| Err("sshAuth".into()),
+        )
+        .unwrap_err(),
+        "sshAuth"
+    );
+    assert_eq!(fs::read_to_string(&auth_keys).unwrap(), pre_existing);
+
+    // Verified publickey auth succeeds & preserves pre_existing!
+    let init_ok = initialize_dedicated_ssh_key_for_existing_account(
+        &journal,
+        "dev-dfd",
+        sha,
+        sha,
+        "alice",
+        false,
+        &home,
+        &program_data,
+        "sess-init",
+        2,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDedicatedRouteSpanKey02",
+        "routespan-managed-dfd",
+        now + 5,
+        |line| {
+            assert!(line.contains("routespan-managed-dfd"));
+            Ok(())
+        },
+    )
+    .expect("key init succeeds when publickey auth verifies");
+    assert!(init_ok.added_new_entry);
+    let final_ak = fs::read_to_string(&auth_keys).unwrap();
+    assert!(final_ak.contains(pre_existing));
+    assert!(final_ak.contains(&init_ok.canonical_line));
 }
