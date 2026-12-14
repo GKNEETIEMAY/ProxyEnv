@@ -9,6 +9,7 @@ import {
   type ExitRestoreMode,
   type ExitRestoreModeKind,
   type ManagedResourceKind,
+  type PreviewExecutableStatus,
   type ResourceState,
   type RestorePreview,
   type RestorePreviewItem,
@@ -48,7 +49,25 @@ function currentModePayload(): ExitRestoreMode {
   return { mode: "partialRestore", retainResourceIds: [...retainIds.value] };
 }
 
-function resourceKindLabel(kind: ManagedResourceKind): string {
+function platformLabel(platform?: TargetPlatformKind | null): string {
+  switch (platform) {
+    case "windows":
+      return props.copy.rbRestorePlatformWindows;
+    case "linux":
+      return props.copy.rbRestorePlatformLinux;
+    case "macOsReserved":
+      return props.copy.rbRestorePlatformMacOsReserved;
+    default:
+      return props.copy.rbRestorePlatformUnknown;
+  }
+}
+
+function resourceKindLabel(kind: ManagedResourceKind, scope?: string): string {
+  if (kind === "aiToolConfig" && scope) {
+    const lower = scope.toLowerCase();
+    if (lower.startsWith("claude")) return props.copy.rbRestoreKindClaudeConfig;
+    if (lower.startsWith("codex")) return props.copy.rbRestoreKindCodexConfig;
+  }
   return ({
     openSshServerInstall: props.copy.rbRestoreKindOpenSsh,
     sshdServiceState: props.copy.rbRestoreKindSshdState,
@@ -64,11 +83,42 @@ function resourceKindLabel(kind: ManagedResourceKind): string {
   })[kind];
 }
 
-function formatDiffValue(val?: DiffValue | null): string {
+function resolveExecutableStatus(item: RestorePreviewItem): PreviewExecutableStatus {
+  if (item.executableStatus) return item.executableStatus;
+  if (
+    item.nonRestorableReason === "resourcePlatformMismatch"
+    || item.nonRestorableReason === "platformReserved"
+    || item.nonRestorableReason === "targetPlatformUnknown"
+  ) {
+    return "platformBlocked";
+  }
+  if (item.compareState === "externalConflict" || item.state === "conflict") {
+    return "conflictSkipped";
+  }
+  if (item.compareState === "alreadyRestored") {
+    return "alreadyRestored";
+  }
+  if (!item.autoRestorable || item.selectedAction === "manualOnly") {
+    return "manualOnly";
+  }
+  if (item.selectedAction === "retain") {
+    return "willRetain";
+  }
+  // Requirement 5: Never claim "Will restore" when actual observed current value is unknown!
+  if (item.compareState === "unverified" || item.current?.kind === "unknown") {
+    return "needsReadVerification";
+  }
+  return "willRestore";
+}
+
+function formatDiffValue(
+  val?: DiffValue | null,
+  context?: { kind?: ManagedResourceKind; asDesiredRestore?: boolean },
+): string {
   if (!val) return props.copy.rbRestoreDiffUnknown;
   switch (val.kind) {
     case "absent":
-      return props.copy.rbRestoreDiffAbsent;
+      return context?.asDesiredRestore ? props.copy.rbRestoreDiffRemove : props.copy.rbRestoreDiffAbsent;
     case "unknown":
       if (val.reason === "offline") return props.copy.rbRestoreDiffOffline;
       if (val.reason === "permissionDenied") return props.copy.rbRestoreDiffPermissionDenied;
@@ -95,20 +145,50 @@ function formatDiffValue(val?: DiffValue | null): string {
     case "managedRule":
       return val.present
         ? props.copy.rbRestoreDiffRulePresent.replace("{port}", String(val.port))
-        : props.copy.rbRestoreDiffAbsent;
+        : context?.asDesiredRestore
+          ? props.copy.rbRestoreDiffRemove
+          : props.copy.rbRestoreDiffAbsent;
     case "managedKey":
       return val.present
-        ? props.copy.rbRestoreDiffKeyPresent.replace("{id}", val.fingerprintHint)
-        : props.copy.rbRestoreDiffAbsent;
+        ? val.fingerprintHint
+          ? props.copy.rbRestoreDiffKeyPresent.replace("{id}", val.fingerprintHint)
+          : props.copy.rbRestoreDiffAdded
+        : context?.asDesiredRestore
+          ? props.copy.rbRestoreDiffRemove
+          : props.copy.rbRestoreDiffAbsent;
     case "configState":
-    case "managedFiles":
       if (val.state === "original") return props.copy.rbRestoreDiffOriginal;
       if (val.state === "managedRoute") return props.copy.rbRestoreDiffManaged;
       if (val.state === "externalModified") return props.copy.rbRestoreDiffExternal;
-      if (val.state === "absent") return props.copy.rbRestoreDiffAbsent;
+      if (val.state === "absent") return context?.asDesiredRestore ? props.copy.rbRestoreDiffRemove : props.copy.rbRestoreDiffAbsent;
+      return props.copy.rbRestoreDiffUnknown;
+    case "managedFiles":
+      if (val.state === "original") return props.copy.rbRestoreDiffOriginal;
+      if (val.state === "managedRoute") return props.copy.rbRestoreDiffDeployed;
+      if (val.state === "externalModified") return props.copy.rbRestoreDiffExternal;
+      if (val.state === "absent") return context?.asDesiredRestore ? props.copy.rbRestoreDiffRemove : props.copy.rbRestoreDiffAbsent;
       return props.copy.rbRestoreDiffUnknown;
     case "redacted":
       return props.copy.rbRestoreDiffRedacted;
+  }
+}
+
+function executableStatusLabel(status: PreviewExecutableStatus): string {
+  switch (status) {
+    case "willRestore":
+      return props.copy.rbRestorePlanRestore;
+    case "willRetain":
+      return props.copy.rbRestorePlanRetain;
+    case "alreadyRestored":
+      return props.copy.rbRestorePlanAlreadyRestored;
+    case "needsReadVerification":
+      return props.copy.rbRestorePlanNeedsVerify;
+    case "conflictSkipped":
+      return props.copy.rbRestoreStateConflict;
+    case "platformBlocked":
+      return props.copy.rbRestorePlanPlatformBlocked;
+    case "manualOnly":
+      return props.copy.rbRestoreStateManualOnly;
   }
 }
 
@@ -157,6 +237,10 @@ function nonRestorableLabel(reason?: string | null): string {
   if (reason === "inUseByOtherSession") return props.copy.rbRestoreReasonInUse;
   if (reason === "privilegeRequired") return props.copy.rbRestoreReasonPrivilege;
   if (reason === "targetUnreachable") return props.copy.rbRestoreDiffOffline;
+  if (reason === "readVerificationFailed") return props.copy.rbRestoreReasonReadVerifyFailed;
+  if (reason === "resourcePlatformMismatch") return props.copy.rbRestoreReasonPlatformMismatch;
+  if (reason === "targetPlatformUnknown") return props.copy.rbRestoreReasonTargetPlatformUnknown;
+  if (reason === "platformReserved") return props.copy.rbRestorePlatformReservedError;
   if (reason === "cleanupIncomplete") return props.copy.rbRestoreCleanupIncomplete;
   return props.copy.rbRestoreStateManualOnly;
 }
@@ -168,11 +252,11 @@ function conflictLabel(conflict: DependencyConflict): string {
 }
 
 function isConflictItem(item: RestorePreviewItem): boolean {
-  return item.compareState === "externalConflict" || item.state === "conflict";
+  return resolveExecutableStatus(item) === "conflictSkipped";
 }
 
 function isUnverifiedItem(item: RestorePreviewItem): boolean {
-  return item.compareState === "unverified" || item.current?.kind === "unknown";
+  return resolveExecutableStatus(item) === "needsReadVerification";
 }
 
 function toggleConflictDetails(resourceId: string) {
@@ -183,6 +267,30 @@ function toggleConflictDetails(resourceId: string) {
   }
 }
 
+const deviceIdentitySubtitle = computed(() => {
+  if (!preview.value) return "";
+  const parts: string[] = [];
+  const name = preview.value.targetDisplayName?.trim();
+  const address = preview.value.targetAddress?.trim();
+  if (name) {
+    parts.push(name);
+  } else if (preview.value.deviceId) {
+    const fallback = preview.value.deviceId.split("|").pop()?.trim();
+    if (fallback) parts.push(fallback);
+  }
+  parts.push(platformLabel(preview.value.platform));
+  if (address && address !== name) {
+    parts.push(address);
+  }
+  return parts.join(" · ");
+});
+
+const activeModeDescription = computed(() => {
+  if (selectedMode.value === "fullRestore") return props.copy.rbRestoreModeFullDesc;
+  if (selectedMode.value === "retainConfiguration") return props.copy.rbRestoreModeRetainDesc;
+  return props.copy.rbRestoreModePartialDesc;
+});
+
 const activeItems = computed(() =>
   (preview.value?.items ?? []).filter((item) => !item.unmodifiedPreexisting),
 );
@@ -190,6 +298,27 @@ const activeItems = computed(() =>
 const unmodifiedItems = computed(() =>
   (preview.value?.items ?? []).filter((item) => !!item.unmodifiedPreexisting),
 );
+
+const footerActionSummary = computed(() => {
+  if (!preview.value || activeItems.value.length === 0) return "";
+  let restoreCount = 0;
+  let verifyCount = 0;
+  let retainCount = 0;
+  let skippedCount = 0;
+  for (const item of activeItems.value) {
+    const status = resolveExecutableStatus(item);
+    if (status === "willRestore") restoreCount += 1;
+    else if (status === "needsReadVerification") verifyCount += 1;
+    else if (status === "willRetain") retainCount += 1;
+    else skippedCount += 1;
+  }
+  const segments: string[] = [];
+  if (restoreCount > 0) segments.push(props.copy.rbRestoreSummaryRestore.replace("{count}", String(restoreCount)));
+  if (verifyCount > 0) segments.push(props.copy.rbRestoreSummaryVerify.replace("{count}", String(verifyCount)));
+  if (retainCount > 0) segments.push(props.copy.rbRestoreSummaryRetain.replace("{count}", String(retainCount)));
+  if (skippedCount > 0) segments.push(props.copy.rbRestoreSummarySkipped.replace("{count}", String(skippedCount)));
+  return segments.join(" · ");
+});
 
 const hasRemoteAccessRisk = computed(() =>
   !!preview.value?.risks?.some(
@@ -403,9 +532,19 @@ defineExpose({ openForDisconnect, openForRetained, close });
   >
     <div class="restore-shell">
       <header class="restore-header">
-        <h2 id="remote-confirm-title" ref="heading" tabindex="-1">
-          {{ report ? copy.rbRestoreResultTitle : flow === "retained" ? copy.rbRestoreRetainedTitle : copy.rbRestoreDialogTitle }}
-        </h2>
+        <div class="restore-title-row">
+          <svg class="restore-title-icon" aria-hidden="true" viewBox="0 0 24 24">
+            <path d="m19 5-3 3m-5-1 6 6-2 2a4.24 4.24 0 0 1-6 0l-1-1a4.24 4.24 0 0 1 0-6l2-2Zm-5 9-3 3m10-7 2-2m-8 4-2 2" />
+          </svg>
+          <div class="restore-title-copy">
+            <h2 id="remote-confirm-title" ref="heading" tabindex="-1">
+              {{ report ? copy.rbRestoreResultTitle : flow === "retained" ? copy.rbRestoreRetainedTitle : copy.rbRestoreDialogTitle }}
+            </h2>
+            <p v-if="!report && deviceIdentitySubtitle" class="restore-device-meta">
+              {{ deviceIdentitySubtitle }}
+            </p>
+          </div>
+        </div>
       </header>
 
       <div class="restore-body">
@@ -423,7 +562,7 @@ defineExpose({ openForDisconnect, openForRetained, close });
             <li v-for="item in report.items" :key="item.resourceId" class="restore-result-item">
               <div class="restore-result-row">
                 <div class="restore-item-copy">
-                  <strong>{{ resourceKindLabel(item.kind) }}</strong>
+                  <strong>{{ resourceKindLabel(item.kind, item.scope) }}</strong>
                   <code>{{ item.scope }}</code>
                 </div>
                 <span class="restore-state-pill" :class="`state-${item.finalState}`">
@@ -441,10 +580,8 @@ defineExpose({ openForDisconnect, openForRetained, close });
           </ul>
         </template>
 
-        <!-- Selection & Authoritative Config Diff preview screen -->
+        <!-- Compact Selection & Authoritative Config Diff preview screen -->
         <template v-else>
-          <p class="restore-cutoff-note">{{ copy.rbRestoreCutoffNotice }}</p>
-
           <!-- Preview failed state: explicit Retry + explicit Emergency Safe Disconnect (no silent fallback) -->
           <section v-if="previewError" class="notice notice-error restore-preview-error" role="alert">
             <p class="restore-error-title">{{ copy.rbRestorePreviewFailed }}</p>
@@ -470,68 +607,48 @@ defineExpose({ openForDisconnect, openForRetained, close });
             </div>
           </section>
 
-          <fieldset class="restore-mode-group" :disabled="executing || loading">
-            <label class="restore-mode-card" :class="{ active: selectedMode === 'partialRestore' }">
-              <input
-                type="radio"
-                name="restore-exit-mode"
-                value="partialRestore"
-                :checked="selectedMode === 'partialRestore'"
-                @change="onModeChange('partialRestore')"
-              />
-              <span class="restore-mode-copy">
-                <span class="restore-mode-title">
-                  <strong>{{ copy.rbRestoreModePartialTitle }}</strong>
-                  <span class="restore-recommend-pill">{{ copy.rbRestoreRecommended }}</span>
-                </span>
-                <small>{{ copy.rbRestoreModePartialDesc }}</small>
-              </span>
-            </label>
+          <!-- Compact native segmented mode control (replaces bulky 3-card stack) -->
+          <div class="restore-mode-bar">
+            <fieldset class="restore-mode-tabs" :disabled="executing || loading">
+              <label class="restore-mode-pill" :class="{ active: selectedMode === 'partialRestore' }">
+                <input
+                  type="radio"
+                  name="restore-exit-mode"
+                  value="partialRestore"
+                  :checked="selectedMode === 'partialRestore'"
+                  @change="onModeChange('partialRestore')"
+                />
+                <span>{{ copy.rbRestoreModePartialTitle }}</span>
+              </label>
 
-            <label class="restore-mode-card" :class="{ active: selectedMode === 'fullRestore' }">
-              <input
-                type="radio"
-                name="restore-exit-mode"
-                value="fullRestore"
-                :checked="selectedMode === 'fullRestore'"
-                @change="onModeChange('fullRestore')"
-              />
-              <span class="restore-mode-copy">
-                <span class="restore-mode-title">
-                  <strong>{{ copy.rbRestoreModeFullTitle }}</strong>
-                </span>
-                <small>{{ copy.rbRestoreModeFullDesc }}</small>
-              </span>
-            </label>
+              <label class="restore-mode-pill" :class="{ active: selectedMode === 'fullRestore' }">
+                <input
+                  type="radio"
+                  name="restore-exit-mode"
+                  value="fullRestore"
+                  :checked="selectedMode === 'fullRestore'"
+                  @change="onModeChange('fullRestore')"
+                />
+                <span>{{ copy.rbRestoreModeFullTitle }}</span>
+              </label>
 
-            <label
-              v-if="flow === 'disconnect'"
-              class="restore-mode-card"
-              :class="{ active: selectedMode === 'retainConfiguration' }"
-            >
-              <input
-                type="radio"
-                name="restore-exit-mode"
-                value="retainConfiguration"
-                :checked="selectedMode === 'retainConfiguration'"
-                @change="onModeChange('retainConfiguration')"
-              />
-              <span class="restore-mode-copy">
-                <span class="restore-mode-title">
-                  <strong>{{ copy.rbRestoreModeRetainTitle }}</strong>
-                </span>
-                <small>{{ copy.rbRestoreModeRetainDesc }}</small>
-              </span>
-            </label>
-          </fieldset>
-
-          <p v-if="showOfflineNotice" class="notice notice-warning restore-offline-note" role="status">
-            {{ copy.rbRestoreOfflineNotice }}
-          </p>
-
-          <p v-if="hasRemoteAccessRisk" class="notice notice-warning restore-risk-note" role="alert">
-            {{ copy.rbRestoreRiskRemoteAccess }}
-          </p>
+              <label
+                v-if="flow === 'disconnect'"
+                class="restore-mode-pill"
+                :class="{ active: selectedMode === 'retainConfiguration' }"
+              >
+                <input
+                  type="radio"
+                  name="restore-exit-mode"
+                  value="retainConfiguration"
+                  :checked="selectedMode === 'retainConfiguration'"
+                  @change="onModeChange('retainConfiguration')"
+                />
+                <span>{{ copy.rbRestoreModeRetainTitle }}</span>
+              </label>
+            </fieldset>
+            <p class="restore-mode-summary">{{ activeModeDescription }}</p>
+          </div>
 
           <section v-if="preview && preview.conflicts.length" class="notice notice-warning restore-conflicts" role="alert">
             <ul>
@@ -541,16 +658,17 @@ defineExpose({ openForDisconnect, openForRetained, close });
             </ul>
           </section>
 
+          <!-- Config Diff table as the primary visual body -->
           <section v-if="!previewError" class="restore-items-section">
             <div class="restore-items-head">
               <h3>{{ copy.rbRestoreItemsHeading }}</h3>
-              <span v-if="selectedMode === 'partialRestore' && activeItems.length">
-                {{ copy.rbRestoreKeepColumn }}
+              <span v-if="preview" class="restore-items-count">
+                {{ copy.rbRestoreCountItems.replace("{count}", String(activeItems.length)) }}
               </span>
             </div>
 
             <div v-if="preview && activeItems.length" class="restore-diff-table">
-              <div class="restore-diff-cols" aria-hidden="true">
+              <div class="restore-diff-cols" :class="{ 'has-keep': selectedMode === 'partialRestore' }" aria-hidden="true">
                 <span>{{ copy.rbRestoreColItem }}</span>
                 <span>{{ copy.rbRestoreColDiff }}</span>
                 <span>{{ copy.rbRestoreColTarget }}</span>
@@ -568,27 +686,27 @@ defineExpose({ openForDisconnect, openForRetained, close });
                     'is-unverified': isUnverifiedItem(item),
                   }"
                 >
-                  <div class="restore-row-main">
+                  <div class="restore-row-main" :class="{ 'has-keep': selectedMode === 'partialRestore' }">
                     <div class="restore-item-copy">
                       <div class="restore-item-title-line">
-                        <strong>{{ resourceKindLabel(item.kind) }}</strong>
+                        <strong>{{ resourceKindLabel(item.kind, item.scope) }}</strong>
                         <span v-if="item.privilege === 'elevatedAdmin'" class="restore-meta-pill">
                           {{ copy.rbRestoreAdminBadge }}
-                        </span>
-                        <span v-if="!item.autoRestorable" class="restore-meta-pill is-manual">
-                          {{ copy.rbRestoreManualOnlyBadge }}
                         </span>
                       </div>
                       <code>{{ item.scope }}</code>
                     </div>
 
                     <div class="restore-diff-cell">
-                      <span class="restore-diff-pair">
-                        <span class="diff-orig">{{ formatDiffValue(item.original) }}</span>
-                        <span class="diff-arrow" aria-hidden="true">→</span>
-                        <span class="diff-curr" :class="{ 'is-unknown': item.current?.kind === 'unknown', 'is-conflict': isConflictItem(item) }">
-                          {{ formatDiffValue(item.current) }}
-                        </span>
+                      <span class="diff-orig">{{ formatDiffValue(item.original) }} →</span>
+                      <span
+                        class="diff-curr"
+                        :class="{
+                          'is-unknown': item.current?.kind === 'unknown',
+                          'is-conflict': isConflictItem(item),
+                        }"
+                      >
+                        {{ formatDiffValue(item.current) }}
                       </span>
                       <span v-if="item.sessionBefore" class="restore-session-before">
                         {{ copy.rbRestoreSessionBeforeNote }}: {{ formatDiffValue(item.sessionBefore) }}
@@ -596,16 +714,26 @@ defineExpose({ openForDisconnect, openForRetained, close });
                     </div>
 
                     <div class="restore-target-cell">
-                      <span class="restore-diff-desired">{{ formatDiffValue(item.desired) }}</span>
-                      <span class="restore-action-tag" :class="`action-${item.selectedAction}`">
-                        {{
-                          item.selectedAction === "retain"
-                            ? copy.rbRestorePlanRetain
-                            : item.selectedAction === "manualOnly"
-                              ? copy.rbRestoreStateManualOnly
-                              : copy.rbRestorePlanRestore
-                        }}
-                      </span>
+                      <template v-if="resolveExecutableStatus(item) === 'willRestore'">
+                        <span class="restore-diff-desired is-restore">
+                          {{ formatDiffValue(item.desired, { kind: item.kind, asDesiredRestore: true }) }}
+                        </span>
+                      </template>
+                      <template v-else-if="resolveExecutableStatus(item) === 'willRetain'">
+                        <span class="restore-diff-desired is-retain">
+                          {{ formatDiffValue(item.desired, { kind: item.kind }) }}
+                        </span>
+                      </template>
+                      <template v-else-if="resolveExecutableStatus(item) === 'needsReadVerification'">
+                        <span class="restore-action-tag status-needsReadVerification">
+                          {{ executableStatusLabel('needsReadVerification') }}
+                        </span>
+                      </template>
+                      <template v-else>
+                        <span class="restore-action-tag" :class="`status-${resolveExecutableStatus(item)}`">
+                          {{ executableStatusLabel(resolveExecutableStatus(item)) }}
+                        </span>
+                      </template>
                     </div>
 
                     <label v-if="selectedMode === 'partialRestore'" class="restore-item-check">
@@ -613,13 +741,16 @@ defineExpose({ openForDisconnect, openForRetained, close });
                         type="checkbox"
                         :checked="retainIds.includes(item.resourceId)"
                         :disabled="!item.retainable || executing || loading"
-                        :aria-label="`${copy.rbRestoreColKeep} ${resourceKindLabel(item.kind)}`"
+                        :aria-label="`${copy.rbRestoreColKeep} ${resourceKindLabel(item.kind, item.scope)}`"
                         @change="toggleRetainItem(item.resourceId, ($event.target as HTMLInputElement).checked)"
                       />
                     </label>
                   </div>
 
-                  <p v-if="!item.autoRestorable && item.nonRestorableReason" class="restore-item-note">
+                  <p
+                    v-if="(isUnverifiedItem(item) || !item.autoRestorable) && item.nonRestorableReason"
+                    class="restore-item-note"
+                  >
                     {{ nonRestorableLabel(item.nonRestorableReason) }}
                   </p>
 
@@ -657,42 +788,68 @@ defineExpose({ openForDisconnect, openForRetained, close });
               <summary>{{ copy.rbRestoreUnmodifiedGroup.replace("{count}", String(unmodifiedItems.length)) }}</summary>
               <ul>
                 <li v-for="u in unmodifiedItems" :key="u.resourceId">
-                  <strong>{{ resourceKindLabel(u.kind) }}</strong>
+                  <strong>{{ resourceKindLabel(u.kind, u.scope) }}</strong>
                   <span>{{ formatDiffValue(u.current) }}</span>
                 </li>
               </ul>
             </details>
           </section>
+
+          <!-- Compact bottom security & conditional remote-access notices -->
+          <div class="restore-bottom-notes">
+            <p class="restore-cutoff-note">
+              <svg class="restore-note-icon" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M12 3 5 6v6c0 4.5 3 7.9 7 9 4-1.1 7-4.5 7-9V6l-7-3Zm-1.2 11.4-2.5-2.5 1.1-1.1 1.4 1.4 3.6-3.6 1.1 1.1-4.7 4.7Z" />
+              </svg>
+              <span>{{ copy.rbRestoreCutoffNotice }}</span>
+            </p>
+
+            <p v-if="hasRemoteAccessRisk" class="restore-risk-note" role="alert">
+              <svg class="restore-note-icon is-warning" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M12 3 2.5 19.5h19L12 3Zm0 5.5v5m0 3h.01" />
+              </svg>
+              <span>{{ copy.rbRestoreRiskRemoteAccess }}</span>
+            </p>
+
+            <p v-if="showOfflineNotice" class="restore-offline-note" role="status">
+              <span>{{ copy.rbRestoreOfflineNotice }}</span>
+            </p>
+          </div>
         </template>
       </div>
 
       <footer class="restore-footer">
         <template v-if="report">
-          <button
-            v-if="hasRetryableItems"
-            class="secondary-action"
-            type="button"
-            :disabled="executing"
-            @click="retryPending"
-          >
-            {{ copy.rbRestoreActionRetry }}
-          </button>
-          <button class="primary-action" type="button" @click="close">
-            {{ copy.rbClose }}
-          </button>
+          <div class="restore-footer-actions">
+            <button
+              v-if="hasRetryableItems"
+              class="secondary-action"
+              type="button"
+              :disabled="executing"
+              @click="retryPending"
+            >
+              {{ copy.rbRestoreActionRetry }}
+            </button>
+            <button class="primary-action" type="button" @click="close">
+              {{ copy.rbClose }}
+            </button>
+          </div>
         </template>
         <template v-else>
-          <button class="secondary-action" type="button" :disabled="executing" @click="close">
-            {{ copy.rbCancel }}
-          </button>
-          <button
-            class="primary-action restore-confirm-action"
-            type="button"
-            :disabled="!canConfirm"
-            @click="confirmAction"
-          >
-            {{ primaryActionLabel }}
-          </button>
+          <span class="restore-footer-summary">{{ footerActionSummary }}</span>
+          <div class="restore-footer-actions">
+            <button class="secondary-action" type="button" :disabled="executing" @click="close">
+              {{ copy.rbCancel }}
+            </button>
+            <button
+              class="primary-action restore-confirm-action"
+              type="button"
+              :disabled="!canConfirm"
+              @click="confirmAction"
+            >
+              {{ primaryActionLabel }}
+            </button>
+          </div>
         </template>
       </footer>
     </div>
@@ -701,7 +858,7 @@ defineExpose({ openForDisconnect, openForRetained, close });
 
 <style scoped>
 .remote-restore-dialog {
-  width: min(640px, calc(100vw - 28px));
+  width: min(650px, calc(100vw - 28px));
   max-height: min(88dvh, 760px);
   overflow: hidden;
   user-select: text;
@@ -722,12 +879,50 @@ defineExpose({ openForDisconnect, openForRetained, close });
 
 .restore-header {
   flex: none;
-  padding: 20px 24px 12px;
+  padding: 18px 24px 14px;
   border-bottom: 1px solid var(--line);
+}
+
+.restore-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.restore-title-icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.restore-title-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.restore-header h2 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 1.05rem;
+  line-height: 1.3;
 }
 
 .restore-header h2:focus {
   outline: none;
+}
+
+.restore-device-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.35;
 }
 
 .restore-body {
@@ -736,23 +931,12 @@ defineExpose({ openForDisconnect, openForRetained, close });
   min-height: 0;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: 12px;
-  padding: 14px 24px;
+  gap: 14px;
+  padding: 14px 24px 16px;
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
-}
-
-.restore-cutoff-note {
-  margin: 0;
-  padding: 8px 12px;
-  border-left: 2px solid var(--accent-strong);
-  border-radius: 0 8px 8px 0;
-  background: var(--surface-subtle);
-  color: var(--text-secondary);
-  font-size: 0.8125rem;
-  line-height: 1.5;
 }
 
 .restore-preview-error {
@@ -780,73 +964,69 @@ defineExpose({ openForDisconnect, openForRetained, close });
   margin-top: 4px;
 }
 
-.restore-mode-group {
+.restore-mode-bar {
   display: grid;
   gap: 8px;
+}
+
+.restore-mode-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   margin: 0;
   padding: 0;
   border: 0;
 }
 
-.restore-mode-card {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 10px;
-  align-items: start;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-
-.restore-mode-card:hover {
-  border-color: var(--line-strong);
-}
-
-.restore-mode-card.active {
-  border-color: var(--accent-strong);
-  background: var(--surface-subtle);
-}
-
-.restore-mode-card input[type="radio"] {
-  margin-top: 3px;
-  accent-color: var(--accent-strong);
-}
-
-.restore-mode-copy {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-}
-
-.restore-mode-title {
-  display: flex;
-  flex-wrap: wrap;
+.restore-mode-pill {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-}
-
-.restore-mode-title strong {
-  color: var(--text);
-  font-size: 0.875rem;
-  font-weight: 600;
-}
-
-.restore-mode-copy small {
-  color: var(--text-secondary);
-  font-size: 0.78rem;
-  line-height: 1.45;
-}
-
-.restore-recommend-pill {
-  padding: 1px 7px;
-  border: 1px solid var(--accent-strong);
+  justify-content: center;
+  min-height: 32px;
+  padding: 5px 14px;
+  border: 1px solid transparent;
   border-radius: 999px;
-  color: var(--accent-strong);
-  font-size: 0.7rem;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.restore-mode-pill:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.restore-mode-pill:has(:focus-visible) {
+  outline: 2px solid var(--focus, var(--accent-strong));
+  outline-offset: 2px;
+}
+
+.restore-mode-pill.active {
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--ink);
   font-weight: 600;
+}
+
+.restore-mode-pill input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.restore-mode-summary {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.45;
 }
 
 .restore-conflicts ul {
@@ -856,13 +1036,6 @@ defineExpose({ openForDisconnect, openForRetained, close });
   gap: 4px;
 }
 
-.restore-offline-note,
-.restore-risk-note {
-  margin: 0;
-  font-size: 0.8125rem;
-  line-height: 1.45;
-}
-
 .restore-items-section {
   display: grid;
   gap: 8px;
@@ -870,87 +1043,100 @@ defineExpose({ openForDisconnect, openForRetained, close });
 
 .restore-items-head {
   display: flex;
-  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
-  gap: 6px;
+  gap: 8px;
 }
 
 .restore-items-head h3 {
   margin: 0;
-  color: var(--text);
-  font-size: 0.875rem;
+  color: var(--ink);
+  font-size: 0.9rem;
   font-weight: 600;
 }
 
-.restore-items-head span {
-  color: var(--text-muted);
-  font-size: 0.75rem;
+.restore-items-count {
+  color: var(--faint);
+  font-size: 0.78rem;
 }
 
 .restore-diff-table {
   display: grid;
-  gap: 6px;
+  gap: 0;
 }
 
 .restore-diff-cols {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.25fr) minmax(0, 0.9fr) auto;
-  gap: 10px;
-  padding: 0 11px;
-  color: var(--text-muted);
-  font-size: 0.72rem;
-  font-weight: 600;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.15fr) minmax(0, 0.95fr);
+  gap: 12px;
+  padding: 6px 2px 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--faint);
+  font-size: 0.74rem;
+  font-weight: 500;
+}
+
+.restore-diff-cols.has-keep {
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.15fr) minmax(0, 0.9fr) 44px;
 }
 
 .restore-diff-cols .col-keep {
   text-align: center;
-  min-width: 34px;
 }
 
-.restore-item-list,
-.restore-result-list {
+.restore-item-list {
   display: grid;
-  gap: 6px;
+  gap: 0;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.restore-item-row,
-.restore-result-item {
+.restore-item-row {
   display: grid;
   gap: 6px;
-  padding: 9px 11px;
-  border: 1px solid var(--line);
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--line);
+}
+
+.restore-item-row.is-conflict {
+  margin: 4px -6px;
+  padding: 10px 8px;
+  border: 1px solid var(--warning);
   border-radius: 8px;
   background: var(--surface);
 }
 
-.restore-item-row.is-manual-only {
-  background: var(--surface-subtle);
-}
-
-.restore-item-row.is-conflict {
-  border-color: var(--warning);
-}
-
 .restore-row-main {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.25fr) minmax(0, 0.9fr) auto;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.15fr) minmax(0, 0.95fr);
+  gap: 12px;
   align-items: center;
+}
+
+.restore-row-main.has-keep {
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.15fr) minmax(0, 0.9fr) 44px;
 }
 
 .restore-item-check {
   display: flex;
   justify-content: center;
   align-items: center;
-  min-width: 34px;
+  min-width: 36px;
+  cursor: pointer;
 }
 
 .restore-item-check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
   accent-color: var(--accent-strong);
+  cursor: pointer;
+}
+
+.restore-item-check input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .restore-item-copy {
@@ -963,49 +1149,42 @@ defineExpose({ openForDisconnect, openForRetained, close });
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 
 .restore-item-copy strong {
-  color: var(--text);
-  font-size: 0.8125rem;
-  font-weight: 600;
+  color: var(--ink);
+  font-size: 0.84rem;
+  font-weight: 500;
 }
 
 .restore-item-copy code {
-  color: var(--text-muted);
+  color: var(--faint);
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   overflow-wrap: anywhere;
 }
 
 .restore-diff-cell {
   display: grid;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
-  font-size: 0.76rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
 }
 
-.restore-diff-pair {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  color: var(--text-secondary);
-}
-
-.diff-arrow {
-  color: var(--text-muted);
+.diff-orig {
+  color: var(--faint);
 }
 
 .diff-curr {
-  color: var(--text);
+  color: var(--ink);
   font-weight: 500;
 }
 
 .diff-curr.is-unknown {
-  color: var(--text-muted);
-  font-style: italic;
+  color: var(--warning);
+  font-weight: 500;
 }
 
 .diff-curr.is-conflict {
@@ -1014,39 +1193,42 @@ defineExpose({ openForDisconnect, openForRetained, close });
 }
 
 .restore-session-before {
-  color: var(--text-muted);
+  color: var(--faint);
   font-size: 0.7rem;
 }
 
 .restore-target-cell {
-  display: grid;
-  gap: 3px;
-  justify-items: start;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
 }
 
 .restore-diff-desired {
-  color: var(--text);
-  font-size: 0.75rem;
+  font-size: 0.82rem;
   font-weight: 500;
+}
+
+.restore-diff-desired.is-restore {
+  color: var(--success, var(--accent-strong));
+}
+
+.restore-diff-desired.is-retain {
+  color: var(--muted);
 }
 
 .restore-meta-pill {
   padding: 1px 6px;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
-  color: var(--text-secondary);
-  font-size: 0.68rem;
-}
-
-.restore-meta-pill.is-manual {
-  border-color: var(--warning);
-  color: var(--warning);
+  color: var(--muted);
+  font-size: 0.67rem;
 }
 
 .restore-item-note {
   margin: 0;
-  color: var(--text-secondary);
+  color: var(--muted);
   font-size: 0.74rem;
   line-height: 1.4;
 }
@@ -1080,45 +1262,39 @@ defineExpose({ openForDisconnect, openForRetained, close });
   margin: 0;
   padding: 8px 10px;
   border-radius: 6px;
-  background: var(--surface-subtle);
+  background: var(--surface-strong);
+  border: 1px solid var(--line);
 }
 
 .restore-three-way dt {
-  color: var(--text-muted);
+  color: var(--faint);
   font-size: 0.7rem;
 }
 
 .restore-three-way dd {
   margin: 2px 0 0;
-  color: var(--text);
+  color: var(--ink);
   font-size: 0.76rem;
   font-weight: 600;
 }
 
 .restore-action-tag,
 .restore-state-pill {
+  display: inline-flex;
+  align-items: center;
   padding: 2px 8px;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
-  color: var(--text-secondary);
-  font-size: 0.7rem;
+  color: var(--muted);
+  font-size: 0.71rem;
   font-weight: 600;
   white-space: nowrap;
 }
 
-.restore-action-tag.action-restore,
-.restore-state-pill.state-restored {
-  border-color: var(--accent-strong);
-  color: var(--accent-strong);
-}
-
-.restore-action-tag.action-retain,
-.restore-state-pill.state-retained {
-  border-color: var(--line-strong);
-  color: var(--text-secondary);
-}
-
-.restore-action-tag.action-manualOnly,
+.restore-action-tag.status-needsReadVerification,
+.restore-action-tag.status-conflictSkipped,
+.restore-action-tag.status-manualOnly,
+.restore-action-tag.status-platformBlocked,
 .restore-state-pill.state-conflict,
 .restore-state-pill.state-pending,
 .restore-state-pill.state-manualOnly {
@@ -1126,18 +1302,67 @@ defineExpose({ openForDisconnect, openForRetained, close });
   color: var(--warning);
 }
 
+.restore-action-tag.status-alreadyRestored,
+.restore-state-pill.state-restored {
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.restore-state-pill.state-retained {
+  border-color: var(--line-strong);
+  color: var(--muted);
+}
+
 .restore-state-pill.state-failed {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+.restore-bottom-notes {
+  display: grid;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.restore-cutoff-note,
+.restore-risk-note,
+.restore-offline-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0;
+  font-size: 0.79rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.restore-risk-note {
+  color: var(--ink);
+}
+
+.restore-note-icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.restore-note-icon.is-warning {
+  stroke: var(--warning);
 }
 
 .restore-unmodified-group {
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--surface-subtle);
+  background: var(--surface);
   font-size: 0.78rem;
-  color: var(--text-secondary);
+  color: var(--muted);
 }
 
 .restore-unmodified-group summary {
@@ -1159,6 +1384,23 @@ defineExpose({ openForDisconnect, openForRetained, close });
   gap: 8px;
 }
 
+.restore-result-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.restore-result-item {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
 .restore-result-row {
   display: flex;
   justify-content: space-between;
@@ -1168,7 +1410,7 @@ defineExpose({ openForDisconnect, openForRetained, close });
 
 .restore-result-diff {
   margin: 0;
-  color: var(--text-secondary);
+  color: var(--muted);
   font-size: 0.75rem;
 }
 
@@ -1176,19 +1418,23 @@ defineExpose({ openForDisconnect, openForRetained, close });
   margin: 0;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--surface-subtle);
+  background: var(--surface-strong);
 }
 
 .restore-manual-guidance code {
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 0.73rem;
-  color: var(--text);
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 
 .restore-empty-note {
   margin: 0;
-  color: var(--text-secondary);
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
   font-size: 0.8125rem;
   line-height: 1.5;
 }
@@ -1197,10 +1443,24 @@ defineExpose({ openForDisconnect, openForRetained, close });
   display: flex;
   flex: none;
   flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 24px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.restore-footer-summary {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.restore-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 24px 18px;
-  border-top: 1px solid var(--line);
+  margin-left: auto;
 }
 
 @media (max-width: 600px) {
@@ -1220,7 +1480,8 @@ defineExpose({ openForDisconnect, openForRetained, close });
     display: none;
   }
 
-  .restore-row-main {
+  .restore-row-main,
+  .restore-row-main.has-keep {
     grid-template-columns: minmax(0, 1fr) auto;
     row-gap: 6px;
   }
@@ -1231,10 +1492,6 @@ defineExpose({ openForDisconnect, openForRetained, close });
 
   .restore-target-cell {
     grid-column: 1 / 2;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
   }
 
   .restore-item-check {

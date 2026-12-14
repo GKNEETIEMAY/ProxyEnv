@@ -140,6 +140,14 @@ export type ResourceOwnership = "managedBySession" | "retainedFromPriorSession" 
 export type PrivilegeLevel = "user" | "elevatedAdmin";
 export type ResourceState = "prepared" | "applied" | "retained" | "restoring" | "restored" | "conflict" | "pending" | "failed" | "manualOnly";
 export type PreviewItemAction = "restore" | "retain" | "manualOnly";
+export type PreviewExecutableStatus =
+  | "willRestore"
+  | "willRetain"
+  | "alreadyRestored"
+  | "needsReadVerification"
+  | "conflictSkipped"
+  | "manualOnly"
+  | "platformBlocked";
 export type ReadReason = "offline" | "permissionDenied" | "unsupported" | "readFailed" | "missingBaseline" | "corruptState";
 export type ObservationStatus = "liveVerified" | "staleCached" | "offline" | "permissionDenied" | "unsupported" | "readFailed";
 export type CompareState = "alreadyRestored" | "matchesWritten" | "externalConflict" | "unmanagedOrUnknown" | "unverified";
@@ -179,6 +187,7 @@ export interface RestorePreviewItem {
   retainable: boolean;
   defaultRetain: boolean;
   selectedAction: PreviewItemAction;
+  executableStatus?: PreviewExecutableStatus;
   nonRestorableReason?: string | null;
   dependencies?: string[];
   manualGuidance?: string | null;
@@ -197,6 +206,8 @@ export interface RestorePreviewItem {
 export interface RestorePreview {
   planId?: string;
   deviceId: string;
+  targetDisplayName?: string | null;
+  targetAddress?: string | null;
   platform: TargetPlatformKind;
   generation: number;
   journalRevision?: number;

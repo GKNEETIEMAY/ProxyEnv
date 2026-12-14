@@ -46,6 +46,110 @@ try {
           }
           const modeObj = args?.mode ?? { mode: "partialRestore", retainResourceIds: [] };
           const retain = new Set(modeObj.mode === "partialRestore" ? (modeObj.retainResourceIds ?? []) : []);
+          const scenario = window.fixtureRestoreScenario ?? "windows";
+
+          if (scenario === "empty") {
+            return {
+              planId: `plan-empty-${modeObj.mode}`,
+              deviceId: "openssh|demo|routespan-linux-01",
+              targetDisplayName: "routespan-linux-01",
+              targetAddress: null,
+              platform: "linux",
+              generation: 8,
+              journalRevision: 1,
+              changeSetDigest: `sha256-empty-${modeObj.mode}`,
+              mode: modeObj.mode,
+              observedAt: 1700000000,
+              expiresAt: 1700000120,
+              isLiveSession: true,
+              targetReachable: true,
+              dataPlaneCutoffAlways: true,
+              items: [],
+              conflicts: [],
+              risks: [],
+              canExecute: true,
+            };
+          }
+
+          if (scenario === "linux" || scenario === "linuxUnknown") {
+            const isUnknown = scenario === "linuxUnknown";
+            const linuxBase = [
+              {
+                resourceId: "ai-config:claude", kind: "aiToolConfig", scope: "claude:~/.claude/settings.json",
+                ownership: "managedBySession", privilege: "user", state: "applied",
+                autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [],
+                nonRestorableReason: isUnknown ? "readVerificationFailed" : null,
+                original: { kind: "configState", state: "original" },
+                written: { kind: "configState", state: "managedRoute" },
+                current: isUnknown
+                  ? { kind: "unknown", reason: "readFailed" }
+                  : { kind: "configState", state: "managedRoute" },
+                observationStatus: isUnknown ? "readFailed" : "liveVerified",
+                compareState: isUnknown ? "unverified" : "matchesWritten",
+                executionClass: "remoteUser",
+              },
+              {
+                resourceId: "ai-config:codex", kind: "aiToolConfig", scope: "codex:~/.codex/config.toml",
+                ownership: "managedBySession", privilege: "user", state: "applied",
+                autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [],
+                original: { kind: "configState", state: "original" },
+                written: { kind: "configState", state: "managedRoute" },
+                current: { kind: "configState", state: "managedRoute" },
+                observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "remoteUser",
+              },
+              {
+                resourceId: "skill:review-helper", kind: "projectedSkill", scope: "claude:review-helper",
+                ownership: "managedBySession", privilege: "user", state: "applied",
+                autoRestorable: true, retainable: true, defaultRetain: true, dependencies: [],
+                original: { kind: "absent" },
+                written: { kind: "managedFiles", count: 3, state: "managedRoute" },
+                current: { kind: "managedFiles", count: 3, state: "managedRoute" },
+                observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "remoteUser",
+              },
+              {
+                resourceId: "auth-key:linux", kind: "dedicatedAuthorizedKey", scope: "~/.ssh/authorized_keys:ab12",
+                ownership: "managedBySession", privilege: "user", state: "applied",
+                autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [],
+                original: { kind: "absent" },
+                written: { kind: "managedKey", present: true, fingerprintHint: "" },
+                current: { kind: "managedKey", present: true, fingerprintHint: "" },
+                observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "remoteUser",
+              },
+            ];
+            const items = linuxBase.map(item => {
+              const selectedAction = modeObj.mode === "retainConfiguration" ? "retain"
+                : modeObj.mode === "partialRestore" && retain.has(item.resourceId) ? "retain"
+                : "restore";
+              const executableStatus = selectedAction === "retain" ? "willRetain"
+                : item.compareState === "unverified" ? "needsReadVerification"
+                : "willRestore";
+              const desired = selectedAction === "retain"
+                ? (item.compareState === "unverified" ? item.written : item.current)
+                : item.original;
+              return { ...item, selectedAction, executableStatus, desired };
+            });
+            return {
+              planId: `plan-linux-${scenario}-${modeObj.mode}-${retain.size}`,
+              deviceId: "openssh|demo|routespan-linux-01",
+              targetDisplayName: "routespan-linux-01",
+              targetAddress: null,
+              platform: "linux",
+              generation: 8,
+              journalRevision: 2,
+              changeSetDigest: `sha256-linux-${scenario}-${modeObj.mode}-${[...retain].sort().join(",")}`,
+              mode: modeObj.mode,
+              observedAt: 1700000000,
+              expiresAt: 1700000120,
+              isLiveSession: true,
+              targetReachable: true,
+              dataPlaneCutoffAlways: true,
+              items,
+              conflicts: [],
+              risks: [],
+              canExecute: true,
+            };
+          }
+
           const baseItems = [
             {
               resourceId: "res-openssh", kind: "openSshServerInstall", scope: "OpenSSH.Server~~~~0.0.1.0",
@@ -108,10 +212,15 @@ try {
               : modeObj.mode === "retainConfiguration" ? "retain"
               : modeObj.mode === "partialRestore" && retain.has(item.resourceId) ? "retain"
               : "restore";
+            const executableStatus = item.compareState === "externalConflict" ? "conflictSkipped"
+              : !item.autoRestorable ? "manualOnly"
+              : selectedAction === "retain" ? "willRetain"
+              : item.compareState === "unverified" ? "needsReadVerification"
+              : "willRestore";
             const desired = item.compareState === "externalConflict"
               ? item.current
               : selectedAction === "retain" ? item.current : item.original;
-            return { ...item, selectedAction, desired };
+            return { ...item, selectedAction, executableStatus, desired };
           });
           const conflicts = [];
           if (modeObj.mode === "partialRestore" && retain.has("res-sshd") && !retain.has("res-openssh")) {
@@ -123,6 +232,8 @@ try {
           return {
             planId: `plan-fixture-${modeObj.mode}-${retain.size}`,
             deviceId: args?.deviceId ?? "manual|win-office",
+            targetDisplayName: "GMZ",
+            targetAddress: "192.168.1.6",
             platform: "windows",
             generation: 7,
             journalRevision: 4,
@@ -606,8 +717,13 @@ try {
   assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).isChecked(), false, "sshd stopped by default");
   assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(5).isDisabled(), true, "external conflict item disabled");
   assert.equal((await restoreDialog.locator(".restore-confirm-action").innerText()).trim(), "断开并恢复");
-  // F06 + F26: Verify Config Diff columns, conditional remote-access risk warning, and expandable 3-way conflict comparison!
+  // F06 + F26 + FINAL-09..14: Verify header identity, platform-neutral partial copy, Config Diff, conditional risk, and 3-way conflict!
+  assert.equal((await restoreDialog.locator(".restore-device-meta").innerText()).trim(), "GMZ · Windows · 192.168.1.6");
+  const partialDescText = (await restoreDialog.locator(".restore-mode-summary").innerText()).trim();
+  assert.ok(!/OpenSSH|sshd|防火墙|网络类型/.test(partialDescText), `partial mode description must stay platform-neutral: ${partialDescText}`);
   assert.equal(await restoreDialog.locator(".restore-risk-note").isVisible(), true, "risk warning shown when sshd/firewall/network selected for restore");
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-windows-warm-light.png") });
   await restoreDialog.locator(".restore-conflict-toggle").click();
   const threeWayText = await restoreDialog.locator(".restore-three-way").innerText();
   assert.match(threeWayText, /Manual/);
@@ -715,6 +831,76 @@ try {
   await restoreDialog.getByRole("button", { name: "关闭", exact: true }).click();
   assert.equal(await restoreDialog.evaluate(el => el.open), false);
 
+  // FINAL-09..14: Verify Linux target dialog (NO Windows OpenSSH/sshd/firewall/network copy, NO remote-access warning,
+  // dynamic backend summary), Unknown current value -> "待读取核验" (NEVER "将恢复"), and Empty config list!
+  await page.evaluate(() => {
+    window.fixtureRestoreScenario = "linux";
+    Object.assign(window.fixtureSummary, {
+      status: "connected",
+      targetPlatform: "linux",
+      target: { id: "openssh|demo|routespan-linux-01", displayName: "routespan-linux-01", source: "openssh", sourceLabel: "OpenSSH", configPath: "", sshAlias: "routespan-linux-01", host: "192.0.2.50", user: "dev", port: 22, identityFile: null, authenticationMethod: "identityFile", available: true, compatibility: "compatible", unavailableReason: null, canOpenVscode: true, canOpenMobaxterm: false },
+      proxy: { local: { host: "127.0.0.1", port: 7897, protocol: "http" }, remotePort: 17897 },
+      proxyStatus: "connected",
+    });
+  });
+  await disconnectBtn.waitFor({ state: "visible" });
+  await disconnectBtn.click();
+  await restoreDialog.locator(".restore-item-row").first().waitFor({ state: "visible" });
+  assert.equal((await restoreDialog.locator(".restore-device-meta").innerText()).trim(), "routespan-linux-01 · Linux");
+  const linuxText = await restoreDialog.innerText();
+  assert.ok(!/OpenSSH|sshd|防火墙|网络类型/.test(linuxText), `Linux dialog must never display Windows OpenSSH/sshd/firewall/network copy: ${linuxText}`);
+  assert.equal(await restoreDialog.locator(".restore-risk-note").count(), 0, "Linux user-space restore must not show SSH/RDP interruption warning");
+  assert.match(linuxText, /Claude 配置/);
+  assert.match(linuxText, /Codex 配置/);
+  assert.match(linuxText, /受管 Skills/);
+  assert.match(linuxText, /恢复 3 项 · 保留 1 项/);
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-linux-warm-light.png") });
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "blue";
+    document.documentElement.dataset.theme = "dark";
+  });
+  await page.waitForFunction(() => {
+    const d = document.querySelector("dialog.remote-restore-dialog");
+    return d && getComputedStyle(d).backgroundColor === "rgb(44, 48, 55)";
+  });
+  await page.waitForTimeout(220);
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-linux-blue-dark.png") });
+  await restoreDialog.getByRole("button", { name: "取消", exact: true }).click();
+
+  // Requirement 5 + 12: Unknown Claude current value -> "待读取核验" (NEVER "将恢复")!
+  await page.evaluate(() => {
+    window.fixtureRestoreScenario = "linuxUnknown";
+    document.documentElement.dataset.palette = "warm";
+    document.documentElement.dataset.theme = "light";
+  });
+  await disconnectBtn.click();
+  await restoreDialog.locator(".restore-item-row").first().waitFor({ state: "visible" });
+  await page.waitForFunction(() => {
+    const d = document.querySelector("dialog.remote-restore-dialog");
+    return d && getComputedStyle(d).backgroundColor === "rgb(255, 255, 255)";
+  });
+  const claudeRowText = await restoreDialog.locator(".restore-item-row").first().innerText();
+  assert.match(claudeRowText, /Claude 配置/);
+  assert.match(claudeRowText, /未知/);
+  assert.match(claudeRowText, /待读取核验/);
+  assert.ok(!claudeRowText.includes("将恢复"), `Unknown item must NEVER show '将恢复': ${claudeRowText}`);
+  assert.match(await restoreDialog.locator(".restore-footer-summary").innerText(), /待核验 1 项/);
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-unknown-light.png") });
+  await restoreDialog.getByRole("button", { name: "取消", exact: true }).click();
+
+  // Requirement 12: Empty managed config list screenshot!
+  await page.evaluate(() => {
+    window.fixtureRestoreScenario = "empty";
+  });
+  await disconnectBtn.click();
+  await restoreDialog.locator(".restore-empty-note").waitFor({ state: "visible" });
+  assert.equal(await restoreDialog.locator(".restore-risk-note").count(), 0);
+  assert.equal(await restoreDialog.locator(".restore-confirm-action").isEnabled(), true);
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-empty-light.png") });
+  await restoreDialog.getByRole("button", { name: "取消", exact: true }).click();
+  await page.evaluate(() => { window.fixtureRestoreScenario = "windows"; });
+
   await page.evaluate(() => {
     Object.assign(window.fixtureSummary, {
       status: "disconnected", targetPlatform: null, target: null, proxy: null, proxyStatus: null,
@@ -722,6 +908,7 @@ try {
   });
 
   // Linux target connection behavior remains completely unchanged without pre-connect unknown-platform probe clutter.
+  await connect.waitFor({ state: "visible" });
   assert.equal(await platform.count(), 0);
   assert.ok(await connect.isEnabled());
   assert.deepEqual(await page.evaluate(() => window.unexpectedBridgeCalls), []);
