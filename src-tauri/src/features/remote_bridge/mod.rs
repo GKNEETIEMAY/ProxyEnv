@@ -626,6 +626,16 @@ impl Store {
             false
         }
     }
+    pub(super) fn resolved_target_platform(&self) -> recovery::TargetPlatformKind {
+        #[cfg(windows)]
+        if self.windows_session.is_some() {
+            return recovery::TargetPlatformKind::Windows;
+        }
+        if self.child.is_some() {
+            return recovery::TargetPlatformKind::Linux;
+        }
+        recovery::platform_kind_from_target(self.summary.target_platform)
+    }
     pub(super) fn has_active_transport(&self) -> bool {
         self.child.is_some() || self.has_windows_session()
     }
@@ -3407,6 +3417,7 @@ pub(super) fn complete_interactive_connect(
             return Err("activeChanged".into());
         }
     }
+    summary.target_platform = Some(TargetPlatform::Linux);
     summary.status = Status::Connected;
     summary.proxy_status = summary.proxy.as_ref().map(|_| Status::Connected);
     summary.cc_status = summary.cc.as_ref().map(|_| Status::Connected);
@@ -3724,6 +3735,7 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                 return Err("activeChanged".into());
             }
         }
+        next.target_platform = Some(TargetPlatform::Linux);
         next.status = Status::Connected;
         next.proxy_status = next.proxy.as_ref().map(|_| Status::Connected);
         next.cc_status = next.cc.as_ref().map(|_| Status::Connected);
@@ -4097,16 +4109,17 @@ fn build_authoritative_preview(
     let profile = journal.load_profile(&device_id, requested_platform, now)?;
     let record_set_digest = recovery::compute_change_set_digest(&device_id, &profile.records);
 
-    // Reuse fresh (< 15s) observation snapshot for the exact same (device, generation,
-    // journal_revision, record_set_digest, is_live_session) when user only toggles mode
-    // or retain checkboxes inside the dialog, avoiding redundant slow SSH reads.
-    let cached_observations = {
+    // Reuse fresh (< 15s) observation snapshot for the exact same (device, platform,
+    // generation, journal_revision, record_set_digest, is_live_session) when user only
+    // toggles mode or retain checkboxes inside the dialog, avoiding redundant slow SSH reads.
+    let (cached_observations, target_display_name, target_address) = {
         let state = lock()?;
-        state
+        let obs = state
             .active_restore_plans
             .values()
             .filter(|plan| {
                 plan.device_id == device_id
+                    && plan.platform == profile.platform
                     && plan.generation == generation
                     && plan.journal_revision == profile.revision
                     && plan.record_set_digest == record_set_digest
@@ -4114,10 +4127,23 @@ fn build_authoritative_preview(
                     && now.saturating_sub(plan.observed_at) <= OBSERVATION_REUSE_WINDOW_SECS
             })
             .max_by_key(|plan| plan.observed_at)
-            .map(|plan| plan.observations.clone())
+            .map(|plan| plan.observations.clone());
+        let (display_name, address) = state
+            .summary
+            .target
+            .as_ref()
+            .filter(|t| t.id == device_id)
+            .map(|t| (Some(t.display_name.clone()), t.host.clone()))
+            .unwrap_or_else(|| {
+                ssh::target(&device_id)
+                    .ok()
+                    .map(|t| (Some(t.display_name), t.host))
+                    .unwrap_or((None, None))
+            });
+        (obs, display_name, address)
     };
 
-    let (preview, observations) = if let Some(obs) = cached_observations {
+    let (mut preview, observations) = if let Some(obs) = cached_observations {
         let mut cached_adapter = recovery::CachedObservationAdapter::new(obs, now);
         recovery::RestoreEngine::build_live_preview(
             &profile,
@@ -4147,6 +4173,8 @@ fn build_authoritative_preview(
             &mut live_adapter,
         )
     };
+    preview.target_display_name = target_display_name;
+    preview.target_address = target_address;
 
     {
         let mut state = lock()?;
@@ -4199,7 +4227,7 @@ pub fn disconnect_preview(
             .map(|t| t.id.clone())
             .ok_or("bridgeUnavailable")?;
         let fp = state.target_fingerprint.clone().unwrap_or_default();
-        let platform = recovery::platform_kind_from_target(state.summary.target_platform);
+        let platform = state.resolved_target_platform();
         let auth_active = state.windows_authorization_active();
         (
             device_id,
@@ -4235,7 +4263,7 @@ pub fn restore_retained_preview(
             .as_ref()
             .is_some_and(|t| t.id == device_id && state.summary.status == Status::Connected);
         let resolved_platform = if is_current {
-            recovery::platform_kind_from_target(state.summary.target_platform)
+            state.resolved_target_platform()
         } else {
             platform.unwrap_or(recovery::TargetPlatformKind::Unknown)
         };
@@ -4310,7 +4338,7 @@ pub fn disconnect_with_mode(
             .map(|t| t.id.clone())
             .ok_or("bridgeUnavailable")?;
         let fp = state.target_fingerprint.clone().unwrap_or_default();
-        let platform = recovery::platform_kind_from_target(state.summary.target_platform);
+        let platform = state.resolved_target_platform();
         let reachable = state.reachable;
         let auth_active = state.windows_authorization_active();
         let verified_record_digest = if let Some(plan_id) = request.plan_id.as_deref() {
@@ -4429,7 +4457,13 @@ pub fn restore_retained_settings(
     let _update_guard = crate::desktop::updates::bridge_operation()?;
     let now = recovery_now_secs();
     // F24: Historical device recovery NEVER disconnects or touches another active device!
-    let (target_fingerprint, reachable, auth_active, verified_record_digest) = {
+    let (
+        target_fingerprint,
+        reachable,
+        auth_active,
+        expected_plan_platform,
+        verified_record_digest,
+    ) = {
         let mut state = lock()?;
         if state.recovery_in_flight {
             return Err("restoreInProgress".into());
@@ -4444,36 +4478,39 @@ pub fn restore_retained_settings(
         };
         let reachable = is_current && state.reachable;
         let auth_active = !is_current || state.windows_authorization_active();
-        let verified_record_digest = if let Some(plan_id) = request.plan_id.as_deref() {
-            let plan = state
-                .active_restore_plans
-                .remove(plan_id)
-                .ok_or("restorePreviewStale")?;
-            if plan.plan_id != plan_id
-                || plan.device_id != request.device_id
-                || plan.is_live_session
-                || plan.journal_revision != request.expected_revision
-                || plan.plan_digest != request.change_set_digest
-                || plan.mode != request.mode
-                || now > plan.expires_at
-            {
-                return Err("restorePreviewStale".into());
-            }
-            Some(plan.record_set_digest)
-        } else {
-            None
-        };
+        let (expected_plan_platform, verified_record_digest) =
+            if let Some(plan_id) = request.plan_id.as_deref() {
+                let plan = state
+                    .active_restore_plans
+                    .remove(plan_id)
+                    .ok_or("restorePreviewStale")?;
+                if plan.plan_id != plan_id
+                    || plan.device_id != request.device_id
+                    || plan.is_live_session
+                    || plan.journal_revision != request.expected_revision
+                    || plan.plan_digest != request.change_set_digest
+                    || plan.mode != request.mode
+                    || now > plan.expires_at
+                {
+                    return Err("restorePreviewStale".into());
+                }
+                (plan.platform, Some(plan.record_set_digest))
+            } else {
+                (recovery::TargetPlatformKind::Unknown, None)
+            };
         state.recovery_in_flight = true;
-        (fp, reachable, auth_active, verified_record_digest)
+        (
+            fp,
+            reachable,
+            auth_active,
+            expected_plan_platform,
+            verified_record_digest,
+        )
     };
     let _guard = RecoveryFlightGuard;
 
     let journal = recovery::RecoveryJournal::open_default()?;
-    let profile = journal.load_profile(
-        &request.device_id,
-        recovery::TargetPlatformKind::Unknown,
-        now,
-    )?;
+    let profile = journal.load_profile(&request.device_id, expected_plan_platform, now)?;
     if profile.revision != request.expected_revision {
         return Err("restorePreviewStale".into());
     }

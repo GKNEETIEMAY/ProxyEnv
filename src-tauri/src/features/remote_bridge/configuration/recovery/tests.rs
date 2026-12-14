@@ -1942,3 +1942,611 @@ fn dfc_f21_f22_f23_f25_f26_oneshot_finalize_tamper_replay_delivery_and_condition
         ExecutionOutcome::DeliveryUnknown
     );
 }
+
+#[test]
+fn final_09_to_14_cross_platform_boundaries_unknown_verification_injection_and_macos_reserved() {
+    use super::{
+        model::{
+            CompareState, DeviceRecoveryProfile, DiffValue, ExecutionOutcome, ObservationStatus,
+            PreviewExecutableStatus, ReadReason, RecoveryRisk,
+        },
+        platform_policy::{
+            default_retain_kinds_for_platform, descriptor_for_platform,
+            is_kind_applicable_for_execution, is_windows_system_only_kind,
+        },
+        LiveRecoveryAdapter, RecoveryTargetContext,
+    };
+
+    let tmp = TempRecoveryDir::new("final-09-14");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let now = 5000u64;
+
+    // 1. Target-platform descriptor & default-retain separation (independent of host OS!).
+    let win_desc = descriptor_for_platform(TargetPlatformKind::Windows);
+    let linux_desc = descriptor_for_platform(TargetPlatformKind::Linux);
+    let mac_desc = descriptor_for_platform(TargetPlatformKind::MacOsReserved);
+    let unk_desc = descriptor_for_platform(TargetPlatformKind::Unknown);
+    assert!(win_desc.auto_execution_supported);
+    assert!(linux_desc.auto_execution_supported);
+    assert!(!mac_desc.auto_execution_supported);
+    assert!(!unk_desc.auto_execution_supported);
+    assert_eq!(win_desc.firewall_mechanism, Some("NetFirewallRule"));
+    assert_eq!(
+        linux_desc.firewall_mechanism,
+        Some("ufw/firewalld/nftables")
+    );
+    assert_eq!(
+        default_retain_kinds_for_platform(TargetPlatformKind::Windows),
+        vec![
+            ManagedResourceKind::OpenSshServerInstall,
+            ManagedResourceKind::HelperStaticFiles,
+        ]
+    );
+    assert_eq!(
+        default_retain_kinds_for_platform(TargetPlatformKind::Linux),
+        vec![
+            ManagedResourceKind::ProjectedSkill,
+            ManagedResourceKind::HelperStaticFiles,
+        ]
+    );
+    assert!(default_retain_kinds_for_platform(TargetPlatformKind::MacOsReserved).is_empty());
+
+    // Windows system-only resources are strictly inapplicable on Linux, macOS, and Unknown.
+    for win_only in [
+        ManagedResourceKind::OpenSshServerInstall,
+        ManagedResourceKind::SshdServiceState,
+        ManagedResourceKind::SshdStartupType,
+        ManagedResourceKind::FirewallRule,
+        ManagedResourceKind::NetworkProfileCategory,
+    ] {
+        assert!(is_windows_system_only_kind(win_only));
+        assert!(is_kind_applicable_for_execution(
+            TargetPlatformKind::Windows,
+            win_only
+        ));
+        assert!(!is_kind_applicable_for_execution(
+            TargetPlatformKind::Linux,
+            win_only
+        ));
+        assert!(!is_kind_applicable_for_execution(
+            TargetPlatformKind::MacOsReserved,
+            win_only
+        ));
+        assert!(!is_kind_applicable_for_execution(
+            TargetPlatformKind::Unknown,
+            win_only
+        ));
+    }
+
+    // 2. Registration gate rejects Windows system resources on Linux & any resource on macOS!
+    assert_eq!(
+        journal
+            .record_intent(
+                "dev-linux-01",
+                "SHA256:linux-fp",
+                "dev",
+                TargetPlatformKind::Linux,
+                "sess-l1",
+                1,
+                "res-bad-fw",
+                ManagedResourceKind::FirewallRule,
+                "RouteSpan-OpenSSH-In-Public-22",
+                OriginalValue::Absent,
+                "Present;Profile=Public;Port=22",
+                ResourceOwnership::ManagedBySession,
+                Vec::new(),
+                true,
+                UndoAction::RemoveCreated,
+                None,
+                None,
+                now,
+            )
+            .unwrap_err(),
+        "resourcePlatformMismatch"
+    );
+    assert_eq!(
+        journal
+            .record_intent(
+                "dev-mac-01",
+                "SHA256:mac-fp",
+                "dev",
+                TargetPlatformKind::MacOsReserved,
+                "sess-m1",
+                1,
+                "res-mac-ai",
+                ManagedResourceKind::AiToolConfig,
+                "claude:~/.claude/settings.json",
+                OriginalValue::Known("original:abc".into()),
+                "managedRoute:def",
+                ResourceOwnership::ManagedBySession,
+                Vec::new(),
+                true,
+                UndoAction::RestoreValue,
+                Some("claude".into()),
+                None,
+                now,
+            )
+            .unwrap_err(),
+        "platformReserved"
+    );
+
+    // 3. Valid Linux profile with Claude, Codex, Skill, DedicatedAuthorizedKey.
+    for (id, kind, scope, orig, written, undo, approved) in [
+        (
+            "ai-config:claude",
+            ManagedResourceKind::AiToolConfig,
+            "claude:~/.claude/settings.json",
+            OriginalValue::Known("original:c0".into()),
+            "managedRoute:c1",
+            UndoAction::RestoreValue,
+            Some("claude".to_owned()),
+        ),
+        (
+            "ai-config:codex",
+            ManagedResourceKind::AiToolConfig,
+            "codex:~/.codex/config.toml",
+            OriginalValue::Known("original:x0".into()),
+            "managedRoute:x1",
+            UndoAction::RestoreValue,
+            Some("codex".to_owned()),
+        ),
+        (
+            "skill:review-helper",
+            ManagedResourceKind::ProjectedSkill,
+            "claude:review-helper",
+            OriginalValue::Absent,
+            "projected:3:h1",
+            UndoAction::RemoveCreated,
+            Some("claude".to_owned()),
+        ),
+        (
+            "auth-key:linux",
+            ManagedResourceKind::DedicatedAuthorizedKey,
+            "~/.ssh/authorized_keys:ab12",
+            OriginalValue::Absent,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLinuxKey01 routespan-managed",
+            UndoAction::RemoveLine,
+            None,
+        ),
+    ] {
+        journal
+            .record_intent(
+                "dev-linux-01",
+                "SHA256:linux-fp",
+                "dev",
+                TargetPlatformKind::Linux,
+                "sess-l1",
+                1,
+                id,
+                kind,
+                scope,
+                orig,
+                written,
+                ResourceOwnership::ManagedBySession,
+                Vec::new(),
+                true,
+                undo,
+                approved,
+                None,
+                now,
+            )
+            .unwrap();
+        journal
+            .mark_applied(
+                "dev-linux-01",
+                TargetPlatformKind::Linux,
+                id,
+                written,
+                now + 1,
+            )
+            .unwrap();
+    }
+
+    // Historical profile platform mismatch fails closed (e.g., Windows caller opening Linux profile)!
+    assert_eq!(
+        journal
+            .load_profile("dev-linux-01", TargetPlatformKind::Windows, now + 2)
+            .unwrap_err(),
+        "platformMismatch"
+    );
+    assert_eq!(
+        journal
+            .save_preference(
+                "dev-linux-01",
+                TargetPlatformKind::Linux,
+                super::model::ExitRestoreModeKind::PartialRestore,
+                vec![ManagedResourceKind::OpenSshServerInstall],
+                now + 2,
+            )
+            .unwrap_err(),
+        "resourcePlatformMismatch"
+    );
+
+    // 4. Requirement 5: Unknown/ReadFailed observation MUST show NeedsReadVerification
+    //    (NEVER WillRestore!) and execution MUST re-read & refuse to overwrite when still unreadable!
+    struct MixedObservationAdapter {
+        claude_live: Option<String>,
+        claude_unreadable: bool,
+        codex_conflict: bool,
+        undone: Vec<String>,
+    }
+    impl ResourceAdapter for MixedObservationAdapter {
+        fn inspect(&mut self, record: &ManagedResourceRecord) -> ObservedResource {
+            match record.resource_id.as_str() {
+                "ai-config:claude" if self.claude_unreadable => ObservedResource::unverified(
+                    true,
+                    true,
+                    true,
+                    ObservationStatus::ReadFailed,
+                    ReadReason::ReadFailed,
+                    5010,
+                ),
+                "ai-config:claude" => {
+                    ObservedResource::live(true, true, false, self.claude_live.clone(), 5010)
+                }
+                "ai-config:codex" if self.codex_conflict => {
+                    ObservedResource::live(true, true, false, Some("externalModified".into()), 5010)
+                }
+                _ => ObservedResource::live(
+                    true,
+                    true,
+                    false,
+                    Some(record.written_value.clone()),
+                    5010,
+                ),
+            }
+        }
+        fn apply_undo(&mut self, record: &ManagedResourceRecord) -> UndoReceipt {
+            self.undone.push(record.resource_id.clone());
+            UndoReceipt::Verified
+        }
+    }
+
+    let linux_profile = journal
+        .load_profile("dev-linux-01", TargetPlatformKind::Linux, now + 3)
+        .unwrap();
+    assert_eq!(
+        linux_profile.default_retain_kinds,
+        vec![
+            ManagedResourceKind::ProjectedSkill,
+            ManagedResourceKind::HelperStaticFiles,
+        ]
+    );
+
+    let mut mixed = MixedObservationAdapter {
+        claude_live: None,
+        claude_unreadable: true,
+        codex_conflict: true,
+        undone: Vec::new(),
+    };
+    let partial_mode = ExitRestoreMode::PartialRestore {
+        retain_resource_ids: vec!["skill:review-helper".into()],
+    };
+    let (preview, _) = RestoreEngine::build_live_preview(
+        &linux_profile,
+        1,
+        &partial_mode,
+        true,
+        now + 4,
+        &mut mixed,
+    );
+
+    // Requirement 8: Linux user-space items raise ZERO remote-access interruption warnings!
+    assert!(!preview.risks.contains(&RecoveryRisk::MayInterruptSsh));
+    assert!(!preview
+        .risks
+        .contains(&RecoveryRisk::MayInterruptRemoteDesktop));
+
+    // Claude unreadable -> current is Unknown AND executable_status is NeedsReadVerification (NOT WillRestore!)
+    let claude_item = preview
+        .items
+        .iter()
+        .find(|i| i.resource_id == "ai-config:claude")
+        .unwrap();
+    assert_eq!(
+        claude_item.current,
+        DiffValue::Unknown {
+            reason: ReadReason::ReadFailed
+        }
+    );
+    assert_eq!(claude_item.compare_state, CompareState::Unverified);
+    assert_eq!(claude_item.selected_action, PreviewItemAction::Restore);
+    assert_eq!(
+        claude_item.executable_status,
+        PreviewExecutableStatus::NeedsReadVerification
+    );
+
+    // Codex externally edited -> ConflictSkipped, never auto-restorable!
+    let codex_item = preview
+        .items
+        .iter()
+        .find(|i| i.resource_id == "ai-config:codex")
+        .unwrap();
+    assert_eq!(codex_item.compare_state, CompareState::ExternalConflict);
+    assert_eq!(
+        codex_item.executable_status,
+        PreviewExecutableStatus::ConflictSkipped
+    );
+    assert!(!codex_item.auto_restorable);
+
+    // Skill kept by default on Linux -> WillRetain!
+    let skill_item = preview
+        .items
+        .iter()
+        .find(|i| i.resource_id == "skill:review-helper")
+        .unwrap();
+    assert!(skill_item.default_retain);
+    assert_eq!(
+        skill_item.executable_status,
+        PreviewExecutableStatus::WillRetain
+    );
+
+    // Dedicated key live verified -> WillRestore!
+    let key_item = preview
+        .items
+        .iter()
+        .find(|i| i.resource_id == "auth-key:linux")
+        .unwrap();
+    assert_eq!(
+        key_item.executable_status,
+        PreviewExecutableStatus::WillRestore
+    );
+
+    // Execute while Claude is STILL unreadable: MUST NOT call apply_undo on Claude OR conflicted Codex!
+    let rec_digest = compute_change_set_digest("dev-linux-01", &linux_profile.records);
+    let report = RestoreEngine::execute_fallible(
+        &journal,
+        "dev-linux-01",
+        TargetPlatformKind::Linux,
+        1,
+        Some(preview.plan_id),
+        &rec_digest,
+        Some(&rec_digest),
+        &partial_mode,
+        now + 5,
+        || Ok(()),
+        &mut mixed,
+    )
+    .unwrap();
+    assert!(
+        !mixed.undone.contains(&"ai-config:claude".to_owned()),
+        "unreadable Claude config must NEVER be overwritten"
+    );
+    assert!(
+        !mixed.undone.contains(&"ai-config:codex".to_owned()),
+        "externally modified Codex config must NEVER be overwritten"
+    );
+    assert_eq!(mixed.undone, vec!["auth-key:linux".to_owned()]);
+    let claude_res = report
+        .items
+        .iter()
+        .find(|i| i.resource_id == "ai-config:claude")
+        .unwrap();
+    assert_eq!(claude_res.outcome, ExecutionOutcome::Pending);
+    assert_eq!(claude_res.reason.as_deref(), Some("readVerificationFailed"));
+
+    // 5. Tampered / injected Windows FirewallRule inside a Linux profile MUST be PlatformBlocked
+    //    in preview AND NEVER executed by engine or LiveRecoveryAdapter!
+    let mut injected_profile = journal
+        .load_profile("dev-linux-01", TargetPlatformKind::Linux, now + 6)
+        .unwrap();
+    injected_profile.records.push(ManagedResourceRecord {
+        device_id: "dev-linux-01".into(),
+        host_fingerprint: "SHA256:linux-fp".into(),
+        account: "dev".into(),
+        platform: TargetPlatformKind::Windows,
+        session_id: "sess-injected".into(),
+        generation: 1,
+        resource_id: "injected-win-fw".into(),
+        kind: ManagedResourceKind::FirewallRule,
+        scope: "RouteSpan-OpenSSH-In-Public-22".into(),
+        original_value: OriginalValue::Absent,
+        session_before_value: None,
+        written_value: "Present;Profile=Public;Port=22".into(),
+        written_checksum: super::model::checksum_value("Present;Profile=Public;Port=22"),
+        ownership: ResourceOwnership::ManagedBySession,
+        privilege: super::model::PrivilegeLevel::ElevatedAdmin,
+        dependencies: Vec::new(),
+        retainable: true,
+        undo_action: UndoAction::RemoveCreated,
+        state: ResourceState::Applied,
+        approved_scope: None,
+        backup_ref: None,
+        operation_id: None,
+        updated_at: now + 6,
+        manual_guidance: None,
+    });
+    let prev_rev = injected_profile.revision;
+    injected_profile.revision += 1;
+    journal
+        .save_profile_cas(prev_rev, &injected_profile)
+        .unwrap();
+
+    let mut live_linux_adapter = LiveRecoveryAdapter::with_context(
+        RecoveryTargetContext {
+            target_id: "dev-linux-01".into(),
+            target_fingerprint: "SHA256:linux-fp".into(),
+            platform: TargetPlatformKind::Linux,
+            reachable: true,
+            authorization_active: true,
+            known_hosts_path: None,
+            authorized_keys_path: None,
+        },
+        now + 7,
+    );
+    let (inj_preview, _) = RestoreEngine::build_live_preview(
+        &injected_profile,
+        1,
+        &ExitRestoreMode::FullRestore,
+        true,
+        now + 7,
+        &mut live_linux_adapter,
+    );
+    let inj_item = inj_preview
+        .items
+        .iter()
+        .find(|i| i.resource_id == "injected-win-fw")
+        .unwrap();
+    assert_eq!(
+        inj_item.executable_status,
+        PreviewExecutableStatus::PlatformBlocked
+    );
+    assert!(!inj_item.auto_restorable);
+    assert_eq!(
+        inj_item.non_restorable_reason.as_deref(),
+        Some("resourcePlatformMismatch")
+    );
+    assert!(!inj_preview.risks.contains(&RecoveryRisk::MayInterruptSsh));
+    assert!(!inj_preview
+        .risks
+        .contains(&RecoveryRisk::MayInterruptRemoteDesktop));
+
+    // LiveRecoveryAdapter also directly refuses cross-platform undo!
+    let injected_rec = injected_profile
+        .records
+        .iter()
+        .find(|r| r.resource_id == "injected-win-fw")
+        .unwrap();
+    assert_eq!(
+        live_linux_adapter.apply_undo(injected_rec),
+        UndoReceipt::Failed {
+            reason: "resourcePlatformMismatch".into()
+        }
+    );
+
+    // Engine execution skips injected Windows firewall rule without calling adapter undo!
+    let mut spy_adapter = MixedObservationAdapter {
+        claude_live: Some("managedRoute:c1".into()),
+        claude_unreadable: false,
+        codex_conflict: false,
+        undone: Vec::new(),
+    };
+    let inj_digest = compute_change_set_digest("dev-linux-01", &injected_profile.records);
+    let inj_report = RestoreEngine::execute_fallible(
+        &journal,
+        "dev-linux-01",
+        TargetPlatformKind::Linux,
+        1,
+        None,
+        &inj_digest,
+        Some(&inj_digest),
+        &ExitRestoreMode::FullRestore,
+        now + 8,
+        || Ok(()),
+        &mut spy_adapter,
+    )
+    .unwrap();
+    assert!(!spy_adapter.undone.contains(&"injected-win-fw".to_owned()));
+    let inj_res = inj_report
+        .items
+        .iter()
+        .find(|i| i.resource_id == "injected-win-fw")
+        .unwrap();
+    assert_eq!(inj_res.outcome, ExecutionOutcome::ManualRequired);
+    assert_eq!(inj_res.reason.as_deref(), Some("resourcePlatformMismatch"));
+
+    // 6. Unknown & macOS reserved profiles fail closed!
+    let mut mac_profile =
+        DeviceRecoveryProfile::new("dev-mac-02".into(), TargetPlatformKind::MacOsReserved, now);
+    mac_profile.records.push(ManagedResourceRecord {
+        device_id: "dev-mac-02".into(),
+        host_fingerprint: "SHA256:mac-fp".into(),
+        account: "dev".into(),
+        platform: TargetPlatformKind::MacOsReserved,
+        session_id: "sess-m".into(),
+        generation: 1,
+        resource_id: "mac-claude".into(),
+        kind: ManagedResourceKind::AiToolConfig,
+        scope: "claude:~/.claude/settings.json".into(),
+        original_value: OriginalValue::Known("original:m0".into()),
+        session_before_value: None,
+        written_value: "managedRoute:m1".into(),
+        written_checksum: super::model::checksum_value("managedRoute:m1"),
+        ownership: ResourceOwnership::ManagedBySession,
+        privilege: super::model::PrivilegeLevel::User,
+        dependencies: Vec::new(),
+        retainable: true,
+        undo_action: UndoAction::RestoreValue,
+        state: ResourceState::Applied,
+        approved_scope: Some("claude".into()),
+        backup_ref: None,
+        operation_id: None,
+        updated_at: now,
+        manual_guidance: None,
+    });
+    let (mac_preview, _) = RestoreEngine::build_live_preview(
+        &mac_profile,
+        1,
+        &ExitRestoreMode::FullRestore,
+        true,
+        now,
+        &mut spy_adapter,
+    );
+    assert!(!mac_preview.can_execute);
+    assert_eq!(
+        mac_preview.items[0].executable_status,
+        PreviewExecutableStatus::PlatformBlocked
+    );
+    assert_eq!(
+        RestoreEngine::execute_fallible(
+            &journal,
+            "dev-mac-02",
+            TargetPlatformKind::MacOsReserved,
+            1,
+            None,
+            "ignored",
+            None,
+            &ExitRestoreMode::FullRestore,
+            now,
+            || Ok(()),
+            &mut spy_adapter,
+        )
+        .unwrap_err(),
+        "platformReserved"
+    );
+
+    let mut unk_profile =
+        DeviceRecoveryProfile::new("dev-unk-01".into(), TargetPlatformKind::Unknown, now);
+    unk_profile.records.push(ManagedResourceRecord {
+        device_id: "dev-unk-01".into(),
+        host_fingerprint: "SHA256:unk-fp".into(),
+        account: "dev".into(),
+        platform: TargetPlatformKind::Unknown,
+        session_id: "sess-u".into(),
+        generation: 1,
+        resource_id: "unk-claude".into(),
+        kind: ManagedResourceKind::AiToolConfig,
+        scope: "claude:~/.claude/settings.json".into(),
+        original_value: OriginalValue::Known("original:u0".into()),
+        session_before_value: None,
+        written_value: "managedRoute:u1".into(),
+        written_checksum: super::model::checksum_value("managedRoute:u1"),
+        ownership: ResourceOwnership::ManagedBySession,
+        privilege: super::model::PrivilegeLevel::User,
+        dependencies: Vec::new(),
+        retainable: true,
+        undo_action: UndoAction::RestoreValue,
+        state: ResourceState::Applied,
+        approved_scope: Some("claude".into()),
+        backup_ref: None,
+        operation_id: None,
+        updated_at: now,
+        manual_guidance: None,
+    });
+    let (unk_preview, _) = RestoreEngine::build_live_preview(
+        &unk_profile,
+        1,
+        &ExitRestoreMode::FullRestore,
+        true,
+        now,
+        &mut spy_adapter,
+    );
+    assert_eq!(
+        unk_preview.items[0].executable_status,
+        PreviewExecutableStatus::PlatformBlocked
+    );
+    assert_eq!(
+        unk_preview.items[0].non_restorable_reason.as_deref(),
+        Some("targetPlatformUnknown")
+    );
+}

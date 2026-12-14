@@ -13,10 +13,16 @@
 //!   and strictly refuses to inherit baselines when host key, account/SID,
 //!   platform, or resource scope changed on a reused IP (F04).
 
-use super::model::{
-    checksum_value, DeviceRecoveryProfile, ExitRestoreModeKind, ManagedResourceKind,
-    ManagedResourceRecord, OriginalValue, PrivilegeLevel, ResourceOwnership, ResourceState,
-    TargetPlatformKind, UndoAction,
+use super::{
+    model::{
+        checksum_value, DeviceRecoveryProfile, ExitRestoreModeKind, ManagedResourceKind,
+        ManagedResourceRecord, OriginalValue, PrivilegeLevel, ResourceOwnership, ResourceState,
+        TargetPlatformKind, UndoAction,
+    },
+    platform_policy::{
+        default_retain_kinds_for_platform, is_kind_allowed_for_registration,
+        is_kind_applicable_for_execution,
+    },
 };
 use crate::features::remote_bridge::BridgeResult;
 use sha2::{Digest, Sha256};
@@ -225,12 +231,38 @@ impl RecoveryJournal {
         if profile.version != 1 || profile.device_id != device_id {
             return Err("configConflict".into());
         }
+        // FINAL-10: Fail closed when a caller with a verified target platform opens
+        // a historical profile recorded under a different verified platform!
+        if profile.platform != TargetPlatformKind::Unknown
+            && platform != TargetPlatformKind::Unknown
+            && profile.platform != platform
+        {
+            return Err("platformMismatch".into());
+        }
         // Never overwrite a known persisted platform with Unknown; if persisted
-        // was Unknown and caller provides a verified platform, upgrade it.
+        // was Unknown and caller provides a verified platform, upgrade it and
+        // align default retain kinds with that verified target platform.
         if profile.platform == TargetPlatformKind::Unknown
             && platform != TargetPlatformKind::Unknown
         {
             profile.platform = platform;
+            profile.default_retain_kinds = default_retain_kinds_for_platform(platform);
+        } else {
+            // Strip any stale inapplicable default_retain_kinds (e.g. legacy
+            // OpenSshServerInstall written before cross-platform policy separation).
+            let filtered: Vec<ManagedResourceKind> = profile
+                .default_retain_kinds
+                .iter()
+                .copied()
+                .filter(|k| is_kind_applicable_for_execution(profile.platform, *k))
+                .collect();
+            if filtered.len() != profile.default_retain_kinds.len() {
+                profile.default_retain_kinds = if filtered.is_empty() {
+                    default_retain_kinds_for_platform(profile.platform)
+                } else {
+                    filtered
+                };
+            }
         }
         Ok(profile)
     }
@@ -323,6 +355,16 @@ impl RecoveryJournal {
         let mutex = device_mutex(&self.lock_key(device_id))?;
         let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
         let mut profile = self.load_profile_unlocked(device_id, platform, now)?;
+        let effective_platform = profile.platform;
+        if effective_platform == TargetPlatformKind::MacOsReserved {
+            return Err("platformReserved".into());
+        }
+        if default_retain_kinds
+            .iter()
+            .any(|k| !is_kind_applicable_for_execution(effective_platform, *k))
+        {
+            return Err("resourcePlatformMismatch".into());
+        }
         profile.default_mode = default_mode;
         profile.default_retain_kinds = default_retain_kinds;
         profile.revision = profile.revision.saturating_add(1);
@@ -359,9 +401,21 @@ impl RecoveryJournal {
         manual_guidance: Option<String>,
         now: u64,
     ) -> BridgeResult<ManagedResourceRecord> {
+        // FINAL-10: Enforce target-platform registration boundary BEFORE touching disk.
+        if platform == TargetPlatformKind::MacOsReserved {
+            return Err("platformReserved".into());
+        }
+        if !is_kind_allowed_for_registration(platform, kind) {
+            return Err("resourcePlatformMismatch".into());
+        }
         let mutex = device_mutex(&self.lock_key(device_id))?;
         let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
         let mut profile = self.load_profile_unlocked(device_id, platform, now)?;
+        if profile.platform != TargetPlatformKind::Unknown
+            && !is_kind_allowed_for_registration(profile.platform, kind)
+        {
+            return Err("resourcePlatformMismatch".into());
+        }
         let existing_prior = profile
             .records
             .iter()
@@ -479,6 +533,9 @@ impl RecoveryJournal {
         backup_ref: Option<String>,
         now: u64,
     ) -> BridgeResult<ManagedResourceRecord> {
+        if platform == TargetPlatformKind::MacOsReserved {
+            return Err("platformReserved".into());
+        }
         let mutex = device_mutex(&self.lock_key(device_id))?;
         let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
         let mut profile = self.load_profile_unlocked(device_id, platform, now)?;
@@ -487,6 +544,9 @@ impl RecoveryJournal {
             .iter_mut()
             .find(|item| item.resource_id == resource_id)
             .ok_or("stateUnavailable")?;
+        if !is_kind_allowed_for_registration(profile.platform, record.kind) {
+            return Err("resourcePlatformMismatch".into());
+        }
         if record.state == ResourceState::ManualOnly {
             return Ok(record.clone());
         }

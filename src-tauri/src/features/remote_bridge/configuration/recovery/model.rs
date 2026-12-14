@@ -85,12 +85,11 @@ pub enum ManagedResourceKind {
 }
 
 impl ManagedResourceKind {
-    /// Product default recommendation for Partial Restore (D-F11 / T20 / F17):
-    /// keep OpenSSH Server installation (and static helper files if present),
-    /// while restoring sshd state, firewall rules, network category, new host
-    /// trust entries, dedicated keys, AI active configs, and projected skills.
-    pub fn default_partial_retain(self) -> bool {
-        matches!(self, Self::OpenSshServerInstall | Self::HelperStaticFiles)
+    /// Target-platform-aware default recommendation for Partial Restore:
+    /// delegates strictly to `platform_policy` (never hardcodes Windows
+    /// OpenSSH installation defaults onto Linux or macOS targets).
+    pub fn default_partial_retain_for(self, platform: TargetPlatformKind) -> bool {
+        super::platform_policy::default_retain_kinds_for_platform(platform).contains(&self)
     }
 
     /// Strict inverse-dependency execution rank (DF-B F18 / T30):
@@ -116,17 +115,6 @@ impl ManagedResourceKind {
     }
 
     pub fn requires_elevated_privilege(self) -> bool {
-        matches!(
-            self,
-            Self::OpenSshServerInstall
-                | Self::SshdServiceState
-                | Self::SshdStartupType
-                | Self::FirewallRule
-                | Self::NetworkProfileCategory
-        )
-    }
-
-    pub fn can_interrupt_remote_access(self) -> bool {
         matches!(
             self,
             Self::OpenSshServerInstall
@@ -632,7 +620,9 @@ impl DeviceRecoveryProfile {
             device_id,
             platform,
             default_mode: ExitRestoreModeKind::PartialRestore,
-            default_retain_kinds: vec![ManagedResourceKind::OpenSshServerInstall],
+            default_retain_kinds: super::platform_policy::default_retain_kinds_for_platform(
+                platform,
+            ),
             records: Vec::new(),
             revision: 1,
             updated_at: now,
@@ -723,6 +713,22 @@ pub enum PreviewItemAction {
     ManualOnly,
 }
 
+/// Strictly separates executable readiness from user intent (`selected_action`)
+/// and live observation (`current` / `observation_status` / `compare_state`)
+/// (FINAL-11 / Requirement 5): an item whose live value is unknown MUST show
+/// `NeedsReadVerification` ("待读取核验"), NEVER `WillRestore` ("将恢复").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreviewExecutableStatus {
+    WillRestore,
+    WillRetain,
+    AlreadyRestored,
+    NeedsReadVerification,
+    ConflictSkipped,
+    ManualOnly,
+    PlatformBlocked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestorePreviewItem {
@@ -736,6 +742,7 @@ pub struct RestorePreviewItem {
     pub retainable: bool,
     pub default_retain: bool,
     pub selected_action: PreviewItemAction,
+    pub executable_status: PreviewExecutableStatus,
     #[serde(default)]
     pub non_restorable_reason: Option<String>,
     #[serde(default)]
@@ -765,6 +772,10 @@ pub struct RestorePreviewItem {
 pub struct RestorePreview {
     pub plan_id: String,
     pub device_id: String,
+    #[serde(default)]
+    pub target_display_name: Option<String>,
+    #[serde(default)]
+    pub target_address: Option<String>,
     pub platform: TargetPlatformKind,
     pub generation: u64,
     pub journal_revision: u64,
@@ -934,9 +945,10 @@ pub fn compute_plan_digest(
     for item in items {
         hasher.update(
             format!(
-                "{}|{:?}|{:?}|{:?}|{:?}\n",
+                "{}|{:?}|{:?}|{:?}|{:?}|{:?}\n",
                 item.resource_id,
                 item.selected_action,
+                item.executable_status,
                 item.compare_state,
                 item.observation_status,
                 item.execution_class

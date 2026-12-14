@@ -22,6 +22,7 @@ use super::{
         safe_display_scope, ManagedResourceKind, ManagedResourceRecord, ObservationStatus,
         ReadReason, TargetPlatformKind,
     },
+    platform_policy::{default_manual_guidance, is_kind_applicable_for_execution},
 };
 use crate::features::remote_bridge::{
     skills::{self, SkillProjectionState},
@@ -155,6 +156,9 @@ impl LiveRecoveryAdapter {
         if ctx.target_id != record.device_id {
             return false;
         }
+        if record.platform != TargetPlatformKind::Unknown && ctx.platform != record.platform {
+            return false;
+        }
         if !record.host_fingerprint.is_empty()
             && !ctx.target_fingerprint.is_empty()
             && ctx.target_fingerprint != record.host_fingerprint
@@ -162,6 +166,21 @@ impl LiveRecoveryAdapter {
             return false;
         }
         true
+    }
+
+    fn effective_target_platform(&self, record: &ManagedResourceRecord) -> TargetPlatformKind {
+        self.ctx
+            .as_ref()
+            .map(|c| c.platform)
+            .unwrap_or(record.platform)
+    }
+
+    fn check_platform_applicable(&self, record: &ManagedResourceRecord) -> bool {
+        let target_platform = self.effective_target_platform(record);
+        if record.platform != TargetPlatformKind::Unknown && record.platform != target_platform {
+            return false;
+        }
+        is_kind_applicable_for_execution(target_platform, record.kind)
     }
 
     fn inspect_ai_tool_config(&mut self, record: &ManagedResourceRecord) -> ObservedResource {
@@ -266,6 +285,46 @@ impl LiveRecoveryAdapter {
                     )
                 }
             }
+            Err(code) if code == "configConflict" => ObservedResource::live(
+                true,
+                self.authorization_active,
+                false,
+                Some("externalModified".to_owned()),
+                self.now,
+            ),
+            Err(code) if code == "noBackup" => {
+                // Verify live status before concluding already-restored vs external drift.
+                match ssh::remote(
+                    &ctx.target_id,
+                    json!({ "operation": "status", "tool": tool }),
+                ) {
+                    Ok(status) if status["configured"].as_bool() == Some(false) => {
+                        let current = record.original_value.canonical_str().map(ToOwned::to_owned);
+                        ObservedResource::live(
+                            true,
+                            self.authorization_active,
+                            false,
+                            current,
+                            self.now,
+                        )
+                    }
+                    Ok(_) => ObservedResource::live(
+                        true,
+                        self.authorization_active,
+                        false,
+                        Some("externalModified".to_owned()),
+                        self.now,
+                    ),
+                    Err(_) => ObservedResource::unverified(
+                        true,
+                        true,
+                        self.authorization_active,
+                        ObservationStatus::ReadFailed,
+                        ReadReason::ReadFailed,
+                        self.now,
+                    ),
+                }
+            }
             Err(code)
                 if code == "sshTimeout"
                     || code == "sshConnectionRefused"
@@ -294,15 +353,48 @@ impl LiveRecoveryAdapter {
     fn undo_ai_tool_config(&mut self, record: &ManagedResourceRecord) -> UndoReceipt {
         let Some(ctx) = self.ctx.clone() else {
             return UndoReceipt::UnverifiedPending {
-                guidance: format!(
-                    "Reconnect to verify and restore {} configuration.",
-                    safe_display_scope(record.kind, &record.scope)
+                guidance: default_manual_guidance(
+                    self.effective_target_platform(record),
+                    record.kind,
+                    &safe_display_scope(record.kind, &record.scope),
                 ),
             };
         };
-        let Some(restore_ctx) = self.tool_restore_ctx.get(&record.resource_id).cloned() else {
+        if ctx.platform != TargetPlatformKind::Linux || !self.verify_context_matches_record(record)
+        {
             return UndoReceipt::Failed {
-                reason: "restorePreviewStale".to_owned(),
+                reason: "resourcePlatformMismatch".to_owned(),
+            };
+        }
+        // Requirement 5: Always re-read & verify immediately before executing undo if
+        // cached restore context is absent; never overwrite without verified backup/hash!
+        if !self.tool_restore_ctx.contains_key(&record.resource_id) {
+            let recheck = self.inspect_ai_tool_config(record);
+            if !recheck.is_live_verified() {
+                return UndoReceipt::UnverifiedPending {
+                    guidance: default_manual_guidance(
+                        ctx.platform,
+                        record.kind,
+                        &safe_display_scope(record.kind, &record.scope),
+                    ),
+                };
+            }
+            if recheck.current_value.as_deref() == Some("externalModified") {
+                return UndoReceipt::Conflict {
+                    reason: "externalModification".to_owned(),
+                };
+            }
+            if recheck.matches_original(&record.original_value) {
+                return UndoReceipt::Verified;
+            }
+        }
+        let Some(restore_ctx) = self.tool_restore_ctx.get(&record.resource_id).cloned() else {
+            return UndoReceipt::UnverifiedPending {
+                guidance: default_manual_guidance(
+                    ctx.platform,
+                    record.kind,
+                    &safe_display_scope(record.kind, &record.scope),
+                ),
             };
         };
         match ssh::remote(
@@ -511,37 +603,41 @@ impl LiveRecoveryAdapter {
     }
 
     fn undo_authorized_key(&mut self, record: &ManagedResourceRecord) -> UndoReceipt {
+        let target_platform = self.effective_target_platform(record);
         #[cfg(windows)]
-        if let Some(path) = self.authorized_keys_path.as_ref() {
-            use crate::features::remote_bridge::target_os::windows_bridge::handshake;
-            match handshake::remove_managed_authorized_key_cas(
-                path,
-                &record.written_value,
-                &record.written_checksum,
-            ) {
-                Ok(_) => {
-                    // Readback verify line is gone while leaving existing keys intact.
-                    let still_present = std::fs::read_to_string(path)
-                        .map(|t| t.lines().any(|l| l.trim() == record.written_value))
-                        .unwrap_or(false);
-                    if still_present {
-                        return UndoReceipt::Failed {
-                            reason: "writeFailed".to_owned(),
-                        };
+        if target_platform == TargetPlatformKind::Windows {
+            if let Some(path) = self.authorized_keys_path.as_ref() {
+                use crate::features::remote_bridge::target_os::windows_bridge::handshake;
+                match handshake::remove_managed_authorized_key_cas(
+                    path,
+                    &record.written_value,
+                    &record.written_checksum,
+                ) {
+                    Ok(_) => {
+                        // Readback verify line is gone while leaving existing keys intact.
+                        let still_present = std::fs::read_to_string(path)
+                            .map(|t| t.lines().any(|l| l.trim() == record.written_value))
+                            .unwrap_or(false);
+                        if still_present {
+                            return UndoReceipt::Failed {
+                                reason: "writeFailed".to_owned(),
+                            };
+                        }
+                        return UndoReceipt::Verified;
                     }
-                    return UndoReceipt::Verified;
+                    Err(code) if code == "configConflict" => {
+                        return UndoReceipt::Conflict { reason: code }
+                    }
+                    Err(code) => return UndoReceipt::Failed { reason: code },
                 }
-                Err(code) if code == "configConflict" => {
-                    return UndoReceipt::Conflict { reason: code }
-                }
-                Err(code) => return UndoReceipt::Failed { reason: code },
             }
         }
         UndoReceipt::UnverifiedPending {
             guidance: record.manual_guidance.clone().unwrap_or_else(|| {
-                format!(
-                    "Remove only the RouteSpan-tagged key line for '{}' on the target device.",
-                    safe_display_scope(record.kind, &record.scope)
+                default_manual_guidance(
+                    target_platform,
+                    record.kind,
+                    &safe_display_scope(record.kind, &record.scope),
                 )
             }),
         }
@@ -550,6 +646,19 @@ impl LiveRecoveryAdapter {
 
 impl ResourceAdapter for LiveRecoveryAdapter {
     fn inspect(&mut self, record: &ManagedResourceRecord) -> ObservedResource {
+        // FINAL-09 / FINAL-10: Dispatch strictly by target device platform!
+        // Never allow Windows-only resources to be inspected as applicable on Linux/macOS/Unknown.
+        if !self.check_platform_applicable(record) {
+            return ObservedResource::unverified(
+                self.target_reachable,
+                !record.kind.requires_elevated_privilege(),
+                self.authorization_active,
+                ObservationStatus::Unsupported,
+                ReadReason::Unsupported,
+                self.now,
+            );
+        }
+        let target_platform = self.effective_target_platform(record);
         match record.kind {
             ManagedResourceKind::KnownHostsEntry => {
                 let Some(path) = self.resolved_known_hosts_path() else {
@@ -592,6 +701,16 @@ impl ResourceAdapter for LiveRecoveryAdapter {
             | ManagedResourceKind::SshdStartupType
             | ManagedResourceKind::FirewallRule
             | ManagedResourceKind::NetworkProfileCategory => {
+                if target_platform != TargetPlatformKind::Windows {
+                    return ObservedResource::unverified(
+                        self.target_reachable,
+                        false,
+                        self.authorization_active,
+                        ObservationStatus::Unsupported,
+                        ReadReason::Unsupported,
+                        self.now,
+                    );
+                }
                 if let Some(dispatcher) = self.target_dispatcher.as_mut() {
                     return dispatcher.inspect_target_resource(record, self.now);
                 }
@@ -640,6 +759,13 @@ impl ResourceAdapter for LiveRecoveryAdapter {
     }
 
     fn apply_undo(&mut self, record: &ManagedResourceRecord) -> UndoReceipt {
+        // FINAL-09 / FINAL-10: Reject any cross-platform / reserved resource before mutation!
+        if !self.check_platform_applicable(record) {
+            return UndoReceipt::Failed {
+                reason: "resourcePlatformMismatch".to_owned(),
+            };
+        }
+        let target_platform = self.effective_target_platform(record);
         match record.kind {
             ManagedResourceKind::KnownHostsEntry => {
                 let Some(path) = self.resolved_known_hosts_path() else {
@@ -681,14 +807,22 @@ impl ResourceAdapter for LiveRecoveryAdapter {
             ManagedResourceKind::DedicatedAuthorizedKey => self.undo_authorized_key(record),
             ManagedResourceKind::HelperStaticFiles if record.scope == "vscode_network" => {
                 if let Some(ctx) = self.ctx.as_ref() {
+                    if ctx.platform != TargetPlatformKind::Linux {
+                        return UndoReceipt::Failed {
+                            reason: "resourcePlatformMismatch".to_owned(),
+                        };
+                    }
                     match vscode_network::restore(&ctx.target_id) {
                         Ok(()) => UndoReceipt::Verified,
                         Err(code) => UndoReceipt::Failed { reason: code },
                     }
                 } else {
                     UndoReceipt::UnverifiedPending {
-                        guidance: "Reconnect to restore managed VS Code network settings."
-                            .to_owned(),
+                        guidance: default_manual_guidance(
+                            target_platform,
+                            record.kind,
+                            &safe_display_scope(record.kind, &record.scope),
+                        ),
                     }
                 }
             }
@@ -697,25 +831,30 @@ impl ResourceAdapter for LiveRecoveryAdapter {
             | ManagedResourceKind::SshdStartupType
             | ManagedResourceKind::FirewallRule
             | ManagedResourceKind::NetworkProfileCategory => {
+                if target_platform != TargetPlatformKind::Windows {
+                    return UndoReceipt::Failed {
+                        reason: "resourcePlatformMismatch".to_owned(),
+                    };
+                }
                 if let Some(dispatcher) = self.target_dispatcher.as_mut() {
                     return dispatcher.dispatch_target_undo(record, self.now);
                 }
                 UndoReceipt::UnverifiedPending {
                     guidance: record.manual_guidance.clone().unwrap_or_else(|| {
-                        format!(
-                            "Verify and revert managed resource '{}' ({:?}) on target device with administrator approval.",
-                            safe_display_scope(record.kind, &record.scope),
-                            record.kind
+                        default_manual_guidance(
+                            target_platform,
+                            record.kind,
+                            &safe_display_scope(record.kind, &record.scope),
                         )
                     }),
                 }
             }
             _ => UndoReceipt::UnverifiedPending {
                 guidance: record.manual_guidance.clone().unwrap_or_else(|| {
-                    format!(
-                        "Verify and revert managed resource '{}' ({:?}) on target device.",
-                        safe_display_scope(record.kind, &record.scope),
-                        record.kind
+                    default_manual_guidance(
+                        target_platform,
+                        record.kind,
+                        &safe_display_scope(record.kind, &record.scope),
                     )
                 }),
             },

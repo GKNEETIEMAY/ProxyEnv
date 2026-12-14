@@ -14,9 +14,12 @@ use super::{
         diff_value_from_original, safe_display_scope, validate_retention_dependencies,
         CompareState, DeviceRecoveryProfile, DiffValue, ExecutionClass, ExecutionOutcome,
         ExitRestoreMode, ManagedResourceKind, ManagedResourceRecord, ObservationStatus,
-        OriginalValue, PreviewItemAction, ReadReason, RecoveryRisk, ResourceOwnership,
-        ResourceState, RestoreItemResult, RestorePreview, RestorePreviewItem, RestoreReport,
-        TargetPlatformKind,
+        OriginalValue, PreviewExecutableStatus, PreviewItemAction, ReadReason, RecoveryRisk,
+        ResourceOwnership, ResourceState, RestoreItemResult, RestorePreview, RestorePreviewItem,
+        RestoreReport, TargetPlatformKind,
+    },
+    platform_policy::{
+        can_interrupt_remote_desktop, can_interrupt_ssh, is_kind_applicable_for_execution,
     },
 };
 use crate::features::remote_bridge::BridgeResult;
@@ -213,21 +216,29 @@ fn classify_execution_class(
 }
 
 fn compute_item_risks(
+    platform: TargetPlatformKind,
     record: &ManagedResourceRecord,
     selected_action: PreviewItemAction,
+    executable_status: PreviewExecutableStatus,
     observed: &ObservedResource,
 ) -> Vec<RecoveryRisk> {
-    if selected_action != PreviewItemAction::Restore {
+    if selected_action != PreviewItemAction::Restore
+        || matches!(
+            executable_status,
+            PreviewExecutableStatus::PlatformBlocked
+                | PreviewExecutableStatus::AlreadyRestored
+                | PreviewExecutableStatus::ConflictSkipped
+                | PreviewExecutableStatus::ManualOnly
+                | PreviewExecutableStatus::WillRetain
+        )
+    {
         return Vec::new();
     }
     let mut risks = BTreeSet::new();
-    if record.kind.can_interrupt_remote_access() {
+    if can_interrupt_ssh(platform, record.kind) {
         risks.insert(RecoveryRisk::MayInterruptSsh);
     }
-    if matches!(
-        record.kind,
-        ManagedResourceKind::NetworkProfileCategory | ManagedResourceKind::FirewallRule
-    ) {
+    if can_interrupt_remote_desktop(platform, record.kind) {
         risks.insert(RecoveryRisk::MayInterruptRemoteDesktop);
     }
     if record.kind.requires_elevated_privilege() && !observed.privileged {
@@ -336,8 +347,26 @@ impl RestoreEngine {
         let mut items = Vec::with_capacity(visible_records.len());
 
         for record in visible_records {
-            let observed = adapter.inspect(record);
-            if observed.reachable {
+            // FINAL-10: Strict target-platform applicability gate — Windows-only
+            // resources MUST NEVER enter a Linux/macOS/Unknown auto-restore queue!
+            let platform_applicable =
+                is_kind_applicable_for_execution(profile.platform, record.kind)
+                    && (record.platform == TargetPlatformKind::Unknown
+                        || record.platform == profile.platform);
+
+            let observed = if platform_applicable {
+                adapter.inspect(record)
+            } else {
+                ObservedResource::unverified(
+                    is_live_session,
+                    !record.kind.requires_elevated_privilege(),
+                    true,
+                    ObservationStatus::Unsupported,
+                    ReadReason::Unsupported,
+                    now,
+                )
+            };
+            if platform_applicable && observed.reachable {
                 any_reachable = true;
             }
             observations.insert(record.resource_id.clone(), observed.clone());
@@ -351,8 +380,23 @@ impl RestoreEngine {
             let written_diff =
                 diff_value_from_canonical(record.kind, Some(record.written_value.as_str()), false);
 
-            let static_eligible = record.can_auto_restore();
-            let (compare_state, current_diff, conflict_reason) = if !static_eligible {
+            let static_eligible = platform_applicable && record.can_auto_restore();
+            let (compare_state, current_diff, conflict_reason) = if !platform_applicable {
+                let code = if profile.platform == TargetPlatformKind::MacOsReserved {
+                    "platformReserved"
+                } else if profile.platform == TargetPlatformKind::Unknown {
+                    "targetPlatformUnknown"
+                } else {
+                    "resourcePlatformMismatch"
+                };
+                (
+                    CompareState::UnmanagedOrUnknown,
+                    DiffValue::Unknown {
+                        reason: ReadReason::Unsupported,
+                    },
+                    Some(code.to_owned()),
+                )
+            } else if !static_eligible {
                 let current = if observed.is_live_verified() {
                     diff_value_from_canonical(record.kind, observed.current_value.as_deref(), false)
                 } else {
@@ -415,8 +459,10 @@ impl RestoreEngine {
                     CompareState::ExternalConflict | CompareState::UnmanagedOrUnknown
                 );
 
-            let default_retain = if profile.default_retain_kinds.is_empty() {
-                record.kind.default_partial_retain()
+            let default_retain = if !platform_applicable {
+                false
+            } else if profile.default_retain_kinds.is_empty() {
+                record.kind.default_partial_retain_for(profile.platform)
             } else {
                 profile.default_retain_kinds.contains(&record.kind)
             };
@@ -429,24 +475,53 @@ impl RestoreEngine {
                 PreviewItemAction::Restore
             };
 
-            let desired_diff = match (compare_state, selected_action) {
-                (CompareState::AlreadyRestored, _) => original_diff.clone(),
-                (CompareState::ExternalConflict, _) => current_diff.clone(),
-                (CompareState::UnmanagedOrUnknown, _) => current_diff.clone(),
-                (_, PreviewItemAction::Retain) => {
+            // FINAL-11 (Requirement 5): Strictly separate user choice (`selected_action`),
+            // observed state (`compare_state` / `current_diff`), and executable status!
+            // When actual current value is unknown/unverified, NEVER display `WillRestore`
+            // ("将恢复") — display `NeedsReadVerification` ("待读取核验") instead!
+            let executable_status = if !platform_applicable {
+                PreviewExecutableStatus::PlatformBlocked
+            } else if compare_state == CompareState::ExternalConflict {
+                PreviewExecutableStatus::ConflictSkipped
+            } else if compare_state == CompareState::UnmanagedOrUnknown || !auto_restorable {
+                PreviewExecutableStatus::ManualOnly
+            } else if compare_state == CompareState::AlreadyRestored {
+                PreviewExecutableStatus::AlreadyRestored
+            } else if selected_action == PreviewItemAction::Retain {
+                PreviewExecutableStatus::WillRetain
+            } else if compare_state == CompareState::Unverified
+                || matches!(current_diff, DiffValue::Unknown { .. })
+            {
+                PreviewExecutableStatus::NeedsReadVerification
+            } else {
+                PreviewExecutableStatus::WillRestore
+            };
+
+            let desired_diff = match (executable_status, selected_action) {
+                (PreviewExecutableStatus::PlatformBlocked, _) => current_diff.clone(),
+                (PreviewExecutableStatus::AlreadyRestored, _) => original_diff.clone(),
+                (PreviewExecutableStatus::ConflictSkipped, _) => current_diff.clone(),
+                (PreviewExecutableStatus::ManualOnly, _) => current_diff.clone(),
+                (PreviewExecutableStatus::WillRetain, _) => {
                     if observed.is_live_verified() {
                         current_diff.clone()
                     } else {
                         written_diff.clone()
                     }
                 }
-                (_, PreviewItemAction::Restore) => original_diff.clone(),
-                (_, PreviewItemAction::ManualOnly) => current_diff.clone(),
+                (PreviewExecutableStatus::NeedsReadVerification, _) => original_diff.clone(),
+                (PreviewExecutableStatus::WillRestore, _) => original_diff.clone(),
             };
 
             let execution_class =
                 classify_execution_class(record, profile.platform, auto_restorable);
-            let item_risks = compute_item_risks(record, selected_action, &observed);
+            let item_risks = compute_item_risks(
+                profile.platform,
+                record,
+                selected_action,
+                executable_status,
+                &observed,
+            );
             for risk in &item_risks {
                 aggregated_risks.insert(*risk);
             }
@@ -465,6 +540,7 @@ impl RestoreEngine {
                 retainable: record.retainable && auto_restorable,
                 default_retain: default_retain && record.retainable && auto_restorable,
                 selected_action,
+                executable_status,
                 non_restorable_reason: conflict_reason,
                 dependencies: record.dependencies.clone(),
                 manual_guidance: record.manual_guidance.clone(),
@@ -500,6 +576,8 @@ impl RestoreEngine {
         let preview = RestorePreview {
             plan_id: new_plan_id(),
             device_id: profile.device_id.clone(),
+            target_display_name: None,
+            target_address: None,
             platform: profile.platform,
             generation,
             journal_revision: profile.revision,
@@ -692,6 +770,43 @@ impl RestoreEngine {
                     },
                     desired,
                     reason: Some("cleanupIncomplete".to_owned()),
+                    manual_guidance: record_snapshot.manual_guidance,
+                });
+                continue;
+            }
+
+            // FINAL-10: Never execute a resource that does not apply to the target's
+            // verified platform (blocks tampered/injected Windows resources on Linux,
+            // unknown target platform mutations, and reserved macOS boundaries).
+            let platform_applicable =
+                is_kind_applicable_for_execution(profile.platform, record_snapshot.kind)
+                    && (record_snapshot.platform == TargetPlatformKind::Unknown
+                        || record_snapshot.platform == profile.platform);
+            if !platform_applicable {
+                let code = if profile.platform == TargetPlatformKind::MacOsReserved {
+                    "platformReserved"
+                } else if profile.platform == TargetPlatformKind::Unknown {
+                    "targetPlatformUnknown"
+                } else {
+                    "resourcePlatformMismatch"
+                };
+                profile.records[idx].state = ResourceState::ManualOnly;
+                profile.records[idx].updated_at = now;
+                results.push(RestoreItemResult {
+                    resource_id: record_snapshot.resource_id,
+                    kind: record_snapshot.kind,
+                    scope: safe_scope,
+                    final_state: ResourceState::ManualOnly,
+                    outcome: ExecutionOutcome::ManualRequired,
+                    verified: false,
+                    original: original_diff,
+                    current: DiffValue::Unknown {
+                        reason: ReadReason::Unsupported,
+                    },
+                    desired: DiffValue::Unknown {
+                        reason: ReadReason::Unsupported,
+                    },
+                    reason: Some(code.to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
                 continue;

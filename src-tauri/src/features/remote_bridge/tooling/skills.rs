@@ -670,7 +670,7 @@ fn enable_on_target(id: String, target: &str, fingerprint: &str) -> BridgeResult
     let (rec_platform, rec_account, rec_gen) = super::lock()
         .map(|s| {
             (
-                super::recovery::platform_kind_from_target(s.summary.target_platform),
+                s.resolved_target_platform(),
                 s.summary
                     .target
                     .as_ref()
@@ -811,7 +811,7 @@ fn remove_projection(
     forget_stamp(fingerprint, &id, SkillProjectionState::NotSynced);
     if let Ok(rec_journal) = super::recovery::RecoveryJournal::open_default() {
         let rec_platform = super::lock()
-            .map(|s| super::recovery::platform_kind_from_target(s.summary.target_platform))
+            .map(|s| s.resolved_target_platform())
             .unwrap_or(super::recovery::TargetPlatformKind::Unknown);
         let _ = rec_journal.mark_restored(
             target,

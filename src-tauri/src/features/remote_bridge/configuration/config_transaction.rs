@@ -251,7 +251,7 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
     }
     // DF-A (R03 / F01 / F02): Persist pre-write snapshot & intent BEFORE any remote mutation.
     let now = super::recovery_now_secs();
-    let rec_platform = super::recovery::platform_kind_from_target(state.summary.target_platform);
+    let rec_platform = state.resolved_target_platform();
     let rec_account = state
         .summary
         .target
@@ -280,7 +280,7 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         &format!("managedRoute:pending:{}", pending.port),
         super::recovery::ResourceOwnership::ManagedBySession,
         Vec::new(),
-        false,
+        true,
         super::recovery::UndoAction::RestoreValue,
         Some(pending.preview.tool.as_str().to_owned()),
         None,
@@ -484,8 +484,7 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
     }
     clear_pending_recovery(&mut state, &pending.target_id, pending.preview.tool);
     if let Ok(rec_journal) = super::recovery::RecoveryJournal::open_default() {
-        let rec_platform =
-            super::recovery::platform_kind_from_target(state.summary.target_platform);
+        let rec_platform = state.resolved_target_platform();
         let rec_resource_id = format!("ai-config:{}", pending.preview.tool.as_str());
         let _ = rec_journal.mark_restored(
             &pending.target_id,

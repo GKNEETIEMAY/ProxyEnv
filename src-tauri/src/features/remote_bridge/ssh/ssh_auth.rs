@@ -1286,7 +1286,7 @@ fn record_added_known_hosts_entries(
     let (platform, account, generation) = super::lock()
         .map(|s| {
             (
-                super::recovery::platform_kind_from_target(s.summary.target_platform),
+                s.resolved_target_platform(),
                 s.summary
                     .target
                     .as_ref()

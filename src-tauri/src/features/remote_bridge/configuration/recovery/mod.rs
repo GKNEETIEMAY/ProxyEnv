@@ -10,6 +10,7 @@ pub mod engine;
 pub mod journal;
 pub mod known_hosts;
 pub mod model;
+pub mod platform_policy;
 pub mod target_finalize;
 
 #[cfg(test)]
