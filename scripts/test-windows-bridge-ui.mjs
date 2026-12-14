@@ -621,12 +621,38 @@ try {
   await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).check();
   await restoreDialog.locator(".restore-conflicts").waitFor({ state: "visible" });
   assert.equal(await restoreDialog.locator(".restore-confirm-action").isDisabled(), true, "dependency conflict disables confirm");
+  await restoreDialog.locator(".restore-three-way").scrollIntoViewIfNeeded();
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   await page.screenshot({ path: resolve(screenshots, "disconnect-restore-conflict-light.png") });
 
-  // Switch back to valid T20 preset and inspect dark/palette & narrow layouts.
+  // Switch back to valid T20 preset and inspect all remaining palettes (blue dark, teal light, neutral dark) & narrow layouts (F36).
   await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(0).check();
   await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).uncheck();
   assert.equal(await restoreDialog.locator(".restore-confirm-action").isEnabled(), true);
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "teal";
+    document.documentElement.dataset.theme = "light";
+  });
+  await page.waitForFunction(() => {
+    const d = document.querySelector("dialog.remote-restore-dialog");
+    return d && getComputedStyle(d).backgroundColor === "rgb(255, 255, 255)";
+  });
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-partial-teal-light.png") });
+
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "neutral";
+    document.documentElement.dataset.theme = "dark";
+  });
+  await page.waitForFunction(() => {
+    const d = document.querySelector("dialog.remote-restore-dialog");
+    if (!d) return false;
+    const m = getComputedStyle(d).backgroundColor.match(/\d+/g);
+    return m && Number(m[0]) < 80;
+  });
+  await page.waitForTimeout(220);
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-partial-neutral-dark.png") });
+
   await page.evaluate(() => {
     document.documentElement.dataset.palette = "blue";
     document.documentElement.dataset.theme = "dark";
@@ -653,6 +679,13 @@ try {
   assert.equal(await restoreDialog.locator(".restore-confirm-action").isDisabled(), true, "preview failure must disable primary confirm");
   assert.equal(await restoreDialog.locator(".restore-retry-preview").isVisible(), true);
   assert.equal(await restoreDialog.locator(".restore-emergency-disconnect").isVisible(), true);
+  await page.setViewportSize({ width: 880, height: 720 });
+  await page.evaluate(() => {
+    document.documentElement.dataset.palette = "warm";
+    document.documentElement.dataset.theme = "light";
+  });
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.screenshot({ path: resolve(screenshots, "disconnect-restore-preview-error-light.png") });
   await page.evaluate(() => { window.fixtureFailPreview = false; });
   await restoreDialog.locator(".restore-retry-preview").click();
   await restoreDialog.locator(".restore-item-row").first().waitFor({ state: "visible" });

@@ -150,9 +150,11 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     state.extension_pending = None;
     sync_tool_states(&mut state.summary);
     refresh(&mut state);
-    let auto_proxy_test =
-        !is_windows_session && change.enabled && change.capability == Capability::Proxy;
-    let auto_setup = !is_windows_session && change.enabled && change.capability == Capability::Cc;
+    if is_windows_session {
+        return Ok(exposed_state_summary(&state));
+    }
+    let auto_proxy_test = change.enabled && change.capability == Capability::Proxy;
+    let auto_setup = change.enabled && change.capability == Capability::Cc;
     if auto_setup {
         for tool in [
             tool_adapter::RemoteToolId::Codex,
