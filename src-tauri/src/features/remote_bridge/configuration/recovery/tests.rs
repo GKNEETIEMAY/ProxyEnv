@@ -1656,3 +1656,289 @@ fn dfb_f13_f14_f18_f20_live_adapter_known_hosts_authorized_keys_and_no_spoofed_p
     assert_eq!(fw_res.outcome, ExecutionOutcome::ManualRequired);
     assert!(!fw_res.verified);
 }
+
+#[test]
+fn dfc_f21_f22_f23_f25_f26_oneshot_finalize_tamper_replay_delivery_and_conditional_risks() {
+    use super::{
+        model::{ExecutionOutcome, FirewallDisplayProfile, RecoveryRisk},
+        target_finalize::{
+            finalize_item_from_record, FinalizeAcceptanceReceipt, FinalizeDeliveryOutcome,
+            FinalizeItemReceipt, FinalizeReceiptStatus, OneShotFinalizeDispatcher,
+            OneShotFinalizeItem, OneShotFinalizePlan, TargetFinalizeAction, TargetFinalizeGate,
+        },
+        LiveRecoveryAdapter,
+    };
+
+    let tmp = TempRecoveryDir::new("dfc-oneshot");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let now = 4000u64;
+
+    // Seed F25 partial restore resources: OpenSSH install (kept), sshd, firewall, network profile!
+    for (id, kind, scope, orig, written, undo, guid) in [
+        (
+            "res-openssh",
+            ManagedResourceKind::OpenSshServerInstall,
+            "OpenSSH.Server~~~~0.0.1.0",
+            OriginalValue::Absent,
+            "Installed",
+            UndoAction::UninstallPackage,
+            None,
+        ),
+        (
+            "res-fw",
+            ManagedResourceKind::FirewallRule,
+            "RouteSpan-OpenSSH-In-Public-22-192-0-2-42",
+            OriginalValue::Absent,
+            "Present;Profile=Public;Port=22",
+            UndoAction::RemoveCreated,
+            None,
+        ),
+        (
+            "res-sshd",
+            ManagedResourceKind::SshdServiceState,
+            "sshd",
+            OriginalValue::Known("Stopped".into()),
+            "Running",
+            UndoAction::StopService,
+            None,
+        ),
+        (
+            "res-net",
+            ManagedResourceKind::NetworkProfileCategory,
+            "{8A2B1C3D-1111-2222-3333-444455556666}",
+            OriginalValue::Known("Public".into()),
+            "Private",
+            UndoAction::RestoreValue,
+            Some("Set-NetConnectionProfile -NetworkCategory Public".to_owned()),
+        ),
+    ] {
+        journal
+            .record_intent(
+                "dev-dfc",
+                "SHA256:host-dfc",
+                "alice",
+                TargetPlatformKind::Windows,
+                "sess-dfc",
+                1,
+                id,
+                kind,
+                scope,
+                orig,
+                written,
+                ResourceOwnership::ManagedBySession,
+                Vec::new(),
+                true,
+                undo,
+                Some("windows".into()),
+                guid,
+                now,
+            )
+            .unwrap();
+        journal
+            .mark_applied("dev-dfc", TargetPlatformKind::Windows, id, written, now + 1)
+            .unwrap();
+    }
+
+    let profile = journal
+        .load_profile("dev-dfc", TargetPlatformKind::Windows, now + 2)
+        .unwrap();
+
+    // F21: Reject unsafe non-RouteSpan firewall rule names / shell injection!
+    assert_eq!(
+        TargetFinalizeAction::RemoveManagedFirewallRule {
+            rule_name: "OpenSSH-Server-In-TCP; rm -rf /".into(),
+            port: 22,
+            profile: FirewallDisplayProfile::Public,
+        }
+        .validate()
+        .unwrap_err(),
+        "invalidRequest"
+    );
+
+    let items: Vec<OneShotFinalizeItem> = profile
+        .records
+        .iter()
+        .filter(|r| r.resource_id != "res-openssh")
+        .map(|r| finalize_item_from_record(r).unwrap())
+        .collect();
+    let plan = OneShotFinalizePlan::build(
+        "plan-dfc-1".into(),
+        "dev-dfc".into(),
+        "SHA256:host-dfc".into(),
+        "alice".into(),
+        now,
+        120,
+        items,
+    )
+    .expect("build valid one-shot plan");
+    // Strict inverse order: firewall (50) -> sshd (60) -> network profile (80).
+    assert_eq!(
+        plan.items
+            .iter()
+            .map(|i| i.resource_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["res-fw", "res-sshd", "res-net"]
+    );
+
+    let mut gate =
+        TargetFinalizeGate::new("dev-dfc".into(), "SHA256:host-dfc".into(), "alice".into());
+
+    // F21: Tampered plan rejected!
+    let mut tampered = plan.clone();
+    tampered.items[0].resource_id = "res-tampered".into();
+    assert_eq!(
+        gate.validate_and_consume(&tampered, now + 10).unwrap_err(),
+        "finalizePlanTampered"
+    );
+    // F21: Expired plan rejected!
+    assert_eq!(
+        gate.validate_and_consume(&plan, now + 999).unwrap_err(),
+        "finalizePlanExpired"
+    );
+    // F21: Identity mismatch rejected!
+    let mut wrong_gate =
+        TargetFinalizeGate::new("dev-dfc".into(), "SHA256:host-WRONG".into(), "alice".into());
+    assert_eq!(
+        wrong_gate
+            .validate_and_consume(&plan, now + 10)
+            .unwrap_err(),
+        "finalizeIdentityMismatch"
+    );
+    // F21: Valid plan accepted ONCE, then replay strictly rejected!
+    gate.validate_and_consume(&plan, now + 10).unwrap();
+    assert_eq!(
+        gate.validate_and_consume(&plan, now + 11).unwrap_err(),
+        "finalizePlanReplayed"
+    );
+
+    // F22 + F23 + F25: Separate VerifiedRestored (fw), DispatchedUnverified (sshd), DeliveryUnknown (net),
+    // while OpenSSH install stays Retained!
+    let mut obs = HashMap::new();
+    for rec in &profile.records {
+        obs.insert(
+            rec.resource_id.clone(),
+            ObservedResource::live(true, true, false, Some(rec.written_value.clone()), now + 10),
+        );
+    }
+    let dispatcher =
+        OneShotFinalizeDispatcher::new(obs, |rec, ts| match rec.resource_id.as_str() {
+            "res-fw" => {
+                let mut receipt = FinalizeAcceptanceReceipt {
+                    plan_id: "plan-dfc-1".into(),
+                    nonce: "n1".into(),
+                    task_id: "task-fw".into(),
+                    accepted_at: ts,
+                    status: FinalizeReceiptStatus::CompletedVerified,
+                    item_outcomes: vec![FinalizeItemReceipt {
+                        resource_id: "res-fw".into(),
+                        verified: true,
+                        verified_after: None,
+                        reason: None,
+                    }],
+                    receipt_digest: String::new(),
+                };
+                receipt.receipt_digest = receipt.compute_digest().unwrap();
+                FinalizeDeliveryOutcome::Completed(receipt)
+            }
+            "res-sshd" => {
+                let mut receipt = FinalizeAcceptanceReceipt {
+                    plan_id: "plan-dfc-1".into(),
+                    nonce: "n2".into(),
+                    task_id: "task-sshd-local".into(),
+                    accepted_at: ts,
+                    status: FinalizeReceiptStatus::AcceptedPendingExecution,
+                    item_outcomes: Vec::new(),
+                    receipt_digest: String::new(),
+                };
+                receipt.receipt_digest = receipt.compute_digest().unwrap();
+                FinalizeDeliveryOutcome::AcceptedPending(receipt)
+            }
+            _ => FinalizeDeliveryOutcome::DeliveryUnknown {
+                reason: "tcpLinkDroppedBeforeAck".into(),
+            },
+        });
+
+    let mut adapter =
+        LiveRecoveryAdapter::new(None, true, now + 10).with_target_dispatcher(Box::new(dispatcher));
+    let mode = ExitRestoreMode::PartialRestore {
+        retain_resource_ids: vec!["res-openssh".into()],
+    };
+    let (preview, _) =
+        RestoreEngine::build_live_preview(&profile, 1, &mode, true, now + 10, &mut adapter);
+    // F26: Selecting sshd/firewall/network for restore raises BOTH remote-access risks;
+    // RetainConfiguration raises ZERO remote-access risks!
+    assert!(preview.risks.contains(&RecoveryRisk::MayInterruptSsh));
+    assert!(preview
+        .risks
+        .contains(&RecoveryRisk::MayInterruptRemoteDesktop));
+    let (retain_preview, _) = RestoreEngine::build_live_preview(
+        &profile,
+        1,
+        &ExitRestoreMode::RetainConfiguration,
+        true,
+        now + 10,
+        &mut adapter,
+    );
+    assert!(!retain_preview
+        .risks
+        .contains(&RecoveryRisk::MayInterruptSsh));
+    assert!(!retain_preview
+        .risks
+        .contains(&RecoveryRisk::MayInterruptRemoteDesktop));
+
+    let rec_digest = compute_change_set_digest("dev-dfc", &profile.records);
+    let report = RestoreEngine::execute_fallible(
+        &journal,
+        "dev-dfc",
+        TargetPlatformKind::Windows,
+        1,
+        Some(preview.plan_id),
+        &rec_digest,
+        Some(&rec_digest),
+        &mode,
+        now + 11,
+        || Ok(()),
+        &mut adapter,
+    )
+    .unwrap();
+    assert_eq!(report.retained_count, 1);
+    assert_eq!(report.verified_count, 1);
+    assert_eq!(report.dispatched_unverified_count, 1);
+    assert_eq!(report.delivery_unknown_count, 1);
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .find(|i| i.resource_id == "res-openssh")
+            .unwrap()
+            .outcome,
+        ExecutionOutcome::Retained
+    );
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .find(|i| i.resource_id == "res-fw")
+            .unwrap()
+            .outcome,
+        ExecutionOutcome::VerifiedRestored
+    );
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .find(|i| i.resource_id == "res-sshd")
+            .unwrap()
+            .outcome,
+        ExecutionOutcome::DispatchedUnverified
+    );
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .find(|i| i.resource_id == "res-net")
+            .unwrap()
+            .outcome,
+        ExecutionOutcome::DeliveryUnknown
+    );
+}
