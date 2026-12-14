@@ -3839,6 +3839,23 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
     result
 }
 pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
+    let (summary, _cleanup_err) = disconnect_inner(confirmed, false)?;
+    Ok(summary)
+}
+
+/// Core data-plane shutdown shared by plain `disconnect` and 5-stage
+/// `disconnect_with_mode` (DF-B R07 / F18 / F19):
+/// - `retain_control_for_recovery == false`: full teardown including clearing
+///   `credential_cache` and `verified_platforms`.
+/// - `retain_control_for_recovery == true` (Stage 2 `Cutoff`): immediately
+///   stops Network/AI relays, tunnels, tokens, and managed session processes,
+///   surfaces fatal cleanup errors so `RestoreEngine` never falsely claims
+///   `data_plane_closed = true`, while keeping bounded SSH control alive until
+///   Stage 5 `CloseControl`.
+fn disconnect_inner(
+    confirmed: bool,
+    retain_control_for_recovery: bool,
+) -> BridgeResult<(Summary, Option<String>)> {
     if !confirmed {
         return Err("confirmationRequired".into());
     }
@@ -3935,9 +3952,9 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
     state.summary.diagnostics.general_proxy_egress.reset();
     state.summary.diagnostics.server_direct.reset();
     state.summary.diagnostics.server_internet = None;
-    state.summary.error = windows_cleanup_error
-        .or(vscode_restore_error)
-        .or_else(|| relay_cleanup.relay_error().map(String::from));
+    let fatal_cleanup_err =
+        windows_cleanup_error.or_else(|| relay_cleanup.relay_error().map(String::from));
+    state.summary.error = fatal_cleanup_err.clone().or(vscode_restore_error);
     let cleanup_error = state.summary.error.as_deref().map(ErrorCategory::from_code);
     state.events.push(
         EventComponent::Ssh,
@@ -3950,10 +3967,25 @@ pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
         cleanup_error,
         None,
     );
-    credential_cache::clear();
-    ssh::cancel_probes(None, None);
-    ssh::clear_verified_platforms();
-    Ok(exposed_state_summary(&state))
+    if !retain_control_for_recovery {
+        credential_cache::clear();
+        ssh::cancel_probes(None, None);
+        ssh::clear_verified_platforms();
+    }
+    Ok((exposed_state_summary(&state), fatal_cleanup_err))
+}
+
+struct RecoveryControlTeardownGuard {
+    clear_control: bool,
+}
+impl Drop for RecoveryControlTeardownGuard {
+    fn drop(&mut self) {
+        if self.clear_control {
+            credential_cache::clear();
+            ssh::cancel_probes(None, None);
+            ssh::clear_verified_platforms();
+        }
+    }
 }
 
 struct RecoveryFlightGuard;
@@ -3974,8 +4006,10 @@ fn recovery_now_secs() -> u64 {
 const OBSERVATION_REUSE_WINDOW_SECS: u64 = 15;
 const MAX_CACHED_RESTORE_PLANS: usize = 8;
 
+#[allow(clippy::too_many_arguments)]
 fn build_authoritative_preview(
     device_id: String,
+    target_fingerprint: String,
     requested_platform: recovery::TargetPlatformKind,
     generation: u64,
     is_live_session: bool,
@@ -4019,8 +4053,16 @@ fn build_authoritative_preview(
             &mut cached_adapter,
         )
     } else {
-        let mut live_adapter = recovery::LiveRecoveryAdapter::new(None, target_reachable, now)
-            .with_authorization(authorization_active);
+        let ctx = recovery::RecoveryTargetContext {
+            target_id: device_id.clone(),
+            target_fingerprint,
+            platform: profile.platform,
+            reachable: target_reachable,
+            authorization_active,
+            known_hosts_path: None,
+            authorized_keys_path: None,
+        };
+        let mut live_adapter = recovery::LiveRecoveryAdapter::with_context(ctx, now);
         recovery::RestoreEngine::build_live_preview(
             &profile,
             generation,
@@ -4073,7 +4115,7 @@ fn build_authoritative_preview(
 pub fn disconnect_preview(
     mode: recovery::ExitRestoreMode,
 ) -> BridgeResult<recovery::RestorePreview> {
-    let (device_id, platform, generation, reachable, auth_active) = {
+    let (device_id, target_fingerprint, platform, generation, reachable, auth_active) = {
         let state = lock()?;
         let device_id = state
             .summary
@@ -4081,10 +4123,12 @@ pub fn disconnect_preview(
             .as_ref()
             .map(|t| t.id.clone())
             .ok_or("bridgeUnavailable")?;
+        let fp = state.target_fingerprint.clone().unwrap_or_default();
         let platform = recovery::platform_kind_from_target(state.summary.target_platform);
         let auth_active = state.windows_authorization_active();
         (
             device_id,
+            fp,
             platform,
             state.connection_generation,
             state.reachable,
@@ -4093,6 +4137,7 @@ pub fn disconnect_preview(
     };
     build_authoritative_preview(
         device_id,
+        target_fingerprint,
         platform,
         generation,
         true,
@@ -4107,7 +4152,7 @@ pub fn restore_retained_preview(
     platform: Option<recovery::TargetPlatformKind>,
     mode: recovery::ExitRestoreMode,
 ) -> BridgeResult<recovery::RestorePreview> {
-    let (live_match, resolved_platform, generation, reachable, auth_active) = {
+    let (live_match, target_fingerprint, resolved_platform, generation, reachable, auth_active) = {
         let state = lock()?;
         let is_current = state
             .summary
@@ -4119,9 +4164,15 @@ pub fn restore_retained_preview(
         } else {
             platform.unwrap_or(recovery::TargetPlatformKind::Unknown)
         };
+        let fp = if is_current {
+            state.target_fingerprint.clone().unwrap_or_default()
+        } else {
+            ssh::fingerprint(&device_id).unwrap_or_default()
+        };
         let auth_active = !is_current || state.windows_authorization_active();
         (
             is_current,
+            fp,
             resolved_platform,
             if is_current {
                 state.connection_generation
@@ -4142,6 +4193,7 @@ pub fn restore_retained_preview(
     };
     build_authoritative_preview(
         device_id,
+        target_fingerprint,
         profile.platform,
         effective_gen,
         false,
@@ -4159,7 +4211,16 @@ pub fn disconnect_with_mode(
     }
     let _update_guard = crate::desktop::updates::bridge_operation()?;
     let now = recovery_now_secs();
-    let (device_id, platform, generation, reachable, auth_active, verified_record_digest) = {
+    // Stage 1 (`Freeze`): claim single-flight ticket & validate authoritative plan.
+    let (
+        device_id,
+        target_fingerprint,
+        platform,
+        generation,
+        reachable,
+        auth_active,
+        verified_record_digest,
+    ) = {
         let mut state = lock()?;
         if state.recovery_in_flight {
             return Err("restoreInProgress".into());
@@ -4173,6 +4234,7 @@ pub fn disconnect_with_mode(
             .as_ref()
             .map(|t| t.id.clone())
             .ok_or("bridgeUnavailable")?;
+        let fp = state.target_fingerprint.clone().unwrap_or_default();
         let platform = recovery::platform_kind_from_target(state.summary.target_platform);
         let reachable = state.reachable;
         let auth_active = state.windows_authorization_active();
@@ -4199,6 +4261,7 @@ pub fn disconnect_with_mode(
         state.recovery_in_flight = true;
         (
             device_id,
+            fp,
             platform,
             state.connection_generation,
             reachable,
@@ -4207,10 +4270,22 @@ pub fn disconnect_with_mode(
         )
     };
     let _guard = RecoveryFlightGuard;
+    // Stage 5 (`CloseControl`): guaranteed control teardown AFTER Stages 3–4 finish!
+    let _control_teardown = RecoveryControlTeardownGuard {
+        clear_control: true,
+    };
 
     let journal = recovery::RecoveryJournal::open_default()?;
-    let mut adapter =
-        recovery::LiveRecoveryAdapter::new(None, reachable, now).with_authorization(auth_active);
+    let ctx = recovery::RecoveryTargetContext {
+        target_id: device_id.clone(),
+        target_fingerprint,
+        platform,
+        reachable,
+        authorization_active: auth_active,
+        known_hosts_path: None,
+        authorized_keys_path: None,
+    };
+    let mut adapter = recovery::LiveRecoveryAdapter::with_context(ctx, now);
     let mut disconnected_summary: Option<Summary> = None;
 
     let report = recovery::RestoreEngine::execute_fallible(
@@ -4223,12 +4298,15 @@ pub fn disconnect_with_mode(
         verified_record_digest.as_deref(),
         &request.mode,
         now,
-        || match disconnect(true) {
-            Ok(summary) => {
-                disconnected_summary = Some(summary);
-                Ok(())
+        || {
+            // Stage 2 (`Cutoff`): stop data plane immediately, keep bounded SSH control
+            // for Stage 3 user recovery, and propagate fatal cleanup errors honestly (F18/F19).
+            let (summary, fatal_cleanup_err) = disconnect_inner(true, true)?;
+            disconnected_summary = Some(summary);
+            if let Some(err) = fatal_cleanup_err {
+                return Err(err);
             }
-            Err(err) => Err(err),
+            Ok(())
         },
         &mut adapter,
     )?;
@@ -4275,7 +4353,8 @@ pub fn restore_retained_settings(
 ) -> BridgeResult<recovery::RestoreReport> {
     let _update_guard = crate::desktop::updates::bridge_operation()?;
     let now = recovery_now_secs();
-    let (reachable, auth_active, verified_record_digest) = {
+    // F24: Historical device recovery NEVER disconnects or touches another active device!
+    let (target_fingerprint, reachable, auth_active, verified_record_digest) = {
         let mut state = lock()?;
         if state.recovery_in_flight {
             return Err("restoreInProgress".into());
@@ -4283,6 +4362,11 @@ pub fn restore_retained_settings(
         let is_current = state.summary.target.as_ref().is_some_and(|t| {
             t.id == request.device_id && state.summary.status == Status::Connected
         });
+        let fp = if is_current {
+            state.target_fingerprint.clone().unwrap_or_default()
+        } else {
+            ssh::fingerprint(&request.device_id).unwrap_or_default()
+        };
         let reachable = is_current && state.reachable;
         let auth_active = !is_current || state.windows_authorization_active();
         let verified_record_digest = if let Some(plan_id) = request.plan_id.as_deref() {
@@ -4305,7 +4389,7 @@ pub fn restore_retained_settings(
             None
         };
         state.recovery_in_flight = true;
-        (reachable, auth_active, verified_record_digest)
+        (fp, reachable, auth_active, verified_record_digest)
     };
     let _guard = RecoveryFlightGuard;
 
@@ -4318,8 +4402,16 @@ pub fn restore_retained_settings(
     if profile.revision != request.expected_revision {
         return Err("restorePreviewStale".into());
     }
-    let mut adapter =
-        recovery::LiveRecoveryAdapter::new(None, reachable, now).with_authorization(auth_active);
+    let ctx = recovery::RecoveryTargetContext {
+        target_id: request.device_id.clone(),
+        target_fingerprint,
+        platform: profile.platform,
+        reachable,
+        authorization_active: auth_active,
+        known_hosts_path: None,
+        authorized_keys_path: None,
+    };
+    let mut adapter = recovery::LiveRecoveryAdapter::with_context(ctx, now);
     recovery::RestoreEngine::execute_fallible(
         &journal,
         &request.device_id,

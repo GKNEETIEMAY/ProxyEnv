@@ -93,23 +93,25 @@ impl ManagedResourceKind {
         matches!(self, Self::OpenSshServerInstall | Self::HelperStaticFiles)
     }
 
-    /// Strict inverse-dependency execution rank (D-F14 / T30):
-    /// Lower ranks execute first after data-plane cutoff. Resources that can
-    /// sever the SSH management channel (firewall, sshd, network profile,
-    /// OpenSSH install) ALWAYS execute last.
+    /// Strict inverse-dependency execution rank (DF-B F18 / T30):
+    /// Lower ranks execute first after data-plane cutoff:
+    /// - Stage 3 (RecoverUser): AI configs, templates, skills, helper files
+    /// - Stage 4 (FinalizeTarget): firewall, sshd, network profile, OpenSSH install
+    /// - Stage 5 (CloseControl): dedicated authorized key & known_hosts LAST so the
+    ///   bounded SSH control channel needed for Stages 3–4 is never severed early!
     pub fn restore_phase_rank(self) -> u8 {
         match self {
             Self::AiToolConfig => 10,
             Self::AiToolTemplate => 15,
             Self::ProjectedSkill => 20,
             Self::HelperStaticFiles => 30,
-            Self::KnownHostsEntry => 40,
-            Self::DedicatedAuthorizedKey => 50,
-            Self::FirewallRule => 60,
-            Self::SshdServiceState => 70,
-            Self::SshdStartupType => 80,
-            Self::NetworkProfileCategory => 90,
-            Self::OpenSshServerInstall => 100,
+            Self::FirewallRule => 50,
+            Self::SshdServiceState => 60,
+            Self::SshdStartupType => 70,
+            Self::NetworkProfileCategory => 80,
+            Self::OpenSshServerInstall => 90,
+            Self::DedicatedAuthorizedKey => 100,
+            Self::KnownHostsEntry => 110,
         }
     }
 

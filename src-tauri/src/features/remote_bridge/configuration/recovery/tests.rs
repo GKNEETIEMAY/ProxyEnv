@@ -442,16 +442,17 @@ fn df_t18_and_t19_full_restore_respects_preexisting_software_and_rolls_back_sess
         sys_new.values.get("res-openssh-install").cloned().flatten(),
         None
     );
-    // T30: Inverse order verified — AI config first, firewall/sshd/network/OpenSSH install strictly last!
+    // F18 + T30: Inverse order verified — AI config first, firewall/sshd/network/OpenSSH next,
+    // and local known_hosts trust entry strictly LAST so the SSH control channel stays intact!
     assert_eq!(
         sys_new.events,
         vec![
             "undo:res-ai-config",
-            "undo:res-known-hosts",
             "undo:res-fw-rule",
             "undo:res-sshd-state",
             "undo:res-net-profile",
             "undo:res-openssh-install",
+            "undo:res-known-hosts",
         ]
     );
 }
@@ -1467,4 +1468,191 @@ fn dfa_f01_to_f10_real_write_identity_diff_plan_cas_and_fallible_cutoff() {
     );
     assert_eq!(report.items[0].outcome, ExecutionOutcome::Pending);
     assert_eq!(report.items[0].reason.as_deref(), Some("cleanupIncomplete"));
+}
+
+#[test]
+fn dfb_f13_f14_f18_f20_live_adapter_known_hosts_authorized_keys_and_no_spoofed_privilege() {
+    use super::{
+        model::{ExecutionOutcome, ObservationStatus, ReadReason},
+        LiveRecoveryAdapter,
+    };
+
+    let tmp = TempRecoveryDir::new("dfb-live-adapter");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+    let kh_path = tmp.0.join("known_hosts");
+    let ak_path = tmp.0.join("authorized_keys");
+
+    let orig_kh = "192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOriginalHost0001\n";
+    fs::write(&kh_path, orig_kh).unwrap();
+    let (kh_entry, _kh_added) = append_managed_known_host(
+        &kh_path,
+        "192.0.2.99",
+        "ssh-ed25519",
+        "AAAAC3NzaC1lZDI1NTE5AAAAIManagedHost0002",
+        "routespan-dfb",
+    )
+    .unwrap();
+    let added_kh = kh_entry.canonical_line.as_str();
+
+    let orig_ak = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingOwner0001 owner@pc\n";
+    fs::write(&ak_path, orig_ak).unwrap();
+    #[cfg(windows)]
+    let (written_ak, _ak_sum, _added) = crate::features::remote_bridge::target_os::windows_bridge::handshake::install_managed_authorized_key_transactional(
+        &journal,
+        "dev-dfb",
+        "SHA256:host-dfb",
+        "alice",
+        "sess-dfb",
+        1,
+        &ak_path,
+        false,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanKey000002",
+        "routespan-managed-dfb",
+        3000,
+    )
+    .unwrap();
+    #[cfg(not(windows))]
+    let written_ak = String::new();
+
+    journal
+        .record_intent(
+            "dev-dfb",
+            "SHA256:host-dfb",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-dfb",
+            1,
+            "res-kh-live",
+            ManagedResourceKind::KnownHostsEntry,
+            "known_hosts:live",
+            OriginalValue::Absent,
+            added_kh,
+            ResourceOwnership::ManagedBySession,
+            Vec::new(),
+            true,
+            UndoAction::RemoveLine,
+            None,
+            None,
+            3001,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            "dev-dfb",
+            TargetPlatformKind::Windows,
+            "res-kh-live",
+            added_kh,
+            3002,
+        )
+        .unwrap();
+    journal
+        .record_intent(
+            "dev-dfb",
+            "SHA256:host-dfb",
+            "alice",
+            TargetPlatformKind::Windows,
+            "sess-dfb",
+            1,
+            "res-fw-elevated",
+            ManagedResourceKind::FirewallRule,
+            "RouteSpan-OpenSSH-In-Public-22",
+            OriginalValue::Absent,
+            "Present;Profile=Public;Port=22",
+            ResourceOwnership::ManagedBySession,
+            Vec::new(),
+            true,
+            UndoAction::RemoveCreated,
+            Some("firewall".into()),
+            Some("Remove-NetFirewallRule -Name RouteSpan-OpenSSH-In-Public-22".into()),
+            3003,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            "dev-dfb",
+            TargetPlatformKind::Windows,
+            "res-fw-elevated",
+            "Present;Profile=Public;Port=22",
+            3004,
+        )
+        .unwrap();
+
+    let mut adapter = LiveRecoveryAdapter::new(Some(kh_path.clone()), true, 3005)
+        .with_authorized_keys_path(ak_path.clone());
+    let profile = journal
+        .load_profile("dev-dfb", TargetPlatformKind::Windows, 3005)
+        .unwrap();
+    let (preview, _) = RestoreEngine::build_live_preview(
+        &profile,
+        1,
+        &ExitRestoreMode::FullRestore,
+        true,
+        3005,
+        &mut adapter,
+    );
+
+    // F20: Privileged firewall rule without elevated dispatcher honestly reports PermissionDenied (NOT spoofed)!
+    let fw_item = preview
+        .items
+        .iter()
+        .find(|i| i.resource_id == "res-fw-elevated")
+        .unwrap();
+    assert_eq!(
+        fw_item.observation_status,
+        ObservationStatus::PermissionDenied
+    );
+    assert_eq!(
+        fw_item.current,
+        super::model::DiffValue::Unknown {
+            reason: ReadReason::PermissionDenied
+        }
+    );
+
+    // Execute with real LiveRecoveryAdapter: known_hosts & authorized_keys genuinely undo + readback verify,
+    // while unprivileged firewall honestly stays ManualRequired without lying!
+    let rec_digest = compute_change_set_digest("dev-dfb", &profile.records);
+    let report = RestoreEngine::execute_fallible(
+        &journal,
+        "dev-dfb",
+        TargetPlatformKind::Windows,
+        1,
+        Some(preview.plan_id),
+        &rec_digest,
+        Some(&rec_digest),
+        &ExitRestoreMode::FullRestore,
+        3006,
+        || Ok(()),
+        &mut adapter,
+    )
+    .unwrap();
+
+    let kh_res = report
+        .items
+        .iter()
+        .find(|i| i.resource_id == "res-kh-live")
+        .unwrap();
+    assert_eq!(kh_res.outcome, ExecutionOutcome::VerifiedRestored);
+    assert!(kh_res.verified);
+    assert_eq!(fs::read_to_string(&kh_path).unwrap(), orig_kh);
+
+    #[cfg(windows)]
+    {
+        let ak_res = report
+            .items
+            .iter()
+            .find(|i| i.kind == ManagedResourceKind::DedicatedAuthorizedKey)
+            .unwrap();
+        assert_eq!(ak_res.outcome, ExecutionOutcome::VerifiedRestored);
+        assert!(ak_res.verified);
+        assert!(!fs::read_to_string(&ak_path).unwrap().contains(&written_ak));
+        assert_eq!(fs::read_to_string(&ak_path).unwrap(), orig_ak);
+    }
+
+    let fw_res = report
+        .items
+        .iter()
+        .find(|i| i.resource_id == "res-fw-elevated")
+        .unwrap();
+    assert_eq!(fw_res.outcome, ExecutionOutcome::ManualRequired);
+    assert!(!fw_res.verified);
 }

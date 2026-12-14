@@ -748,6 +748,37 @@ pub fn disable(id: String) -> BridgeResult<SkillView> {
     remove_projection(id, true, &target, &fingerprint)
 }
 
+/// Live read-only inspection of a projected Skill on a verified target for the
+/// unified `LiveRecoveryAdapter` (DF-B R02 / F16). Never mutates files.
+pub(in crate::features::remote_bridge) fn inspect_projected_skill_live(
+    target: &str,
+    fingerprint: &str,
+    skill_id: &str,
+) -> BridgeResult<SkillProjectionState> {
+    let store = load_store()?;
+    let local = by_id(skill_id).ok();
+    let projection = store
+        .projections
+        .iter()
+        .find(|p| p.id == skill_id)
+        .cloned()
+        .or_else(|| local.as_ref().map(stored))
+        .ok_or("localSkillMissing")?;
+    let binding = ssh::BoundTarget::capture_connected(target, fingerprint)?;
+    let value = ssh::skill_remote(&binding, &stored_request(&projection, "status"))?;
+    state_from(&value)
+}
+
+/// Live removal of a managed projected Skill copy on a verified target (DF-B R02 / F16).
+pub(in crate::features::remote_bridge) fn remove_projected_skill_live(
+    target: &str,
+    fingerprint: &str,
+    skill_id: &str,
+) -> BridgeResult<()> {
+    let _ = remove_projection(skill_id.to_owned(), false, target, fingerprint)?;
+    Ok(())
+}
+
 fn remove_projection(
     id: String,
     remember_disabled: bool,
