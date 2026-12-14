@@ -249,6 +249,43 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
     {
         return Err("configConflict".into());
     }
+    // DF-A (R03 / F01 / F02): Persist pre-write snapshot & intent BEFORE any remote mutation.
+    let now = super::recovery_now_secs();
+    let rec_platform = super::recovery::platform_kind_from_target(state.summary.target_platform);
+    let rec_account = state
+        .summary
+        .target
+        .as_ref()
+        .and_then(|t| t.user.clone())
+        .unwrap_or_default();
+    let rec_resource_id = format!("ai-config:{}", pending.preview.tool.as_str());
+    let rec_scope = format!("{}:{}", pending.preview.tool.as_str(), pending.preview.path);
+    let rec_before = if pending.preview.existing_config {
+        super::recovery::OriginalValue::Known(format!("original:{}", pending.hash))
+    } else {
+        super::recovery::OriginalValue::Absent
+    };
+    let rec_journal = super::recovery::RecoveryJournal::open_default()?;
+    rec_journal.record_intent(
+        &pending.target_id,
+        &pending.target_fingerprint,
+        &rec_account,
+        rec_platform,
+        &pending.preview.id,
+        state.connection_generation,
+        &rec_resource_id,
+        super::recovery::ManagedResourceKind::AiToolConfig,
+        &rec_scope,
+        rec_before,
+        &format!("managedRoute:pending:{}", pending.port),
+        super::recovery::ResourceOwnership::ManagedBySession,
+        Vec::new(),
+        false,
+        super::recovery::UndoAction::RestoreValue,
+        Some(pending.preview.tool.as_str().to_owned()),
+        None,
+        now,
+    )?;
     let applied = ssh::remote(
         &pending.target_id,
         json!({
@@ -328,6 +365,14 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         .into());
     }
     clear_pending_recovery(state, &pending.target_id, pending.preview.tool);
+    let _ = rec_journal.mark_applied_with_backup(
+        &pending.target_id,
+        rec_platform,
+        &rec_resource_id,
+        &format!("managedRoute:{applied_hash}"),
+        Some(backup_hash.to_owned()),
+        super::recovery_now_secs(),
+    );
     tool_adapter::by_id(pending.preview.tool).apply(&mut state.summary);
     if let Some(profile) = pending.local_profile {
         let tool = pending.preview.tool;
@@ -438,6 +483,17 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
         return Err(code);
     }
     clear_pending_recovery(&mut state, &pending.target_id, pending.preview.tool);
+    if let Ok(rec_journal) = super::recovery::RecoveryJournal::open_default() {
+        let rec_platform =
+            super::recovery::platform_kind_from_target(state.summary.target_platform);
+        let rec_resource_id = format!("ai-config:{}", pending.preview.tool.as_str());
+        let _ = rec_journal.mark_restored(
+            &pending.target_id,
+            rec_platform,
+            &rec_resource_id,
+            super::recovery_now_secs(),
+        );
+    }
     if state.summary.target.as_ref().map(|target| &target.id) == Some(&pending.target_id) {
         cancel_tool_profile_sync(&mut state, pending.preview.tool);
         if !state.disabled_tools.contains(&pending.preview.tool) {

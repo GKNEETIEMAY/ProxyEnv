@@ -81,6 +81,17 @@ impl ResourceAdapter for MockSystemState {
             authorization_active: self.auth_active,
             in_use_by_others: *self.in_use.get(&record.resource_id).unwrap_or(&false),
             current_value: self.values.get(&record.resource_id).cloned().flatten(),
+            observation_status: if self.reachable {
+                super::model::ObservationStatus::LiveVerified
+            } else {
+                super::model::ObservationStatus::Offline
+            },
+            read_reason: if self.reachable {
+                None
+            } else {
+                Some(super::model::ReadReason::Offline)
+            },
+            observed_at: Some(1000),
         }
     }
 
@@ -1210,4 +1221,250 @@ fn df_t31_and_t35_stale_digest_concurrent_guard_and_secret_redaction() {
     .unwrap_err();
     assert_eq!(mac_err, "platformReserved");
     let _ = AtomicBool::new(false);
+}
+
+#[test]
+fn dfa_f01_to_f10_real_write_identity_diff_plan_cas_and_fallible_cutoff() {
+    use super::{
+        model::{
+            CompareState, DiffValue, ExecutionOutcome, ObservationStatus, ReadReason, RecoveryRisk,
+            StartupDisplayType,
+        },
+        LiveRecoveryAdapter,
+    };
+
+    let tmp = TempRecoveryDir::new("dfa-closure");
+    let journal = RecoveryJournal::open_at(tmp.journal_root());
+
+    // F01 + F08: Real transactional write path (`install_managed_authorized_key_transactional`)
+    // executes record_intent -> append -> readback -> mark_applied and never leaks raw key in DTO.
+    #[cfg(windows)]
+    {
+        let auth_keys = tmp.0.join("authorized_keys");
+        let existing_key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingUserKey0000000001 owner@host\n";
+        fs::write(&auth_keys, existing_key).unwrap();
+        let (written, checksum, added) = crate::features::remote_bridge::target_os::windows_bridge::handshake::install_managed_authorized_key_transactional(
+            &journal,
+            "dev-dfa",
+            "SHA256:host-alpha",
+            "alice",
+            "sess-1",
+            1,
+            &auth_keys,
+            false,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanManagedKey0000002",
+            "routespan-managed-dfa1",
+            2000,
+        )
+        .expect("transactional authorized_keys install");
+        assert!(added);
+        let profile = journal
+            .load_profile("dev-dfa", TargetPlatformKind::Windows, 2001)
+            .unwrap();
+        let summary = profile.to_summary();
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        assert!(!summary_json.contains("AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanManagedKey0000002"));
+        assert!(!summary_json.contains("records"));
+        assert_eq!(summary.active_count, 1);
+
+        // Revoke transactionally marks Restored and preserves pre-existing owner key!
+        assert!(crate::features::remote_bridge::target_os::windows_bridge::handshake::revoke_managed_authorized_key_transactional(
+            &journal,
+            "dev-dfa",
+            "alice",
+            &auth_keys,
+            &written,
+            &checksum,
+            2002,
+        )
+        .unwrap());
+        assert_eq!(fs::read_to_string(&auth_keys).unwrap(), existing_key);
+    }
+
+    // F03 + F04: Earliest baseline preserved across retained sessions with distinct session_before;
+    // changing host key or account on reused IP NEVER inherits prior baseline!
+    journal
+        .record_intent(
+            "dev-reuse",
+            "SHA256:host-A",
+            "alice",
+            TargetPlatformKind::Windows,
+            "s1",
+            1,
+            "res-sshd-startup",
+            ManagedResourceKind::SshdStartupType,
+            "sshd:StartupType",
+            OriginalValue::Known("Manual".into()),
+            "Automatic",
+            ResourceOwnership::ManagedBySession,
+            Vec::new(),
+            true,
+            UndoAction::RestoreValue,
+            Some("sshd".into()),
+            None,
+            2100,
+        )
+        .unwrap();
+    journal
+        .mark_applied(
+            "dev-reuse",
+            TargetPlatformKind::Windows,
+            "res-sshd-startup",
+            "Automatic",
+            2101,
+        )
+        .unwrap();
+    // Same host/account reconnect after retain -> earliest baseline stays "Manual", session_before = "Automatic".
+    let same_id_rec = journal
+        .record_intent(
+            "dev-reuse",
+            "SHA256:host-A",
+            "alice",
+            TargetPlatformKind::Windows,
+            "s2",
+            2,
+            "res-sshd-startup",
+            ManagedResourceKind::SshdStartupType,
+            "sshd:StartupType",
+            OriginalValue::Known("Automatic".into()),
+            "Automatic",
+            ResourceOwnership::ManagedBySession,
+            Vec::new(),
+            true,
+            UndoAction::RestoreValue,
+            Some("sshd".into()),
+            None,
+            2102,
+        )
+        .unwrap();
+    assert_eq!(
+        same_id_rec.original_value,
+        OriginalValue::Known("Manual".into())
+    );
+    assert_eq!(
+        same_id_rec.session_before_value,
+        Some(OriginalValue::Known("Automatic".into()))
+    );
+
+    // Different host key on same device_id/IP -> MUST NOT inherit "Manual" baseline!
+    let diff_host_rec = journal
+        .record_intent(
+            "dev-reuse",
+            "SHA256:host-DIFFERENT",
+            "alice",
+            TargetPlatformKind::Windows,
+            "s3",
+            3,
+            "res-sshd-startup",
+            ManagedResourceKind::SshdStartupType,
+            "sshd:StartupType",
+            OriginalValue::Known("Disabled".into()),
+            "Automatic",
+            ResourceOwnership::ManagedBySession,
+            Vec::new(),
+            true,
+            UndoAction::RestoreValue,
+            Some("sshd".into()),
+            None,
+            2103,
+        )
+        .unwrap();
+    assert_eq!(
+        diff_host_rec.original_value,
+        OriginalValue::Known("Disabled".into())
+    );
+    assert_eq!(diff_host_rec.session_before_value, None);
+
+    // F06 + F09: Live preview detects 3-way external conflict (Manual / Automatic / Disabled)
+    // and produces non-empty plan_id + digest + conditional risks.
+    let mut sys = MockSystemState::new();
+    sys.values
+        .insert("res-sshd-startup".into(), Some("Disabled".into()));
+    let mut profile = journal
+        .load_profile("dev-reuse", TargetPlatformKind::Windows, 2104)
+        .unwrap();
+    // Restore original=Manual, written=Automatic to test classic 3-way conflict (Manual/Automatic/Disabled).
+    profile.records[0].original_value = OriginalValue::Known("Manual".into());
+    profile.records[0].written_value = "Automatic".into();
+    profile.records[0].state = ResourceState::Applied;
+    journal
+        .save_profile_cas(profile.revision, &profile)
+        .unwrap();
+    // Stale revision CAS MUST fail!
+    assert_eq!(
+        journal.save_profile_cas(0, &profile).unwrap_err(),
+        "configConflict"
+    );
+
+    let (preview, _obs) = RestoreEngine::build_live_preview(
+        &profile,
+        3,
+        &ExitRestoreMode::FullRestore,
+        true,
+        2105,
+        &mut sys,
+    );
+    assert!(!preview.plan_id.is_empty());
+    assert!(!preview.change_set_digest.is_empty());
+    let item = &preview.items[0];
+    assert_eq!(item.compare_state, CompareState::ExternalConflict);
+    assert!(!item.auto_restorable);
+    assert_eq!(item.selected_action, PreviewItemAction::ManualOnly);
+    assert_eq!(
+        item.original,
+        DiffValue::StartupType {
+            state: StartupDisplayType::Manual
+        }
+    );
+    assert_eq!(
+        item.written,
+        DiffValue::StartupType {
+            state: StartupDisplayType::Automatic
+        }
+    );
+    assert_eq!(
+        item.current,
+        DiffValue::StartupType {
+            state: StartupDisplayType::Disabled
+        }
+    );
+    // Conflict item is NOT scheduled for restore, so remote access risk is NOT falsely raised.
+    assert!(!preview.risks.contains(&RecoveryRisk::MayInterruptSsh));
+
+    // F07: LiveRecoveryAdapter NEVER spoofs written_value as current_value when unverified!
+    let mut live_adapter = LiveRecoveryAdapter::new(None, false, 2106);
+    let obs_offline = live_adapter.inspect(&profile.records[0]);
+    assert_eq!(obs_offline.observation_status, ObservationStatus::Offline);
+    assert_eq!(obs_offline.read_reason, Some(ReadReason::Offline));
+    assert!(obs_offline.current_value.is_none());
+    assert!(!obs_offline.matches_original(&OriginalValue::Absent));
+
+    // F19: Fallible cutoff error reports honest `data_plane_closed = false, cleanup_incomplete = true`
+    // and skips target mutations.
+    sys.values
+        .insert("res-sshd-startup".into(), Some("Automatic".into()));
+    let record_digest = compute_change_set_digest("dev-reuse", &profile.records);
+    let report = RestoreEngine::execute_fallible(
+        &journal,
+        "dev-reuse",
+        TargetPlatformKind::Windows,
+        3,
+        Some(preview.plan_id),
+        &record_digest,
+        Some(&record_digest),
+        &ExitRestoreMode::FullRestore,
+        2107,
+        || Err("relayCleanupFailed".into()),
+        &mut sys,
+    )
+    .expect("fallible cutoff returns honest incomplete report");
+    assert!(!report.data_plane_closed);
+    assert!(report.cleanup_incomplete);
+    assert!(
+        sys.events.is_empty(),
+        "must not mutate target when cutoff failed"
+    );
+    assert_eq!(report.items[0].outcome, ExecutionOutcome::Pending);
+    assert_eq!(report.items[0].reason.as_deref(), Some("cleanupIncomplete"));
 }

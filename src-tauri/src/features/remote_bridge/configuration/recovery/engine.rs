@@ -1,20 +1,28 @@
-//! Unified transactional restore engine (D-F11 – D-F19).
+//! Unified transactional restore engine (DF-A – DF-F).
 //!
-//! ONE restore engine serves all three exit strategies (`FullRestore`,
-//! `PartialRestore`, `RetainConfiguration`) as well as post-disconnect
-//! recovery of retained or pending resources.
+//! ONE restore engine serves:
+//! - Live disconnect preview & execution (`FullRestore`, `PartialRestore`, `RetainConfiguration`)
+//! - Historical retained-settings preview & execution (same builder + same executor)
+//! - Typed Config Diff (`original`, `session_before`, `written`, `current`, `desired`)
+//! - Fallible data-plane cutoff (never falsely reports `data_plane_closed = true`)
+//! - Authoritative plan binding (`plan_id`, `change_set_digest`, TTL, generation/revision)
 
 use super::{
     journal::RecoveryJournal,
     model::{
-        compute_change_set_digest, validate_retention_dependencies, DeviceRecoveryProfile,
-        ExitRestoreMode, ManagedResourceRecord, OriginalValue, PreviewItemAction,
-        ResourceOwnership, ResourceState, RestoreItemResult, RestorePreview, RestorePreviewItem,
-        RestoreReport, TargetPlatformKind, UndoAction,
+        compute_change_set_digest, compute_plan_digest, diff_value_from_canonical,
+        diff_value_from_original, safe_display_scope, validate_retention_dependencies,
+        CompareState, DeviceRecoveryProfile, DiffValue, ExecutionClass, ExecutionOutcome,
+        ExitRestoreMode, ManagedResourceKind, ManagedResourceRecord, ObservationStatus,
+        OriginalValue, PreviewItemAction, ReadReason, RecoveryRisk, ResourceOwnership,
+        ResourceState, RestoreItemResult, RestorePreview, RestorePreviewItem, RestoreReport,
+        TargetPlatformKind,
     },
 };
 use crate::features::remote_bridge::BridgeResult;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub const PREVIEW_PLAN_TTL_SECS: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedResource {
@@ -23,12 +31,66 @@ pub struct ObservedResource {
     pub authorization_active: bool,
     pub in_use_by_others: bool,
     /// `Some(value)` if resource currently exists with that canonical value,
-    /// `None` if resource is currently absent.
+    /// `None` if resource is currently absent (only valid when `observation_status == LiveVerified`).
     pub current_value: Option<String>,
+    pub observation_status: ObservationStatus,
+    pub read_reason: Option<ReadReason>,
+    pub observed_at: Option<u64>,
 }
 
 impl ObservedResource {
+    pub fn live(
+        privileged: bool,
+        authorization_active: bool,
+        in_use_by_others: bool,
+        current_value: Option<String>,
+        observed_at: u64,
+    ) -> Self {
+        Self {
+            reachable: true,
+            privileged,
+            authorization_active,
+            in_use_by_others,
+            current_value,
+            observation_status: ObservationStatus::LiveVerified,
+            read_reason: None,
+            observed_at: Some(observed_at),
+        }
+    }
+
+    pub fn unverified(
+        reachable: bool,
+        privileged: bool,
+        authorization_active: bool,
+        status: ObservationStatus,
+        reason: ReadReason,
+        observed_at: u64,
+    ) -> Self {
+        Self {
+            reachable,
+            privileged,
+            authorization_active,
+            in_use_by_others: false,
+            current_value: None,
+            observation_status: status,
+            read_reason: Some(reason),
+            observed_at: Some(observed_at),
+        }
+    }
+
+    pub fn is_live_verified(&self) -> bool {
+        self.reachable
+            && matches!(
+                self.observation_status,
+                ObservationStatus::LiveVerified | ObservationStatus::StaleCached
+            )
+            && self.read_reason.is_none()
+    }
+
     pub fn matches_original(&self, original: &OriginalValue) -> bool {
+        if !self.is_live_verified() {
+            return false;
+        }
         match original {
             OriginalValue::Known(expected) => {
                 self.current_value.as_deref() == Some(expected.as_str())
@@ -42,6 +104,16 @@ impl ObservedResource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoReceipt {
     Verified,
+    #[allow(dead_code)]
+    DispatchedUnverified {
+        task_id: String,
+        guidance: String,
+    },
+    #[allow(dead_code)]
+    DeliveryUnknown {
+        reason: String,
+        guidance: String,
+    },
     UnverifiedPending {
         guidance: String,
     },
@@ -62,16 +134,170 @@ pub trait ResourceAdapter {
     fn apply_undo(&mut self, record: &ManagedResourceRecord) -> UndoReceipt;
 }
 
+/// Adapter backed by a short-lived observation snapshot (used when recomputing
+/// mode / checkbox selections in the dialog without re-running slow SSH probes).
+pub struct CachedObservationAdapter {
+    observations: HashMap<String, ObservedResource>,
+    now: u64,
+}
+
+impl CachedObservationAdapter {
+    pub fn new(observations: HashMap<String, ObservedResource>, now: u64) -> Self {
+        Self { observations, now }
+    }
+}
+
+impl ResourceAdapter for CachedObservationAdapter {
+    fn inspect(&mut self, record: &ManagedResourceRecord) -> ObservedResource {
+        if let Some(obs) = self.observations.get(&record.resource_id) {
+            let mut cloned = obs.clone();
+            if cloned.observation_status == ObservationStatus::LiveVerified {
+                cloned.observation_status = ObservationStatus::StaleCached;
+            }
+            cloned
+        } else {
+            ObservedResource::unverified(
+                false,
+                !record.kind.requires_elevated_privilege(),
+                false,
+                ObservationStatus::Offline,
+                ReadReason::Offline,
+                self.now,
+            )
+        }
+    }
+
+    fn apply_undo(&mut self, _record: &ManagedResourceRecord) -> UndoReceipt {
+        UndoReceipt::Failed {
+            reason: "previewAdapterReadOnly".to_owned(),
+        }
+    }
+}
+
+fn new_plan_id() -> String {
+    let mut nonce = [0u8; 16];
+    if getrandom::fill(&mut nonce).is_ok() {
+        format!("plan-{}", hex::encode(nonce))
+    } else {
+        "plan-fallback".to_owned()
+    }
+}
+
+fn classify_execution_class(
+    record: &ManagedResourceRecord,
+    platform: TargetPlatformKind,
+    auto_restorable: bool,
+) -> ExecutionClass {
+    if !auto_restorable {
+        return ExecutionClass::ManualOnly;
+    }
+    match record.kind {
+        ManagedResourceKind::KnownHostsEntry => ExecutionClass::LocalDirect,
+        ManagedResourceKind::OpenSshServerInstall
+        | ManagedResourceKind::SshdServiceState
+        | ManagedResourceKind::SshdStartupType
+        | ManagedResourceKind::FirewallRule
+        | ManagedResourceKind::NetworkProfileCategory => {
+            if platform == TargetPlatformKind::Windows {
+                ExecutionClass::TargetOneShot
+            } else {
+                ExecutionClass::RemoteElevated
+            }
+        }
+        ManagedResourceKind::DedicatedAuthorizedKey
+        | ManagedResourceKind::HelperStaticFiles
+        | ManagedResourceKind::AiToolConfig
+        | ManagedResourceKind::AiToolTemplate
+        | ManagedResourceKind::ProjectedSkill => ExecutionClass::RemoteUser,
+    }
+}
+
+fn compute_item_risks(
+    record: &ManagedResourceRecord,
+    selected_action: PreviewItemAction,
+    observed: &ObservedResource,
+) -> Vec<RecoveryRisk> {
+    if selected_action != PreviewItemAction::Restore {
+        return Vec::new();
+    }
+    let mut risks = BTreeSet::new();
+    if record.kind.can_interrupt_remote_access() {
+        risks.insert(RecoveryRisk::MayInterruptSsh);
+    }
+    if matches!(
+        record.kind,
+        ManagedResourceKind::NetworkProfileCategory | ManagedResourceKind::FirewallRule
+    ) {
+        risks.insert(RecoveryRisk::MayInterruptRemoteDesktop);
+    }
+    if record.kind.requires_elevated_privilege() && !observed.privileged {
+        risks.insert(RecoveryRisk::RequiresAdminPrivilege);
+    }
+    if !observed.reachable {
+        risks.insert(RecoveryRisk::OfflinePending);
+    }
+    risks.into_iter().collect()
+}
+
 pub struct RestoreEngine;
 
 impl RestoreEngine {
-    /// Builds a deterministic preview bound to `(device_id, generation, change_set_digest)`.
+    /// Offline deterministic preview wrapper preserved for unit tests.
+    /// Does NOT fabricate live values — reports `Unknown { Offline }` when
+    /// no live adapter is supplied.
+    #[cfg(test)]
     pub fn build_preview(
         profile: &DeviceRecoveryProfile,
         generation: u64,
         mode: &ExitRestoreMode,
     ) -> RestorePreview {
-        let change_set_digest = compute_change_set_digest(&profile.device_id, &profile.records);
+        struct UnobservedOfflineAdapter(u64);
+        impl ResourceAdapter for UnobservedOfflineAdapter {
+            fn inspect(&mut self, record: &ManagedResourceRecord) -> ObservedResource {
+                ObservedResource::unverified(
+                    false,
+                    !record.kind.requires_elevated_privilege(),
+                    true,
+                    ObservationStatus::Offline,
+                    ReadReason::Offline,
+                    self.0,
+                )
+            }
+            fn apply_undo(&mut self, _record: &ManagedResourceRecord) -> UndoReceipt {
+                UndoReceipt::Failed {
+                    reason: "previewAdapterReadOnly".to_owned(),
+                }
+            }
+        }
+        let mut adapter = UnobservedOfflineAdapter(profile.updated_at);
+        let (mut preview, _) = Self::build_live_preview(
+            profile,
+            generation,
+            mode,
+            false,
+            profile.updated_at,
+            &mut adapter,
+        );
+        // Keep exact record-set digest for legacy unit tests that call `build_preview` -> `execute`.
+        preview.change_set_digest = compute_change_set_digest(&profile.device_id, &profile.records);
+        preview
+    }
+
+    /// Unified authoritative preview builder shared by BOTH live disconnect
+    /// (`disconnect_preview`) AND historical device recovery (`restore_retained_preview`).
+    ///
+    /// Performs live per-item inspection via `adapter` (outside `Store` lock),
+    /// computes typed four-value Config Diff, dependency conflicts, conditional
+    /// risks, cryptographic `plan_id` & full `change_set_digest`, and returns the
+    /// collected observation snapshot for bounded UI recalculation.
+    pub fn build_live_preview<A: ResourceAdapter>(
+        profile: &DeviceRecoveryProfile,
+        generation: u64,
+        mode: &ExitRestoreMode,
+        is_live_session: bool,
+        now: u64,
+        adapter: &mut A,
+    ) -> (RestorePreview, HashMap<String, ObservedResource>) {
         let retain_set: HashSet<String> = match mode {
             ExitRestoreMode::FullRestore => HashSet::new(),
             ExitRestoreMode::PartialRestore {
@@ -104,70 +330,197 @@ impl RestoreEngine {
                 .then_with(|| a.resource_id.cmp(&b.resource_id))
         });
 
-        let items = visible_records
-            .into_iter()
-            .map(|record| {
-                let auto_restorable = record.can_auto_restore();
-                let non_restorable_reason = if record.ownership == ResourceOwnership::ExternalManual
-                {
+        let mut observations = HashMap::with_capacity(visible_records.len());
+        let mut any_reachable = is_live_session;
+        let mut aggregated_risks = BTreeSet::new();
+        let mut items = Vec::with_capacity(visible_records.len());
+
+        for record in visible_records {
+            let observed = adapter.inspect(record);
+            if observed.reachable {
+                any_reachable = true;
+            }
+            observations.insert(record.resource_id.clone(), observed.clone());
+
+            let original_diff = diff_value_from_original(record.kind, &record.original_value);
+            let session_before_diff = record
+                .session_before_value
+                .as_ref()
+                .filter(|sb| *sb != &record.original_value)
+                .map(|sb| diff_value_from_original(record.kind, sb));
+            let written_diff =
+                diff_value_from_canonical(record.kind, Some(record.written_value.as_str()), false);
+
+            let static_eligible = record.can_auto_restore();
+            let (compare_state, current_diff, conflict_reason) = if !static_eligible {
+                let current = if observed.is_live_verified() {
+                    diff_value_from_canonical(record.kind, observed.current_value.as_deref(), false)
+                } else {
+                    DiffValue::Unknown {
+                        reason: observed.read_reason.unwrap_or(ReadReason::Offline),
+                    }
+                };
+                let reason = if record.ownership == ResourceOwnership::ExternalManual {
                     Some("externalManualChange".to_owned())
                 } else if matches!(record.original_value, OriginalValue::Unknown) {
                     Some("unknownOriginalSnapshot".to_owned())
-                } else if record.undo_action == UndoAction::ManualOnly {
+                } else {
                     Some("manualOnlyResource".to_owned())
-                } else {
-                    None
                 };
-                let default_retain = if profile.default_retain_kinds.is_empty() {
-                    record.kind.default_partial_retain()
+                (CompareState::UnmanagedOrUnknown, current, reason)
+            } else if !observed.is_live_verified() {
+                let reason = observed.read_reason.unwrap_or(if !observed.reachable {
+                    ReadReason::Offline
                 } else {
-                    profile.default_retain_kinds.contains(&record.kind)
+                    ReadReason::ReadFailed
+                });
+                let code = match reason {
+                    ReadReason::Offline => Some("targetUnreachable".to_owned()),
+                    ReadReason::PermissionDenied => Some("privilegeRequired".to_owned()),
+                    ReadReason::Unsupported => Some("targetUnsupported".to_owned()),
+                    ReadReason::ReadFailed
+                    | ReadReason::MissingBaseline
+                    | ReadReason::CorruptState => Some("readVerificationFailed".to_owned()),
                 };
-                let selected_action = if !auto_restorable {
-                    PreviewItemAction::ManualOnly
-                } else if retain_set.contains(&record.resource_id) && record.retainable {
-                    PreviewItemAction::Retain
-                } else {
-                    PreviewItemAction::Restore
-                };
-                RestorePreviewItem {
-                    resource_id: record.resource_id.clone(),
-                    kind: record.kind,
-                    scope: record.scope.clone(),
-                    ownership: record.ownership,
-                    privilege: record.privilege,
-                    state: record.state,
-                    auto_restorable,
-                    retainable: record.retainable && auto_restorable,
-                    default_retain: default_retain && record.retainable && auto_restorable,
-                    selected_action,
-                    non_restorable_reason,
-                    dependencies: record.dependencies.clone(),
-                    manual_guidance: record.manual_guidance.clone(),
+                (
+                    CompareState::Unverified,
+                    DiffValue::Unknown { reason },
+                    code,
+                )
+            } else if observed.in_use_by_others {
+                let current =
+                    diff_value_from_canonical(record.kind, observed.current_value.as_deref(), true);
+                (
+                    CompareState::ExternalConflict,
+                    current,
+                    Some("inUseByOtherSession".to_owned()),
+                )
+            } else if observed.matches_original(&record.original_value) {
+                (CompareState::AlreadyRestored, original_diff.clone(), None)
+            } else if observed.current_value.as_deref() == Some(record.written_value.as_str()) {
+                (CompareState::MatchesWritten, written_diff.clone(), None)
+            } else {
+                let current =
+                    diff_value_from_canonical(record.kind, observed.current_value.as_deref(), true);
+                (
+                    CompareState::ExternalConflict,
+                    current,
+                    Some("externalModification".to_owned()),
+                )
+            };
+
+            let auto_restorable = static_eligible
+                && !matches!(
+                    compare_state,
+                    CompareState::ExternalConflict | CompareState::UnmanagedOrUnknown
+                );
+
+            let default_retain = if profile.default_retain_kinds.is_empty() {
+                record.kind.default_partial_retain()
+            } else {
+                profile.default_retain_kinds.contains(&record.kind)
+            };
+
+            let selected_action = if !auto_restorable {
+                PreviewItemAction::ManualOnly
+            } else if retain_set.contains(&record.resource_id) && record.retainable {
+                PreviewItemAction::Retain
+            } else {
+                PreviewItemAction::Restore
+            };
+
+            let desired_diff = match (compare_state, selected_action) {
+                (CompareState::AlreadyRestored, _) => original_diff.clone(),
+                (CompareState::ExternalConflict, _) => current_diff.clone(),
+                (CompareState::UnmanagedOrUnknown, _) => current_diff.clone(),
+                (_, PreviewItemAction::Retain) => {
+                    if observed.is_live_verified() {
+                        current_diff.clone()
+                    } else {
+                        written_diff.clone()
+                    }
                 }
-            })
-            .collect();
+                (_, PreviewItemAction::Restore) => original_diff.clone(),
+                (_, PreviewItemAction::ManualOnly) => current_diff.clone(),
+            };
+
+            let execution_class =
+                classify_execution_class(record, profile.platform, auto_restorable);
+            let item_risks = compute_item_risks(record, selected_action, &observed);
+            for risk in &item_risks {
+                aggregated_risks.insert(*risk);
+            }
+
+            let unmodified_preexisting = record.ownership == ResourceOwnership::ExternalManual
+                && matches!(compare_state, CompareState::AlreadyRestored);
+
+            items.push(RestorePreviewItem {
+                resource_id: record.resource_id.clone(),
+                kind: record.kind,
+                scope: safe_display_scope(record.kind, &record.scope),
+                ownership: record.ownership,
+                privilege: record.privilege,
+                state: record.state,
+                auto_restorable,
+                retainable: record.retainable && auto_restorable,
+                default_retain: default_retain && record.retainable && auto_restorable,
+                selected_action,
+                non_restorable_reason: conflict_reason,
+                dependencies: record.dependencies.clone(),
+                manual_guidance: record.manual_guidance.clone(),
+                original: original_diff,
+                session_before: session_before_diff,
+                written: written_diff,
+                current: current_diff,
+                desired: desired_diff,
+                observed_at: observed.observed_at.or(Some(now)),
+                observation_status: observed.observation_status,
+                compare_state,
+                execution_class,
+                risks: item_risks,
+                unmodified_preexisting,
+            });
+        }
+
+        let risks: Vec<RecoveryRisk> = aggregated_risks.into_iter().collect();
+        let change_set_digest = compute_plan_digest(
+            &profile.device_id,
+            profile.platform,
+            generation,
+            profile.revision,
+            mode,
+            &profile.records,
+            &items,
+            &risks,
+        );
 
         let can_execute =
             conflicts.is_empty() && profile.platform != TargetPlatformKind::MacOsReserved;
 
-        RestorePreview {
+        let preview = RestorePreview {
+            plan_id: new_plan_id(),
             device_id: profile.device_id.clone(),
             platform: profile.platform,
             generation,
+            journal_revision: profile.revision,
             change_set_digest,
             mode: mode.kind(),
+            observed_at: now,
+            expires_at: now.saturating_add(PREVIEW_PLAN_TTL_SECS),
+            is_live_session,
+            target_reachable: any_reachable,
             data_plane_cutoff_always: true,
             items,
             conflicts,
+            risks,
             can_execute,
-        }
+        };
+
+        (preview, observations)
     }
 
-    /// Executes an exit or post-disconnect recovery transaction across any of
-    /// the three modes with strict preview-digest validation, mandatory
-    /// data-plane cutoff first, inverse dependency ordering, CAS checks,
-    /// crash-idempotent reconciliation, and mid-restore revocation stops.
+    /// Backwards-compatible wrapper for existing unit tests with infallible cutoff.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn execute<F, A>(
         journal: &RecoveryJournal,
@@ -184,12 +537,63 @@ impl RestoreEngine {
         F: FnMut(),
         A: ResourceAdapter,
     {
+        Self::execute_fallible(
+            journal,
+            device_id,
+            platform,
+            generation,
+            None,
+            expected_digest,
+            None,
+            mode,
+            now,
+            || {
+                cutoff_data_plane();
+                Ok(())
+            },
+            adapter,
+        )
+    }
+
+    /// Executes an exit or post-disconnect recovery transaction across any of
+    /// the three modes with:
+    /// - Strict preview plan & digest validation (accepts either plan-bound digest
+    ///   validated via `verified_plan_digest` OR record-set digest).
+    /// - Fallible data-plane cutoff FIRST: if cutoff fails, reports honest
+    ///   `data_plane_closed = false`, `cleanup_incomplete = true`, and refuses
+    ///   destructive target-side mutations that could sever cleanup paths (F19).
+    /// - Live per-item re-inspection, CAS conflict protection, multi-user
+    ///   occupancy protection, crash-idempotent reconciliation, and mid-restore
+    ///   revocation halt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_fallible<F, A>(
+        journal: &RecoveryJournal,
+        device_id: &str,
+        platform: TargetPlatformKind,
+        generation: u64,
+        plan_id: Option<String>,
+        expected_digest: &str,
+        verified_plan_record_digest: Option<&str>,
+        mode: &ExitRestoreMode,
+        now: u64,
+        mut cutoff_data_plane: F,
+        adapter: &mut A,
+    ) -> BridgeResult<RestoreReport>
+    where
+        F: FnMut() -> BridgeResult<()>,
+        A: ResourceAdapter,
+    {
         if platform == TargetPlatformKind::MacOsReserved {
             return Err("platformReserved".into());
         }
         let mut profile = journal.load_profile(device_id, platform, now)?;
-        let actual_digest = compute_change_set_digest(device_id, &profile.records);
-        if actual_digest != expected_digest {
+        let actual_record_digest = compute_change_set_digest(device_id, &profile.records);
+        let digest_ok = if let Some(plan_record_digest) = verified_plan_record_digest {
+            plan_record_digest == actual_record_digest
+        } else {
+            actual_record_digest == expected_digest
+        };
+        if !digest_ok {
             return Err("restorePreviewStale".into());
         }
 
@@ -213,10 +617,13 @@ impl RestoreEngine {
             }
         }
 
-        // Phase 0 (D-F11 / T21 / T30): ALWAYS shut down active tunnels, tokens,
-        // relays, managed processes, and ephemeral credentials FIRST in all
-        // three modes before touching any configuration state.
-        cutoff_data_plane();
+        // Phase 0 (F17 / F19 / T30): ALWAYS shut down active data-plane tunnels,
+        // relays, tokens, and managed processes FIRST in all three modes.
+        // If cutoff fails, report honest `CleanupIncomplete` and DO NOT run
+        // target system mutations that could break recovery paths!
+        let cutoff_result = cutoff_data_plane();
+        let data_plane_closed = cutoff_result.is_ok();
+        let cleanup_incomplete = cutoff_result.is_err();
 
         // Determine deterministic inverse-dependency execution order (T30).
         let mut execution_indices: Vec<usize> = profile
@@ -240,8 +647,57 @@ impl RestoreEngine {
 
         for idx in execution_indices {
             let record_snapshot = profile.records[idx].clone();
+            let safe_scope = safe_display_scope(record_snapshot.kind, &record_snapshot.scope);
+            let original_diff =
+                diff_value_from_original(record_snapshot.kind, &record_snapshot.original_value);
+            let written_diff = diff_value_from_canonical(
+                record_snapshot.kind,
+                Some(record_snapshot.written_value.as_str()),
+                false,
+            );
 
-            // T22 & T26: Unknown original snapshot or external manual change is NEVER guessed or overwritten.
+            // F19: If local data-plane cutoff failed, do not execute destructive
+            // system/remote mutations — mark active items Pending with `cleanupIncomplete`.
+            if cleanup_incomplete {
+                let can_auto = record_snapshot.can_auto_restore();
+                let desired = if retain_set.contains(&record_snapshot.resource_id)
+                    && record_snapshot.retainable
+                {
+                    written_diff.clone()
+                } else {
+                    original_diff.clone()
+                };
+                if can_auto {
+                    profile.records[idx].state = ResourceState::Pending;
+                    profile.records[idx].updated_at = now;
+                }
+                results.push(RestoreItemResult {
+                    resource_id: record_snapshot.resource_id,
+                    kind: record_snapshot.kind,
+                    scope: safe_scope,
+                    final_state: if can_auto {
+                        ResourceState::Pending
+                    } else {
+                        ResourceState::ManualOnly
+                    },
+                    outcome: if can_auto {
+                        ExecutionOutcome::Pending
+                    } else {
+                        ExecutionOutcome::ManualRequired
+                    },
+                    verified: false,
+                    original: original_diff,
+                    current: DiffValue::Unknown {
+                        reason: ReadReason::ReadFailed,
+                    },
+                    desired,
+                    reason: Some("cleanupIncomplete".to_owned()),
+                    manual_guidance: record_snapshot.manual_guidance,
+                });
+                continue;
+            }
+
+            // T22 & T26 / F05: Unknown original snapshot or external manual change is NEVER guessed or overwritten.
             if !record_snapshot.can_auto_restore() {
                 let reason = if record_snapshot.ownership == ResourceOwnership::ExternalManual {
                     "externalManualChange"
@@ -255,8 +711,17 @@ impl RestoreEngine {
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::ManualOnly,
+                    outcome: ExecutionOutcome::ManualRequired,
+                    verified: false,
+                    original: original_diff,
+                    current: DiffValue::Unknown {
+                        reason: ReadReason::MissingBaseline,
+                    },
+                    desired: DiffValue::Unknown {
+                        reason: ReadReason::MissingBaseline,
+                    },
                     reason: Some(reason.to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
@@ -270,8 +735,13 @@ impl RestoreEngine {
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Retained,
+                    outcome: ExecutionOutcome::Retained,
+                    verified: false,
+                    original: original_diff,
+                    current: written_diff.clone(),
+                    desired: written_diff,
                     reason: Some("retainedByUserChoice".to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
@@ -285,20 +755,28 @@ impl RestoreEngine {
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Pending,
+                    outcome: ExecutionOutcome::Pending,
+                    verified: false,
+                    original: original_diff.clone(),
+                    current: DiffValue::Unknown {
+                        reason: ReadReason::PermissionDenied,
+                    },
+                    desired: original_diff,
                     reason: Some("authorizationRevoked".to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
                 continue;
             }
 
-            // Persist `Restoring` intent atomically BEFORE invoking the adapter (crash durability — T28).
+            // Persist `Restoring` intent atomically with revision CAS BEFORE invoking the adapter (T28 / F02).
+            let prev_rev = profile.revision;
             profile.records[idx].state = ResourceState::Restoring;
             profile.records[idx].updated_at = now;
             profile.revision = profile.revision.saturating_add(1);
             profile.updated_at = now;
-            journal.save_profile(&profile)?;
+            journal.save_profile_cas(prev_rev, &profile)?;
 
             let observed = adapter.inspect(&profile.records[idx]);
 
@@ -310,23 +788,37 @@ impl RestoreEngine {
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Pending,
+                    outcome: ExecutionOutcome::Pending,
+                    verified: false,
+                    original: original_diff.clone(),
+                    current: DiffValue::Unknown {
+                        reason: ReadReason::PermissionDenied,
+                    },
+                    desired: original_diff,
                     reason: Some("authorizationRevoked".to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
                 continue;
             }
 
-            // 2. Unreachable / offline or insufficient privilege -> honest Pending with manual steps (T29)
+            // 2. Unreachable / offline or read failure -> honest Pending (F07: never falsely claim AlreadyRestored!)
             if !observed.reachable {
                 profile.records[idx].state = ResourceState::Pending;
                 profile.records[idx].updated_at = now;
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Pending,
+                    outcome: ExecutionOutcome::Pending,
+                    verified: false,
+                    original: original_diff.clone(),
+                    current: DiffValue::Unknown {
+                        reason: ReadReason::Offline,
+                    },
+                    desired: original_diff,
                     reason: Some("targetUnreachable".to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
@@ -338,62 +830,113 @@ impl RestoreEngine {
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Pending,
+                    outcome: ExecutionOutcome::ManualRequired,
+                    verified: false,
+                    original: original_diff.clone(),
+                    current: DiffValue::Unknown {
+                        reason: ReadReason::PermissionDenied,
+                    },
+                    desired: original_diff,
                     reason: Some("privilegeRequired".to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
                 continue;
             }
+            if !observed.is_live_verified() {
+                let reason = observed.read_reason.unwrap_or(ReadReason::ReadFailed);
+                profile.records[idx].state = ResourceState::Pending;
+                profile.records[idx].updated_at = now;
+                results.push(RestoreItemResult {
+                    resource_id: record_snapshot.resource_id,
+                    kind: record_snapshot.kind,
+                    scope: safe_scope,
+                    final_state: ResourceState::Pending,
+                    outcome: ExecutionOutcome::Pending,
+                    verified: false,
+                    original: original_diff.clone(),
+                    current: DiffValue::Unknown { reason },
+                    desired: original_diff,
+                    reason: Some("readVerificationFailed".to_owned()),
+                    manual_guidance: record_snapshot.manual_guidance,
+                });
+                continue;
+            }
 
-            // 3. Multi-user / external session occupancy protection (T23)
+            // 3. Multi-user / external session occupancy protection (T23 / F20)
             if observed.in_use_by_others {
+                let current_diff = diff_value_from_canonical(
+                    record_snapshot.kind,
+                    observed.current_value.as_deref(),
+                    true,
+                );
                 profile.records[idx].state = ResourceState::Conflict;
                 profile.records[idx].updated_at = now;
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Conflict,
+                    outcome: ExecutionOutcome::ConflictSkipped,
+                    verified: true,
+                    original: original_diff.clone(),
+                    current: current_diff.clone(),
+                    desired: current_diff,
                     reason: Some("inUseByOtherSession".to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
                 continue;
             }
 
-            // 4. Crash reconciliation / idempotency (T28): if actual value already matches
-            // original pre-session baseline (e.g. crashed before write or crashed after undo),
-            // mark Restored cleanly without performing a redundant write.
+            // 4. Crash reconciliation / idempotency (T28 / F07): ONLY when live-verified
+            // current value already matches original pre-session baseline, mark Restored
+            // without performing a redundant write.
             if observed.matches_original(&record_snapshot.original_value) {
                 profile.records[idx].state = ResourceState::Restored;
                 profile.records[idx].updated_at = now;
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Restored,
+                    outcome: ExecutionOutcome::AlreadyRestored,
+                    verified: true,
+                    original: original_diff.clone(),
+                    current: original_diff.clone(),
+                    desired: original_diff,
                     reason: Some("alreadyAtOriginalBaseline".to_owned()),
                     manual_guidance: None,
                 });
                 continue;
             }
 
-            // 5. CAS guard (T23): current value MUST still match our recorded written value!
+            // 5. CAS guard (T23 / F06): current value MUST still match our recorded written value!
             if observed.current_value.as_deref() != Some(record_snapshot.written_value.as_str()) {
+                let current_diff = diff_value_from_canonical(
+                    record_snapshot.kind,
+                    observed.current_value.as_deref(),
+                    true,
+                );
                 profile.records[idx].state = ResourceState::Conflict;
                 profile.records[idx].updated_at = now;
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
-                    scope: record_snapshot.scope,
+                    scope: safe_scope,
                     final_state: ResourceState::Conflict,
+                    outcome: ExecutionOutcome::ConflictSkipped,
+                    verified: true,
+                    original: original_diff,
+                    current: current_diff.clone(),
+                    desired: current_diff,
                     reason: Some("externalModification".to_owned()),
                     manual_guidance: record_snapshot.manual_guidance,
                 });
                 continue;
             }
 
-            // 6. Execute rollback and require verified receipt before marking Restored (T30).
+            // 6. Execute rollback and require verified receipt before marking Restored (T30 / F22).
             match adapter.apply_undo(&profile.records[idx]) {
                 UndoReceipt::Verified => {
                     profile.records[idx].state = ResourceState::Restored;
@@ -401,10 +944,55 @@ impl RestoreEngine {
                     results.push(RestoreItemResult {
                         resource_id: record_snapshot.resource_id,
                         kind: record_snapshot.kind,
-                        scope: record_snapshot.scope,
+                        scope: safe_scope,
                         final_state: ResourceState::Restored,
+                        outcome: ExecutionOutcome::VerifiedRestored,
+                        verified: true,
+                        original: original_diff.clone(),
+                        current: original_diff.clone(),
+                        desired: original_diff,
                         reason: None,
                         manual_guidance: None,
+                    });
+                }
+                UndoReceipt::DispatchedUnverified { task_id, guidance } => {
+                    profile.records[idx].state = ResourceState::Pending;
+                    profile.records[idx].manual_guidance = Some(guidance.clone());
+                    profile.records[idx].updated_at = now;
+                    results.push(RestoreItemResult {
+                        resource_id: record_snapshot.resource_id,
+                        kind: record_snapshot.kind,
+                        scope: safe_scope,
+                        final_state: ResourceState::Pending,
+                        outcome: ExecutionOutcome::DispatchedUnverified,
+                        verified: false,
+                        original: original_diff.clone(),
+                        current: DiffValue::Unknown {
+                            reason: ReadReason::Offline,
+                        },
+                        desired: original_diff,
+                        reason: Some(format!("dispatchedTask:{task_id}")),
+                        manual_guidance: Some(guidance),
+                    });
+                }
+                UndoReceipt::DeliveryUnknown { reason, guidance } => {
+                    profile.records[idx].state = ResourceState::Pending;
+                    profile.records[idx].manual_guidance = Some(guidance.clone());
+                    profile.records[idx].updated_at = now;
+                    results.push(RestoreItemResult {
+                        resource_id: record_snapshot.resource_id,
+                        kind: record_snapshot.kind,
+                        scope: safe_scope,
+                        final_state: ResourceState::Pending,
+                        outcome: ExecutionOutcome::DeliveryUnknown,
+                        verified: false,
+                        original: original_diff.clone(),
+                        current: DiffValue::Unknown {
+                            reason: ReadReason::Offline,
+                        },
+                        desired: original_diff,
+                        reason: Some(reason),
+                        manual_guidance: Some(guidance),
                     });
                 }
                 UndoReceipt::UnverifiedPending { guidance } => {
@@ -414,8 +1002,15 @@ impl RestoreEngine {
                     results.push(RestoreItemResult {
                         resource_id: record_snapshot.resource_id,
                         kind: record_snapshot.kind,
-                        scope: record_snapshot.scope,
+                        scope: safe_scope,
                         final_state: ResourceState::Pending,
+                        outcome: ExecutionOutcome::Pending,
+                        verified: false,
+                        original: original_diff.clone(),
+                        current: DiffValue::Unknown {
+                            reason: ReadReason::ReadFailed,
+                        },
+                        desired: original_diff,
                         reason: Some("receiptUnverified".to_owned()),
                         manual_guidance: Some(guidance),
                     });
@@ -427,8 +1022,15 @@ impl RestoreEngine {
                     results.push(RestoreItemResult {
                         resource_id: record_snapshot.resource_id,
                         kind: record_snapshot.kind,
-                        scope: record_snapshot.scope,
+                        scope: safe_scope,
                         final_state: ResourceState::Pending,
+                        outcome: ExecutionOutcome::Pending,
+                        verified: false,
+                        original: original_diff.clone(),
+                        current: DiffValue::Unknown {
+                            reason: ReadReason::PermissionDenied,
+                        },
+                        desired: original_diff,
                         reason: Some("authorizationRevoked".to_owned()),
                         manual_guidance: record_snapshot.manual_guidance,
                     });
@@ -439,8 +1041,13 @@ impl RestoreEngine {
                     results.push(RestoreItemResult {
                         resource_id: record_snapshot.resource_id,
                         kind: record_snapshot.kind,
-                        scope: record_snapshot.scope,
+                        scope: safe_scope,
                         final_state: ResourceState::Conflict,
+                        outcome: ExecutionOutcome::ConflictSkipped,
+                        verified: false,
+                        original: original_diff,
+                        current: written_diff.clone(),
+                        desired: written_diff,
                         reason: Some(reason),
                         manual_guidance: record_snapshot.manual_guidance,
                     });
@@ -451,8 +1058,15 @@ impl RestoreEngine {
                     results.push(RestoreItemResult {
                         resource_id: record_snapshot.resource_id,
                         kind: record_snapshot.kind,
-                        scope: record_snapshot.scope,
+                        scope: safe_scope,
                         final_state: ResourceState::Failed,
+                        outcome: ExecutionOutcome::Failed,
+                        verified: false,
+                        original: original_diff.clone(),
+                        current: DiffValue::Unknown {
+                            reason: ReadReason::ReadFailed,
+                        },
+                        desired: original_diff,
                         reason: Some(reason),
                         manual_guidance: record_snapshot.manual_guidance,
                     });
@@ -460,16 +1074,52 @@ impl RestoreEngine {
             }
         }
 
+        let final_prev_rev = profile.revision;
         profile.revision = profile.revision.saturating_add(1);
         profile.updated_at = now;
-        journal.save_profile(&profile)?;
+        journal.save_profile_cas(final_prev_rev, &profile)?;
+
+        let mut verified_count = 0u32;
+        let mut dispatched_unverified_count = 0u32;
+        let mut delivery_unknown_count = 0u32;
+        let mut retained_count = 0u32;
+        let mut attention_count = 0u32;
+        for item in &results {
+            match item.outcome {
+                ExecutionOutcome::VerifiedRestored | ExecutionOutcome::AlreadyRestored => {
+                    verified_count = verified_count.saturating_add(1);
+                }
+                ExecutionOutcome::DispatchedUnverified => {
+                    dispatched_unverified_count = dispatched_unverified_count.saturating_add(1);
+                }
+                ExecutionOutcome::DeliveryUnknown => {
+                    delivery_unknown_count = delivery_unknown_count.saturating_add(1);
+                }
+                ExecutionOutcome::Retained => {
+                    retained_count = retained_count.saturating_add(1);
+                }
+                ExecutionOutcome::ManualRequired
+                | ExecutionOutcome::Pending
+                | ExecutionOutcome::ConflictSkipped
+                | ExecutionOutcome::Failed => {
+                    attention_count = attention_count.saturating_add(1);
+                }
+            }
+        }
 
         Ok(RestoreReport {
+            plan_id,
             device_id: device_id.to_owned(),
             generation,
             mode: mode.kind(),
-            data_plane_closed: true,
+            data_plane_closed,
+            cleanup_incomplete,
             halted_by_revocation,
+            verified_count,
+            dispatched_unverified_count,
+            delivery_unknown_count,
+            retained_count,
+            attention_count,
             items: results,
         })
     }

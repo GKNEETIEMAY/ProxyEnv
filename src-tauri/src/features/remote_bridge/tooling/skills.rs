@@ -665,6 +665,49 @@ fn enable_on_target(id: String, target: &str, fingerprint: &str) -> BridgeResult
         .lock()
         .map_err(|_| "stateUnavailable")?
         .select_target(fingerprint);
+    // DF-A (R03 / F01 / F02): Record pre-write snapshot & intent BEFORE projecting remote skill files.
+    let rec_now = super::recovery_now_secs();
+    let (rec_platform, rec_account, rec_gen) = super::lock()
+        .map(|s| {
+            (
+                super::recovery::platform_kind_from_target(s.summary.target_platform),
+                s.summary
+                    .target
+                    .as_ref()
+                    .and_then(|t| t.user.clone())
+                    .unwrap_or_default(),
+                s.connection_generation,
+            )
+        })
+        .unwrap_or((
+            super::recovery::TargetPlatformKind::Unknown,
+            String::new(),
+            0,
+        ));
+    let rec_resource_id = format!("skill:{}", skill.view.id);
+    let rec_scope = format!("{}:{}", skill.view.tool.as_str(), skill.view.name);
+    let rec_written = format!("projected:{}:{}", skill.view.file_count, skill.view.hash);
+    let rec_journal = super::recovery::RecoveryJournal::open_default()?;
+    rec_journal.record_intent(
+        target,
+        fingerprint,
+        &rec_account,
+        rec_platform,
+        &format!("skill-enable-{rec_gen}"),
+        rec_gen,
+        &rec_resource_id,
+        super::recovery::ManagedResourceKind::ProjectedSkill,
+        &rec_scope,
+        super::recovery::OriginalValue::Absent,
+        &rec_written,
+        super::recovery::ResourceOwnership::ManagedBySession,
+        Vec::new(),
+        true,
+        super::recovery::UndoAction::RemoveCreated,
+        Some(skill.view.tool.as_str().to_owned()),
+        None,
+        rec_now,
+    )?;
     project(&binding, &skill)?;
     let mut store = load_store()?;
     if !store.enabled.contains(&id) {
@@ -686,6 +729,13 @@ fn enable_on_target(id: String, target: &str, fingerprint: &str) -> BridgeResult
         &id,
         metadata_stamp(&skill).ok(),
         SkillProjectionState::Synced,
+    );
+    let _ = rec_journal.mark_applied(
+        target,
+        rec_platform,
+        &rec_resource_id,
+        &rec_written,
+        super::recovery_now_secs(),
     );
     let mut view = skill.view;
     view.enabled = true;
@@ -728,6 +778,17 @@ fn remove_projection(
     }
     persist_store(&store)?;
     forget_stamp(fingerprint, &id, SkillProjectionState::NotSynced);
+    if let Ok(rec_journal) = super::recovery::RecoveryJournal::open_default() {
+        let rec_platform = super::lock()
+            .map(|s| super::recovery::platform_kind_from_target(s.summary.target_platform))
+            .unwrap_or(super::recovery::TargetPlatformKind::Unknown);
+        let _ = rec_journal.mark_restored(
+            target,
+            rec_platform,
+            &format!("skill:{id}"),
+            super::recovery_now_secs(),
+        );
+    }
     let mut view = local.map(|skill| skill.view).unwrap_or(SkillView {
         id: projection.id,
         tool: projection.tool,

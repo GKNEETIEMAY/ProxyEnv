@@ -511,6 +511,17 @@ pub async fn remote_bridge_disconnect_preview(
     .await
 }
 #[tauri::command]
+pub async fn remote_bridge_restore_retained_preview(
+    device_id: String,
+    platform: Option<bridge::recovery::TargetPlatformKind>,
+    mode: bridge::recovery::ExitRestoreMode,
+) -> CommandResult<bridge::recovery::RestorePreview> {
+    run("stateRead", Some("recovery"), move || {
+        bridge::restore_retained_preview(device_id, platform, mode)
+    })
+    .await
+}
+#[tauri::command]
 pub async fn remote_bridge_disconnect_with_mode(
     request: bridge::recovery::DisconnectWithModeRequest,
 ) -> CommandResult<bridge::recovery::DisconnectWithModeResult> {
@@ -523,7 +534,7 @@ pub async fn remote_bridge_disconnect_with_mode(
 pub async fn remote_bridge_device_recovery_profile(
     device_id: String,
     platform: Option<bridge::recovery::TargetPlatformKind>,
-) -> CommandResult<bridge::recovery::DeviceRecoveryProfile> {
+) -> CommandResult<bridge::recovery::DeviceRecoverySummary> {
     run("stateRead", Some("recovery"), move || {
         bridge::device_recovery_profile(device_id, platform)
     })
@@ -535,7 +546,7 @@ pub async fn remote_bridge_save_restore_preference(
     platform: Option<bridge::recovery::TargetPlatformKind>,
     default_mode: bridge::recovery::ExitRestoreModeKind,
     default_retain_kinds: Vec<bridge::recovery::ManagedResourceKind>,
-) -> CommandResult<bridge::recovery::DeviceRecoveryProfile> {
+) -> CommandResult<bridge::recovery::DeviceRecoverySummary> {
     run("recoveryPreference", Some("recovery"), move || {
         bridge::save_restore_preference(device_id, platform, default_mode, default_retain_kinds)
     })

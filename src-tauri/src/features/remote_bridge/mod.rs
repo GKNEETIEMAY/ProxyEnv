@@ -547,6 +547,7 @@ struct Store {
     profile_sync_ticket: u64,
     connect_started_at: Option<Instant>,
     recovery_in_flight: bool,
+    active_restore_plans: std::collections::HashMap<String, recovery::CachedRestorePlan>,
 }
 
 impl Default for Store {
@@ -599,11 +600,22 @@ impl Default for Store {
             profile_sync_ticket: 0,
             connect_started_at: None,
             recovery_in_flight: false,
+            active_restore_plans: std::collections::HashMap::new(),
         }
     }
 }
 
 impl Store {
+    fn windows_authorization_active(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.windows_session.as_ref().is_none_or(|o| o.is_active())
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
     pub(super) fn has_active_transport(&self) -> bool {
         if self.child.is_some() {
             return true;
@@ -3959,10 +3971,109 @@ fn recovery_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+const OBSERVATION_REUSE_WINDOW_SECS: u64 = 15;
+const MAX_CACHED_RESTORE_PLANS: usize = 8;
+
+fn build_authoritative_preview(
+    device_id: String,
+    requested_platform: recovery::TargetPlatformKind,
+    generation: u64,
+    is_live_session: bool,
+    target_reachable: bool,
+    authorization_active: bool,
+    mode: &recovery::ExitRestoreMode,
+) -> BridgeResult<recovery::RestorePreview> {
+    let now = recovery_now_secs();
+    let journal = recovery::RecoveryJournal::open_default()?;
+    let profile = journal.load_profile(&device_id, requested_platform, now)?;
+    let record_set_digest = recovery::compute_change_set_digest(&device_id, &profile.records);
+
+    // Reuse fresh (< 15s) observation snapshot for the exact same (device, generation,
+    // journal_revision, record_set_digest, is_live_session) when user only toggles mode
+    // or retain checkboxes inside the dialog, avoiding redundant slow SSH reads.
+    let cached_observations = {
+        let state = lock()?;
+        state
+            .active_restore_plans
+            .values()
+            .filter(|plan| {
+                plan.device_id == device_id
+                    && plan.generation == generation
+                    && plan.journal_revision == profile.revision
+                    && plan.record_set_digest == record_set_digest
+                    && plan.is_live_session == is_live_session
+                    && now.saturating_sub(plan.observed_at) <= OBSERVATION_REUSE_WINDOW_SECS
+            })
+            .max_by_key(|plan| plan.observed_at)
+            .map(|plan| plan.observations.clone())
+    };
+
+    let (preview, observations) = if let Some(obs) = cached_observations {
+        let mut cached_adapter = recovery::CachedObservationAdapter::new(obs, now);
+        recovery::RestoreEngine::build_live_preview(
+            &profile,
+            generation,
+            mode,
+            is_live_session,
+            now,
+            &mut cached_adapter,
+        )
+    } else {
+        let mut live_adapter = recovery::LiveRecoveryAdapter::new(None, target_reachable, now)
+            .with_authorization(authorization_active);
+        recovery::RestoreEngine::build_live_preview(
+            &profile,
+            generation,
+            mode,
+            is_live_session,
+            now,
+            &mut live_adapter,
+        )
+    };
+
+    {
+        let mut state = lock()?;
+        state
+            .active_restore_plans
+            .retain(|_, plan| plan.expires_at > now);
+        while state.active_restore_plans.len() >= MAX_CACHED_RESTORE_PLANS {
+            if let Some(oldest_key) = state
+                .active_restore_plans
+                .iter()
+                .min_by_key(|(_, p)| p.observed_at)
+                .map(|(k, _)| k.clone())
+            {
+                state.active_restore_plans.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        state.active_restore_plans.insert(
+            preview.plan_id.clone(),
+            recovery::CachedRestorePlan {
+                plan_id: preview.plan_id.clone(),
+                device_id: preview.device_id.clone(),
+                platform: preview.platform,
+                generation: preview.generation,
+                journal_revision: preview.journal_revision,
+                is_live_session,
+                mode: mode.clone(),
+                plan_digest: preview.change_set_digest.clone(),
+                record_set_digest,
+                observed_at: preview.observed_at,
+                expires_at: preview.expires_at,
+                observations,
+            },
+        );
+    }
+
+    Ok(preview)
+}
+
 pub fn disconnect_preview(
     mode: recovery::ExitRestoreMode,
 ) -> BridgeResult<recovery::RestorePreview> {
-    let (device_id, platform, generation) = {
+    let (device_id, platform, generation, reachable, auth_active) = {
         let state = lock()?;
         let device_id = state
             .summary
@@ -3971,13 +4082,73 @@ pub fn disconnect_preview(
             .map(|t| t.id.clone())
             .ok_or("bridgeUnavailable")?;
         let platform = recovery::platform_kind_from_target(state.summary.target_platform);
-        (device_id, platform, state.connection_generation)
+        let auth_active = state.windows_authorization_active();
+        (
+            device_id,
+            platform,
+            state.connection_generation,
+            state.reachable,
+            auth_active,
+        )
     };
+    build_authoritative_preview(
+        device_id,
+        platform,
+        generation,
+        true,
+        reachable,
+        auth_active,
+        &mode,
+    )
+}
+
+pub fn restore_retained_preview(
+    device_id: String,
+    platform: Option<recovery::TargetPlatformKind>,
+    mode: recovery::ExitRestoreMode,
+) -> BridgeResult<recovery::RestorePreview> {
+    let (live_match, resolved_platform, generation, reachable, auth_active) = {
+        let state = lock()?;
+        let is_current = state
+            .summary
+            .target
+            .as_ref()
+            .is_some_and(|t| t.id == device_id && state.summary.status == Status::Connected);
+        let resolved_platform = if is_current {
+            recovery::platform_kind_from_target(state.summary.target_platform)
+        } else {
+            platform.unwrap_or(recovery::TargetPlatformKind::Unknown)
+        };
+        let auth_active = !is_current || state.windows_authorization_active();
+        (
+            is_current,
+            resolved_platform,
+            if is_current {
+                state.connection_generation
+            } else {
+                0
+            },
+            is_current && state.reachable,
+            auth_active,
+        )
+    };
+    let now = recovery_now_secs();
     let journal = recovery::RecoveryJournal::open_default()?;
-    let profile = journal.load_profile(&device_id, platform, recovery_now_secs())?;
-    Ok(recovery::RestoreEngine::build_preview(
-        &profile, generation, &mode,
-    ))
+    let profile = journal.load_profile(&device_id, resolved_platform, now)?;
+    let effective_gen = if live_match {
+        generation
+    } else {
+        profile.revision
+    };
+    build_authoritative_preview(
+        device_id,
+        profile.platform,
+        effective_gen,
+        false,
+        reachable,
+        auth_active,
+        &mode,
+    )
 }
 
 pub fn disconnect_with_mode(
@@ -3986,7 +4157,9 @@ pub fn disconnect_with_mode(
     if !request.confirmed {
         return Err("confirmationRequired".into());
     }
-    let (device_id, platform, generation, reachable) = {
+    let _update_guard = crate::desktop::updates::bridge_operation()?;
+    let now = recovery_now_secs();
+    let (device_id, platform, generation, reachable, auth_active, verified_record_digest) = {
         let mut state = lock()?;
         if state.recovery_in_flight {
             return Err("restoreInProgress".into());
@@ -4002,34 +4175,64 @@ pub fn disconnect_with_mode(
             .ok_or("bridgeUnavailable")?;
         let platform = recovery::platform_kind_from_target(state.summary.target_platform);
         let reachable = state.reachable;
+        let auth_active = state.windows_authorization_active();
+        let verified_record_digest = if let Some(plan_id) = request.plan_id.as_deref() {
+            let plan = state
+                .active_restore_plans
+                .remove(plan_id)
+                .ok_or("restorePreviewStale")?;
+            if plan.plan_id != plan_id
+                || plan.device_id != device_id
+                || plan.platform != platform
+                || !plan.is_live_session
+                || plan.generation != request.generation
+                || plan.plan_digest != request.change_set_digest
+                || plan.mode != request.mode
+                || now > plan.expires_at
+            {
+                return Err("restorePreviewStale".into());
+            }
+            Some(plan.record_set_digest)
+        } else {
+            None
+        };
         state.recovery_in_flight = true;
-        (device_id, platform, state.connection_generation, reachable)
+        (
+            device_id,
+            platform,
+            state.connection_generation,
+            reachable,
+            auth_active,
+            verified_record_digest,
+        )
     };
     let _guard = RecoveryFlightGuard;
 
     let journal = recovery::RecoveryJournal::open_default()?;
-    let mut adapter = recovery::LiveRecoveryAdapter::new(None, reachable);
+    let mut adapter =
+        recovery::LiveRecoveryAdapter::new(None, reachable, now).with_authorization(auth_active);
     let mut disconnected_summary: Option<Summary> = None;
-    let mut disconnect_error: Option<String> = None;
 
-    let report = recovery::RestoreEngine::execute(
+    let report = recovery::RestoreEngine::execute_fallible(
         &journal,
         &device_id,
         platform,
         generation,
+        request.plan_id,
         &request.change_set_digest,
+        verified_record_digest.as_deref(),
         &request.mode,
-        recovery_now_secs(),
+        now,
         || match disconnect(true) {
-            Ok(summary) => disconnected_summary = Some(summary),
-            Err(err) => disconnect_error = Some(err),
+            Ok(summary) => {
+                disconnected_summary = Some(summary);
+                Ok(())
+            }
+            Err(err) => Err(err),
         },
         &mut adapter,
     )?;
 
-    if let Some(err) = disconnect_error {
-        return Err(err);
-    }
     let summary = match disconnected_summary {
         Some(summary) => summary,
         None => summary()?,
@@ -4040,13 +4243,14 @@ pub fn disconnect_with_mode(
 pub fn device_recovery_profile(
     device_id: String,
     platform: Option<recovery::TargetPlatformKind>,
-) -> BridgeResult<recovery::DeviceRecoveryProfile> {
+) -> BridgeResult<recovery::DeviceRecoverySummary> {
     let journal = recovery::RecoveryJournal::open_default()?;
-    journal.load_profile(
+    let profile = journal.load_profile(
         &device_id,
-        platform.unwrap_or(recovery::TargetPlatformKind::Windows),
+        platform.unwrap_or(recovery::TargetPlatformKind::Unknown),
         recovery_now_secs(),
-    )
+    )?;
+    Ok(profile.to_summary())
 }
 
 pub fn save_restore_preference(
@@ -4054,49 +4258,79 @@ pub fn save_restore_preference(
     platform: Option<recovery::TargetPlatformKind>,
     default_mode: recovery::ExitRestoreModeKind,
     default_retain_kinds: Vec<recovery::ManagedResourceKind>,
-) -> BridgeResult<recovery::DeviceRecoveryProfile> {
+) -> BridgeResult<recovery::DeviceRecoverySummary> {
     let journal = recovery::RecoveryJournal::open_default()?;
-    journal.save_preference(
+    let profile = journal.save_preference(
         &device_id,
-        platform.unwrap_or(recovery::TargetPlatformKind::Windows),
+        platform.unwrap_or(recovery::TargetPlatformKind::Unknown),
         default_mode,
         default_retain_kinds,
         recovery_now_secs(),
-    )
+    )?;
+    Ok(profile.to_summary())
 }
 
 pub fn restore_retained_settings(
     request: recovery::RestoreRetainedRequest,
 ) -> BridgeResult<recovery::RestoreReport> {
-    {
+    let _update_guard = crate::desktop::updates::bridge_operation()?;
+    let now = recovery_now_secs();
+    let (reachable, auth_active, verified_record_digest) = {
         let mut state = lock()?;
         if state.recovery_in_flight {
             return Err("restoreInProgress".into());
         }
+        let is_current = state.summary.target.as_ref().is_some_and(|t| {
+            t.id == request.device_id && state.summary.status == Status::Connected
+        });
+        let reachable = is_current && state.reachable;
+        let auth_active = !is_current || state.windows_authorization_active();
+        let verified_record_digest = if let Some(plan_id) = request.plan_id.as_deref() {
+            let plan = state
+                .active_restore_plans
+                .remove(plan_id)
+                .ok_or("restorePreviewStale")?;
+            if plan.plan_id != plan_id
+                || plan.device_id != request.device_id
+                || plan.is_live_session
+                || plan.journal_revision != request.expected_revision
+                || plan.plan_digest != request.change_set_digest
+                || plan.mode != request.mode
+                || now > plan.expires_at
+            {
+                return Err("restorePreviewStale".into());
+            }
+            Some(plan.record_set_digest)
+        } else {
+            None
+        };
         state.recovery_in_flight = true;
-    }
+        (reachable, auth_active, verified_record_digest)
+    };
     let _guard = RecoveryFlightGuard;
 
     let journal = recovery::RecoveryJournal::open_default()?;
-    let now = recovery_now_secs();
     let profile = journal.load_profile(
         &request.device_id,
-        recovery::TargetPlatformKind::Windows,
+        recovery::TargetPlatformKind::Unknown,
         now,
     )?;
     if profile.revision != request.expected_revision {
         return Err("restorePreviewStale".into());
     }
-    let mut adapter = recovery::LiveRecoveryAdapter::new(None, false);
-    recovery::RestoreEngine::execute(
+    let mut adapter =
+        recovery::LiveRecoveryAdapter::new(None, reachable, now).with_authorization(auth_active);
+    recovery::RestoreEngine::execute_fallible(
         &journal,
         &request.device_id,
         profile.platform,
         profile.revision,
+        request.plan_id,
         &request.change_set_digest,
+        verified_record_digest.as_deref(),
         &request.mode,
         now,
-        || {},
+        || Ok(()),
         &mut adapter,
     )
 }

@@ -203,6 +203,7 @@ struct Session {
     password_cache_eligible: bool,
     cached_password_attempted: bool,
     non_reusable_auth: bool,
+    pre_confirm_known_hosts: Option<(std::path::PathBuf, Vec<String>)>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
@@ -903,6 +904,7 @@ fn begin_session(
         password_cache_eligible: true,
         cached_password_attempted: false,
         non_reusable_auth: false,
+        pre_confirm_known_hosts: None,
     };
     lock_sessions()?.insert(id.into(), session);
     let result = (|| {
@@ -1257,6 +1259,84 @@ pub fn submit(session_id: &str, prompt_id: &str, response: String) -> BridgeResu
     state(session_id)
 }
 
+fn record_added_known_hosts_entries(
+    target_id: &str,
+    target_fingerprint: &str,
+    session_id: &str,
+    kh_path: &std::path::Path,
+    before_lines: &[String],
+) {
+    let Ok(after_text) = std::fs::read_to_string(kh_path) else {
+        return;
+    };
+    let before_set: std::collections::HashSet<&str> =
+        before_lines.iter().map(String::as_str).collect();
+    let added: Vec<String> = after_text
+        .lines()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !before_set.contains(*line))
+        .map(ToOwned::to_owned)
+        .collect();
+    if added.is_empty() {
+        return;
+    }
+    let Ok(journal) = super::recovery::RecoveryJournal::open_default() else {
+        return;
+    };
+    let (platform, account, generation) = super::lock()
+        .map(|s| {
+            (
+                super::recovery::platform_kind_from_target(s.summary.target_platform),
+                s.summary
+                    .target
+                    .as_ref()
+                    .and_then(|t| t.user.clone())
+                    .unwrap_or_default(),
+                s.connection_generation,
+            )
+        })
+        .unwrap_or((
+            super::recovery::TargetPlatformKind::Unknown,
+            String::new(),
+            0,
+        ));
+    let now = super::recovery_now_secs();
+    for line in added {
+        let checksum = super::recovery::model::checksum_value(&line);
+        let resource_id = format!("known-host:{}", &checksum[..12]);
+        let scope = format!("known_hosts:{}", &checksum[..12]);
+        if journal
+            .record_intent(
+                target_id,
+                target_fingerprint,
+                &account,
+                platform,
+                session_id,
+                generation,
+                &resource_id,
+                super::recovery::ManagedResourceKind::KnownHostsEntry,
+                &scope,
+                super::recovery::OriginalValue::Absent,
+                &line,
+                super::recovery::ResourceOwnership::ManagedBySession,
+                Vec::new(),
+                true,
+                super::recovery::UndoAction::RemoveLine,
+                None,
+                None,
+                now,
+            )
+            .is_ok()
+        {
+            if let Ok(Some(verified)) =
+                super::recovery::known_hosts::inspect_managed_known_host(kh_path, &line, &checksum)
+            {
+                let _ = journal.mark_applied(target_id, platform, &resource_id, &verified, now);
+            }
+        }
+    }
+}
+
 pub fn confirm_host(session_id: &str, prompt_id: &str) -> BridgeResult<Snapshot> {
     {
         let mut sessions = lock_sessions()?;
@@ -1272,6 +1352,19 @@ pub fn confirm_host(session_id: &str, prompt_id: &str) -> BridgeResult<Snapshot>
         }
         if session.host_key_policy != ssh::HostKeyPolicy::Ask {
             return Err("hostKeyStrict".into());
+        }
+        // DF-A (R03 / F01 / F13): Snapshot known_hosts lines BEFORE confirming host key so
+        // only newly appended exact line(s) are registered in the recovery journal.
+        if let Some(kh_path) = super::recovery::default_known_hosts_path() {
+            let before_lines = std::fs::read_to_string(&kh_path)
+                .map(|text| {
+                    text.lines()
+                        .map(|line| line.trim().to_owned())
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            session.pre_confirm_known_hosts = Some((kh_path, before_lines));
         }
         write_response(session, b"yes", SshAuthMethod::Unknown, false)?;
     }
@@ -1297,6 +1390,15 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
         .flatten();
     let has_password = password.is_some();
     let non_reusable = session.non_reusable_auth;
+    if let Some((kh_path, before_lines)) = session.pre_confirm_known_hosts.take() {
+        record_added_known_hosts_entries(
+            &session.target_id,
+            &session.target_fingerprint,
+            session_id,
+            &kh_path,
+            &before_lines,
+        );
+    }
     match session.completion {
         #[cfg(windows)]
         Completion::ProbePlatform => {
@@ -1973,6 +2075,7 @@ mod tests {
             password_cache_eligible: false,
             cached_password_attempted: false,
             non_reusable_auth: false,
+            pre_confirm_known_hosts: None,
         };
         lock_sessions().unwrap().insert(id.into(), session);
     }

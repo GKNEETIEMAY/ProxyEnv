@@ -40,37 +40,102 @@ try {
         if (command === "remote_bridge_detect_cc") return structuredClone(window.fixtureCc);
         if (command === "remote_bridge_clear_session_credential") return undefined;
         if (command === "save_app_settings") return args?.settings;
-        if (command === "remote_bridge_disconnect_preview") {
+        if (command === "remote_bridge_disconnect_preview" || command === "remote_bridge_restore_retained_preview") {
+          if (window.fixtureFailPreview) {
+            throw "restorePreviewStale";
+          }
           const modeObj = args?.mode ?? { mode: "partialRestore", retainResourceIds: [] };
           const retain = new Set(modeObj.mode === "partialRestore" ? (modeObj.retainResourceIds ?? []) : []);
           const baseItems = [
-            { resourceId: "res-openssh", kind: "openSshServerInstall", scope: "OpenSSH.Server~~~~0.0.1.0", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: true, dependencies: [] },
-            { resourceId: "res-sshd", kind: "sshdServiceState", scope: "sshd", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: ["res-openssh"] },
-            { resourceId: "res-fw", kind: "firewallRule", scope: "RouteSpan-OpenSSH-In-Public-22-192-0-2-42", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: ["res-sshd"] },
-            { resourceId: "res-net", kind: "networkProfileCategory", scope: "Wi-Fi (Public -> Private)", ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [] },
-            { resourceId: "res-kh", kind: "knownHostsEntry", scope: "192.0.2.50 ssh-ed25519", ownership: "managedBySession", privilege: "user", state: "applied", autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [] },
-            { resourceId: "res-ext", kind: "firewallRule", scope: "ThirdParty-Rule", ownership: "externalManual", privilege: "elevatedAdmin", state: "manualOnly", autoRestorable: false, retainable: false, defaultRetain: false, nonRestorableReason: "externalManualChange", dependencies: [] },
+            {
+              resourceId: "res-openssh", kind: "openSshServerInstall", scope: "OpenSSH.Server~~~~0.0.1.0",
+              ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied",
+              autoRestorable: true, retainable: true, defaultRetain: true, dependencies: [],
+              original: { kind: "packageState", state: "notInstalled" },
+              written: { kind: "packageState", state: "installed" },
+              current: { kind: "packageState", state: "installed" },
+              observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "targetOneShot",
+            },
+            {
+              resourceId: "res-sshd", kind: "sshdServiceState", scope: "sshd",
+              ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied",
+              autoRestorable: true, retainable: true, defaultRetain: false, dependencies: ["res-openssh"],
+              original: { kind: "serviceState", state: "stopped" },
+              written: { kind: "serviceState", state: "running" },
+              current: { kind: "serviceState", state: "running" },
+              observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "targetOneShot",
+            },
+            {
+              resourceId: "res-fw", kind: "firewallRule", scope: "RouteSpan-OpenSSH-In-Public-22-192-0-2-42",
+              ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied",
+              autoRestorable: true, retainable: true, defaultRetain: false, dependencies: ["res-sshd"],
+              original: { kind: "absent" },
+              written: { kind: "managedRule", present: true, port: 22, profile: "public" },
+              current: { kind: "managedRule", present: true, port: 22, profile: "public" },
+              observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "targetOneShot",
+            },
+            {
+              resourceId: "res-net", kind: "networkProfileCategory", scope: "Wi-Fi",
+              ownership: "managedBySession", privilege: "elevatedAdmin", state: "applied",
+              autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [],
+              original: { kind: "networkCategory", category: "public" },
+              written: { kind: "networkCategory", category: "private" },
+              current: { kind: "networkCategory", category: "private" },
+              observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "targetOneShot",
+            },
+            {
+              resourceId: "res-kh", kind: "knownHostsEntry", scope: "known_hosts:9a12b4c8d0e1",
+              ownership: "managedBySession", privilege: "user", state: "applied",
+              autoRestorable: true, retainable: true, defaultRetain: false, dependencies: [],
+              original: { kind: "absent" },
+              written: { kind: "managedKey", present: true, fingerprintHint: "9a12b4c8d0e1" },
+              current: { kind: "managedKey", present: true, fingerprintHint: "9a12b4c8d0e1" },
+              observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "localDirect",
+            },
+            {
+              resourceId: "res-ext", kind: "sshdStartupType", scope: "sshd:StartupType",
+              ownership: "managedBySession", privilege: "elevatedAdmin", state: "conflict",
+              autoRestorable: false, retainable: false, defaultRetain: false,
+              nonRestorableReason: "externalModification", dependencies: [],
+              original: { kind: "startupType", state: "manual" },
+              written: { kind: "startupType", state: "automatic" },
+              current: { kind: "startupType", state: "disabled" },
+              observationStatus: "liveVerified", compareState: "externalConflict", executionClass: "manualOnly",
+            },
           ];
-          const items = baseItems.map(item => ({
-            ...item,
-            selectedAction: !item.autoRestorable ? "manualOnly"
+          const items = baseItems.map(item => {
+            const selectedAction = !item.autoRestorable ? "manualOnly"
               : modeObj.mode === "retainConfiguration" ? "retain"
               : modeObj.mode === "partialRestore" && retain.has(item.resourceId) ? "retain"
-              : "restore",
-          }));
+              : "restore";
+            const desired = item.compareState === "externalConflict"
+              ? item.current
+              : selectedAction === "retain" ? item.current : item.original;
+            return { ...item, selectedAction, desired };
+          });
           const conflicts = [];
           if (modeObj.mode === "partialRestore" && retain.has("res-sshd") && !retain.has("res-openssh")) {
             conflicts.push({ resourceId: "res-sshd", dependsOnId: "res-openssh", code: "requiresOpenSshInstall" });
           }
+          const restoringRemote = items.some(
+            i => i.selectedAction === "restore" && ["sshdServiceState", "firewallRule", "networkProfileCategory"].includes(i.kind)
+          );
           return {
-            deviceId: "manual|win-office",
+            planId: `plan-fixture-${modeObj.mode}-${retain.size}`,
+            deviceId: args?.deviceId ?? "manual|win-office",
             platform: "windows",
             generation: 7,
-            changeSetDigest: "sha256-fixture-digest-7",
+            journalRevision: 4,
+            changeSetDigest: `sha256-fixture-digest-${modeObj.mode}-${[...retain].sort().join(",")}`,
             mode: modeObj.mode,
+            observedAt: 1700000000,
+            expiresAt: 1700000120,
+            isLiveSession: command === "remote_bridge_disconnect_preview",
+            targetReachable: true,
             dataPlaneCutoffAlways: true,
             items,
             conflicts,
+            risks: restoringRemote ? ["mayInterruptSsh", "mayInterruptRemoteDesktop"] : [],
             canExecute: conflicts.length === 0,
           };
         }
@@ -79,18 +144,25 @@ try {
           return {
             summary: { ...structuredClone(window.fixtureSummary), status: "disconnected", target: null, proxy: null, cc: null },
             report: {
+              planId: args?.request?.planId ?? "plan-fixture",
               deviceId: "manual|win-office",
               generation: 7,
               mode: args?.request?.mode?.mode ?? "partialRestore",
               dataPlaneClosed: true,
+              cleanupIncomplete: false,
               haltedByRevocation: false,
+              verifiedCount: 3,
+              dispatchedUnverifiedCount: 0,
+              deliveryUnknownCount: 0,
+              retainedCount: 1,
+              attentionCount: 2,
               items: [
-                { resourceId: "res-openssh", kind: "openSshServerInstall", scope: "OpenSSH.Server~~~~0.0.1.0", finalState: "retained" },
-                { resourceId: "res-sshd", kind: "sshdServiceState", scope: "sshd", finalState: "restored" },
-                { resourceId: "res-fw", kind: "firewallRule", scope: "RouteSpan-OpenSSH-In-Public-22-192-0-2-42", finalState: "restored" },
-                { resourceId: "res-net", kind: "networkProfileCategory", scope: "Wi-Fi", finalState: "pending", reason: "privilegeRequired", manualGuidance: "Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Public" },
-                { resourceId: "res-kh", kind: "knownHostsEntry", scope: "192.0.2.50 ssh-ed25519", finalState: "restored" },
-                { resourceId: "res-ext", kind: "firewallRule", scope: "ThirdParty-Rule", finalState: "manualOnly", reason: "externalManualChange" },
+                { resourceId: "res-openssh", kind: "openSshServerInstall", scope: "OpenSSH.Server~~~~0.0.1.0", finalState: "retained", outcome: "retained", verified: false, original: { kind: "packageState", state: "notInstalled" }, current: { kind: "packageState", state: "installed" } },
+                { resourceId: "res-sshd", kind: "sshdServiceState", scope: "sshd", finalState: "restored", outcome: "verifiedRestored", verified: true, original: { kind: "serviceState", state: "stopped" }, current: { kind: "serviceState", state: "stopped" } },
+                { resourceId: "res-fw", kind: "firewallRule", scope: "RouteSpan-OpenSSH-In-Public-22-192-0-2-42", finalState: "restored", outcome: "verifiedRestored", verified: true, original: { kind: "absent" }, current: { kind: "absent" } },
+                { resourceId: "res-net", kind: "networkProfileCategory", scope: "Wi-Fi", finalState: "pending", outcome: "pending", verified: false, reason: "privilegeRequired", manualGuidance: "Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Public" },
+                { resourceId: "res-kh", kind: "knownHostsEntry", scope: "known_hosts:9a12b4c8d0e1", finalState: "restored", outcome: "verifiedRestored", verified: true, original: { kind: "absent" }, current: { kind: "absent" } },
+                { resourceId: "res-ext", kind: "sshdStartupType", scope: "sshd:StartupType", finalState: "conflict", outcome: "conflictSkipped", verified: true, reason: "externalModification" },
               ],
             },
           };
@@ -532,8 +604,15 @@ try {
   assert.equal(await restoreDialog.locator(".restore-item-row").count(), 6);
   assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(0).isChecked(), true, "OpenSSH install kept by default in Partial mode");
   assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).isChecked(), false, "sshd stopped by default");
-  assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(5).isDisabled(), true, "external manual rule disabled");
+  assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(5).isDisabled(), true, "external conflict item disabled");
   assert.equal((await restoreDialog.locator(".restore-confirm-action").innerText()).trim(), "断开并恢复");
+  // F06 + F26: Verify Config Diff columns, conditional remote-access risk warning, and expandable 3-way conflict comparison!
+  assert.equal(await restoreDialog.locator(".restore-risk-note").isVisible(), true, "risk warning shown when sshd/firewall/network selected for restore");
+  await restoreDialog.locator(".restore-conflict-toggle").click();
+  const threeWayText = await restoreDialog.locator(".restore-three-way").innerText();
+  assert.match(threeWayText, /Manual/);
+  assert.match(threeWayText, /Automatic/);
+  assert.match(threeWayText, /Disabled/);
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   await page.screenshot({ path: resolve(screenshots, "disconnect-restore-partial-warm-light.png") });
 
@@ -559,12 +638,24 @@ try {
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   await page.screenshot({ path: resolve(screenshots, "disconnect-restore-partial-blue-dark.png") });
 
-  // Retain Configuration switches primary CTA to "断开并保留" while keeping mandatory cutoff notice.
+  // Retain Configuration switches primary CTA to "断开并保留" and hides remote-access risk notice (F26)!
   await restoreDialog.locator('input[value="retainConfiguration"]').check();
   assert.equal((await restoreDialog.locator(".restore-confirm-action").innerText()).trim(), "断开并保留");
+  assert.equal(await restoreDialog.locator(".restore-risk-note").count(), 0, "risk warning hidden when nothing interrupts remote access");
   await page.setViewportSize({ width: 420, height: 640 });
   assert.ok(await restoreDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "restore dialog has zero horizontal overflow at 420px");
   await page.screenshot({ path: resolve(screenshots, "disconnect-restore-retain-narrow-dark.png") });
+
+  // F11: Preview failure disables primary confirm (never silent fallback!) and surfaces Retry + explicit Emergency Safe Disconnect.
+  await page.evaluate(() => { window.fixtureFailPreview = true; });
+  await restoreDialog.locator('input[value="partialRestore"]').check();
+  await restoreDialog.locator(".restore-preview-error").waitFor({ state: "visible" });
+  assert.equal(await restoreDialog.locator(".restore-confirm-action").isDisabled(), true, "preview failure must disable primary confirm");
+  assert.equal(await restoreDialog.locator(".restore-retry-preview").isVisible(), true);
+  assert.equal(await restoreDialog.locator(".restore-emergency-disconnect").isVisible(), true);
+  await page.evaluate(() => { window.fixtureFailPreview = false; });
+  await restoreDialog.locator(".restore-retry-preview").click();
+  await restoreDialog.locator(".restore-item-row").first().waitFor({ state: "visible" });
 
   // Execute T20 Partial Restore -> shows per-item result report (Retained / Restored / Pending with manual guidance & Retry).
   await page.setViewportSize({ width: 880, height: 720 });
@@ -581,9 +672,11 @@ try {
   await restoreDialog.locator(".restore-result-list").waitFor({ state: "visible" });
   const resultText = await restoreDialog.locator(".restore-result-list").innerText();
   assert.match(resultText, /已保留/);
-  assert.match(resultText, /已恢复/);
+  assert.match(resultText, /已核验恢复/);
   assert.match(resultText, /待恢复/);
   assert.match(resultText, /Set-NetConnectionProfile/);
+  const sentReq = await page.evaluate(() => window.lastDisconnectRequest);
+  assert.ok(sentReq?.planId && sentReq?.changeSetDigest, "confirm submits authoritative planId and changeSetDigest");
   assert.equal(await restoreDialog.getByRole("button", { name: "重试待恢复项" }).isVisible(), true);
   await page.screenshot({ path: resolve(screenshots, "disconnect-restore-report-warm-light.png") });
   await restoreDialog.getByRole("button", { name: "关闭", exact: true }).click();

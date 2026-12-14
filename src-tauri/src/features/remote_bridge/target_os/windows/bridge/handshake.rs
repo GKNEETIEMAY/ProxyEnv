@@ -558,3 +558,103 @@ pub(in crate::features::remote_bridge) fn remove_managed_authorized_key_cas(
     fs::write(path, rewritten.as_bytes()).map_err(|_| "writeFailed")?;
     Ok(true)
 }
+
+/// Transactional production entry point for adding a dedicated RouteSpan
+/// Ed25519 key to `authorized_keys`: `record_intent` -> write -> readback
+/// verify -> `mark_applied` (rolling back on readback mismatch) (DF-A R03 / F01 / F14).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::features::remote_bridge) fn install_managed_authorized_key_transactional(
+    journal: &crate::features::remote_bridge::recovery::RecoveryJournal,
+    device_id: &str,
+    host_fingerprint: &str,
+    account: &str,
+    session_id: &str,
+    generation: u64,
+    authorized_keys_path: &Path,
+    account_is_admin: bool,
+    public_key_line: &str,
+    tag: &str,
+    now: u64,
+) -> BridgeResult<(String, String, bool)> {
+    use crate::features::remote_bridge::recovery::{
+        ManagedResourceKind, OriginalValue, ResourceOwnership, TargetPlatformKind, UndoAction,
+    };
+    let (canonical, checksum) = format_managed_authorized_key_line(public_key_line, tag)?;
+    let resource_id = format!("auth-key:{}:{}", account, &checksum[..12]);
+    let scope = if account_is_admin {
+        format!("administrators_authorized_keys:{tag}")
+    } else {
+        format!("authorized_keys:{tag}")
+    };
+    // 1. Persist pre-write snapshot & intent BEFORE modifying the file (F02).
+    journal.record_intent(
+        device_id,
+        host_fingerprint,
+        account,
+        TargetPlatformKind::Windows,
+        session_id,
+        generation,
+        &resource_id,
+        ManagedResourceKind::DedicatedAuthorizedKey,
+        &scope,
+        OriginalValue::Absent,
+        &canonical,
+        ResourceOwnership::ManagedBySession,
+        Vec::new(),
+        true,
+        UndoAction::RemoveLine,
+        Some(if account_is_admin {
+            "adminSharedAuthorizedKeys".to_owned()
+        } else {
+            "userAuthorizedKeys".to_owned()
+        }),
+        None,
+        now,
+    )?;
+    // 2. Append surgically without disturbing existing keys.
+    let (written, verified_checksum, added) =
+        append_managed_authorized_key(authorized_keys_path, public_key_line, tag)?;
+    // 3. Readback verification before marking Applied.
+    let readback = read_bounded_text(authorized_keys_path).map_err(|_| "readFailed")?;
+    if !readback.lines().any(|line| line.trim() == written) {
+        let _ =
+            remove_managed_authorized_key_cas(authorized_keys_path, &written, &verified_checksum);
+        return Err("writeRolledBack".into());
+    }
+    journal.mark_applied(
+        device_id,
+        TargetPlatformKind::Windows,
+        &resource_id,
+        &written,
+        now,
+    )?;
+    Ok((written, verified_checksum, added))
+}
+
+/// Transactional production entry point for revoking a dedicated RouteSpan
+/// Ed25519 key from `authorized_keys` and marking the journal record `Restored`.
+#[allow(dead_code)]
+pub(in crate::features::remote_bridge) fn revoke_managed_authorized_key_transactional(
+    journal: &crate::features::remote_bridge::recovery::RecoveryJournal,
+    device_id: &str,
+    account: &str,
+    authorized_keys_path: &Path,
+    canonical: &str,
+    expected_checksum: &str,
+    now: u64,
+) -> BridgeResult<bool> {
+    let removed =
+        remove_managed_authorized_key_cas(authorized_keys_path, canonical, expected_checksum)?;
+    let resource_id = format!(
+        "auth-key:{}:{}",
+        account,
+        &expected_checksum[..12.min(expected_checksum.len())]
+    );
+    let _ = journal.mark_restored(
+        device_id,
+        crate::features::remote_bridge::recovery::TargetPlatformKind::Windows,
+        &resource_id,
+        now,
+    );
+    Ok(removed)
+}

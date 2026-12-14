@@ -843,7 +843,11 @@ function onDisconnected() {
 function openRetainedRestore() {
   const target = props.summary.target ?? selectedTarget.value;
   if (!target) return;
-  const platform = props.summary.targetPlatform === "linux" ? "linux" : "windows";
+  const platform = props.summary.targetPlatform === "linux"
+    ? "linux"
+    : props.summary.targetPlatform === "windows"
+      ? "windows"
+      : undefined;
   void restoreDialog.value?.openForRetained(target.id, platform);
 }
 

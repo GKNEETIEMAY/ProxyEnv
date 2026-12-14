@@ -1,14 +1,17 @@
 //! Atomic, ACL-protected persistent change journal & per-device recovery
-//! profile storage (D-F12, D-F13, D-F15, D-F16, T27, T28, T35).
+//! profile storage (DF-A R03, F01–F04, F08, T27, T28, T35).
 //!
 //! Security & durability invariants:
 //! - On Windows, enforces owner-only NTFS ACL + non-reparse directory guard via
 //!   existing `PrivateDirectory`.
-//! - Writes via temp file + fsync + atomic rename.
+//! - Serializes per-device read-modify-write via a per-device lock plus
+//!   revision CAS and atomic temp-file + fsync + rename replacement.
 //! - Rejects any secret-like material (private keys, passwords, bearer/session
-//!   tokens) from ever entering journal or device profile files (T35).
-//! - Preserves earliest proven `OriginalValue` across repeated retain +
-//!   reconnect cycles (T27).
+//!   tokens, API keys) from ever entering journal or device profile files (F08).
+//! - Preserves earliest proven `original_value` across repeated retain +
+//!   reconnect cycles while storing `session_before_value` when distinct (F03),
+//!   and strictly refuses to inherit baselines when host key, account/SID,
+//!   platform, or resource scope changed on a reused IP (F04).
 
 use super::model::{
     checksum_value, DeviceRecoveryProfile, ExitRestoreModeKind, ManagedResourceKind,
@@ -17,9 +20,26 @@ use super::model::{
 };
 use crate::features::remote_bridge::BridgeResult;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 const MAX_JOURNAL_BYTES: usize = 512 * 1024;
+
+static DEVICE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn device_mutex(key: &str) -> BridgeResult<Arc<Mutex<()>>> {
+    let map = DEVICE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().map_err(|_| "stateUnavailable")?;
+    Ok(guard
+        .entry(key.to_owned())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone())
+}
 
 pub fn default_recovery_root() -> BridgeResult<PathBuf> {
     #[cfg(windows)]
@@ -51,9 +71,15 @@ pub fn contains_secret_material(text: &str) -> bool {
         || lower.contains("begin private key")
         || lower.contains("x-proxyenv-session")
         || lower.contains("authorization: bearer ")
+        || lower.contains("x-api-key:")
+        || lower.contains("anthropic_api_key=")
+        || lower.contains("openai_api_key=")
         || lower.contains("sk-ant-")
+        || lower.contains("sk-proj-")
         || lower.contains("password=")
         || lower.contains("passphrase=")
+        || lower.contains("api_key=")
+        || lower.contains("access_token=")
 }
 
 fn validate_record_no_secrets(record: &ManagedResourceRecord) -> BridgeResult<()> {
@@ -65,8 +91,15 @@ fn validate_record_no_secrets(record: &ManagedResourceRecord) -> BridgeResult<()
         record.scope.as_str(),
         record.written_value.as_str(),
         record.approved_scope.as_deref().unwrap_or(""),
+        record.backup_ref.as_deref().unwrap_or(""),
+        record.operation_id.as_deref().unwrap_or(""),
         record.manual_guidance.as_deref().unwrap_or(""),
         record.original_value.canonical_str().unwrap_or(""),
+        record
+            .session_before_value
+            .as_ref()
+            .and_then(OriginalValue::canonical_str)
+            .unwrap_or(""),
     ];
     if fields.iter().any(|value| contains_secret_material(value)) {
         return Err("unsafePath".into());
@@ -77,6 +110,29 @@ fn validate_record_no_secrets(record: &ManagedResourceRecord) -> BridgeResult<()
 fn device_profile_filename(device_id: &str) -> String {
     let hash = hex::encode(Sha256::digest(device_id.as_bytes()));
     format!("device-{}.json", &hash[..24])
+}
+
+fn new_operation_id() -> BridgeResult<String> {
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut nonce).map_err(|_| "stateUnavailable")?;
+    Ok(format!("op-{}", hex::encode(nonce)))
+}
+
+/// Checks whether a prior journal record belongs to the exact same host key,
+/// account/SID, platform, resource identity, and approved scope (F04).
+fn same_resource_identity(
+    prior: &ManagedResourceRecord,
+    host_fingerprint: &str,
+    account: &str,
+    platform: TargetPlatformKind,
+    scope: &str,
+    approved_scope: Option<&str>,
+) -> bool {
+    prior.host_fingerprint == host_fingerprint
+        && prior.account == account
+        && prior.platform == platform
+        && prior.scope == scope
+        && prior.approved_scope.as_deref() == approved_scope
 }
 
 #[derive(Debug, Clone)]
@@ -91,9 +147,13 @@ impl RecoveryJournal {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn open_at(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    fn lock_key(&self, device_id: &str) -> String {
+        format!("{}|{}", self.root.display(), device_id)
     }
 
     fn ensure_private_root(&self, create: bool) -> BridgeResult<()> {
@@ -137,7 +197,7 @@ impl RecoveryJournal {
         self.root.join(device_profile_filename(device_id))
     }
 
-    pub fn load_profile(
+    fn load_profile_unlocked(
         &self,
         device_id: &str,
         platform: TargetPlatformKind,
@@ -160,15 +220,33 @@ impl RecoveryJournal {
             return Err("unsafePath".into());
         }
         let bytes = fs::read(&path).map_err(|_| "stateUnavailable")?;
-        let profile: DeviceRecoveryProfile =
+        let mut profile: DeviceRecoveryProfile =
             serde_json::from_slice(&bytes).map_err(|_| "stateUnavailable")?;
         if profile.version != 1 || profile.device_id != device_id {
             return Err("configConflict".into());
         }
+        // Never overwrite a known persisted platform with Unknown; if persisted
+        // was Unknown and caller provides a verified platform, upgrade it.
+        if profile.platform == TargetPlatformKind::Unknown
+            && platform != TargetPlatformKind::Unknown
+        {
+            profile.platform = platform;
+        }
         Ok(profile)
     }
 
-    pub fn save_profile(&self, profile: &DeviceRecoveryProfile) -> BridgeResult<()> {
+    pub fn load_profile(
+        &self,
+        device_id: &str,
+        platform: TargetPlatformKind,
+        now: u64,
+    ) -> BridgeResult<DeviceRecoveryProfile> {
+        let mutex = device_mutex(&self.lock_key(device_id))?;
+        let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
+        self.load_profile_unlocked(device_id, platform, now)
+    }
+
+    fn save_profile_unlocked(&self, profile: &DeviceRecoveryProfile) -> BridgeResult<()> {
         for record in &profile.records {
             validate_record_no_secrets(record)?;
         }
@@ -210,6 +288,29 @@ impl RecoveryJournal {
         Ok(())
     }
 
+    /// Serialized CAS profile write: verifies the on-disk revision still matches
+    /// `expected_revision` before atomically replacing the file.
+    pub fn save_profile_cas(
+        &self,
+        expected_revision: u64,
+        profile: &DeviceRecoveryProfile,
+    ) -> BridgeResult<()> {
+        let mutex = device_mutex(&self.lock_key(&profile.device_id))?;
+        let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
+        let path = self.profile_path(&profile.device_id);
+        if path.exists() {
+            let on_disk = self.load_profile_unlocked(
+                &profile.device_id,
+                profile.platform,
+                profile.updated_at,
+            )?;
+            if on_disk.revision != expected_revision {
+                return Err("configConflict".into());
+            }
+        }
+        self.save_profile_unlocked(profile)
+    }
+
     /// Saves the user's per-device default restore mode & retain kinds (D-F15).
     pub fn save_preference(
         &self,
@@ -219,21 +320,24 @@ impl RecoveryJournal {
         default_retain_kinds: Vec<ManagedResourceKind>,
         now: u64,
     ) -> BridgeResult<DeviceRecoveryProfile> {
-        let mut profile = self.load_profile(device_id, platform, now)?;
+        let mutex = device_mutex(&self.lock_key(device_id))?;
+        let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
+        let mut profile = self.load_profile_unlocked(device_id, platform, now)?;
         profile.default_mode = default_mode;
         profile.default_retain_kinds = default_retain_kinds;
         profile.revision = profile.revision.saturating_add(1);
         profile.updated_at = now;
-        self.save_profile(&profile)?;
+        self.save_profile_unlocked(&profile)?;
         Ok(profile)
     }
 
-    /// Persists write intent (`Prepared`) BEFORE any mutation (D-F12 / D-F13).
-    /// When a resource was previously retained (`RetainedFromPriorSession` or
-    /// `Retained`), preserves the earliest proven `original_value` so repeated
-    /// retain + reconnect cycles never mistake a retained value for the real
-    /// pre-RouteSpan original baseline (T27).
-    #[allow(dead_code, clippy::too_many_arguments)]
+    /// Persists write intent (`Prepared`) BEFORE any mutation (R03 / F01 / F02 / F03 / F04).
+    /// - Serialized per device with revision increment.
+    /// - Reuses earliest proven `original_value` ONLY when host key, account,
+    ///   platform, resource scope, and approved scope all match (F04), and
+    ///   stores `session_before_value` when distinct from earliest baseline (F03).
+    /// - Fails closed before any mutation if journal persistence fails (F02).
+    #[allow(clippy::too_many_arguments)]
     pub fn record_intent(
         &self,
         device_id: &str,
@@ -255,27 +359,45 @@ impl RecoveryJournal {
         manual_guidance: Option<String>,
         now: u64,
     ) -> BridgeResult<ManagedResourceRecord> {
-        let mut profile = self.load_profile(device_id, platform, now)?;
+        let mutex = device_mutex(&self.lock_key(device_id))?;
+        let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
+        let mut profile = self.load_profile_unlocked(device_id, platform, now)?;
         let existing_prior = profile
             .records
             .iter()
             .find(|rec| rec.resource_id == resource_id)
             .cloned();
 
-        // T27: Never overwrite an earliest proven baseline with a retained value!
-        let (effective_original, effective_ownership) = match existing_prior {
+        // F03 + F04: Preserve earliest proven baseline ONLY when host key, account,
+        // platform, scope, and approved scope match identically; record session_before_value
+        // separately when distinct from earliest baseline.
+        let (effective_original, session_before_value, effective_ownership) = match existing_prior {
             Some(prior)
                 if matches!(
                     prior.state,
                     ResourceState::Retained | ResourceState::Applied | ResourceState::Pending
-                ) && prior.ownership != ResourceOwnership::ExternalManual =>
+                ) && prior.ownership != ResourceOwnership::ExternalManual
+                    && same_resource_identity(
+                        &prior,
+                        host_fingerprint,
+                        account,
+                        platform,
+                        scope,
+                        approved_scope.as_deref(),
+                    ) =>
             {
+                let session_before = if observed_before != prior.original_value {
+                    Some(observed_before)
+                } else {
+                    prior.session_before_value
+                };
                 (
                     prior.original_value,
+                    session_before,
                     ResourceOwnership::RetainedFromPriorSession,
                 )
             }
-            _ => (observed_before, ownership),
+            _ => (observed_before, None, ownership),
         };
 
         let effective_state = if effective_ownership == ResourceOwnership::ExternalManual
@@ -298,6 +420,7 @@ impl RecoveryJournal {
             kind,
             scope: scope.to_owned(),
             original_value: effective_original,
+            session_before_value,
             written_value: intended_write.to_owned(),
             written_checksum: checksum_value(intended_write),
             ownership: effective_ownership,
@@ -311,6 +434,8 @@ impl RecoveryJournal {
             undo_action,
             state: effective_state,
             approved_scope,
+            backup_ref: None,
+            operation_id: Some(new_operation_id()?),
             updated_at: now,
             manual_guidance,
         };
@@ -327,12 +452,11 @@ impl RecoveryJournal {
         }
         profile.revision = profile.revision.saturating_add(1);
         profile.updated_at = now;
-        self.save_profile(&profile)?;
+        self.save_profile_unlocked(&profile)?;
         Ok(record)
     }
 
-    /// Transitions a `Prepared` record to `Applied` AFTER write verification.
-    #[allow(dead_code)]
+    /// Transitions a `Prepared` record to `Applied` ONLY AFTER readback verification.
     pub fn mark_applied(
         &self,
         device_id: &str,
@@ -341,7 +465,23 @@ impl RecoveryJournal {
         verified_value: &str,
         now: u64,
     ) -> BridgeResult<ManagedResourceRecord> {
-        let mut profile = self.load_profile(device_id, platform, now)?;
+        self.mark_applied_with_backup(device_id, platform, resource_id, verified_value, None, now)
+    }
+
+    /// Transitions a `Prepared` record to `Applied` with an optional protected
+    /// backup reference digest (never raw file content or secrets).
+    pub fn mark_applied_with_backup(
+        &self,
+        device_id: &str,
+        platform: TargetPlatformKind,
+        resource_id: &str,
+        verified_value: &str,
+        backup_ref: Option<String>,
+        now: u64,
+    ) -> BridgeResult<ManagedResourceRecord> {
+        let mutex = device_mutex(&self.lock_key(device_id))?;
+        let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
+        let mut profile = self.load_profile_unlocked(device_id, platform, now)?;
         let record = profile
             .records
             .iter_mut()
@@ -352,12 +492,46 @@ impl RecoveryJournal {
         }
         record.written_value = verified_value.to_owned();
         record.written_checksum = checksum_value(verified_value);
+        if let Some(ref_id) = backup_ref {
+            record.backup_ref = Some(ref_id);
+        }
         record.state = ResourceState::Applied;
         record.updated_at = now;
+        validate_record_no_secrets(record)?;
         let updated = record.clone();
         profile.revision = profile.revision.saturating_add(1);
         profile.updated_at = now;
-        self.save_profile(&profile)?;
+        self.save_profile_unlocked(&profile)?;
         Ok(updated)
+    }
+
+    /// Marks an explicitly reverted resource as `Restored` after live readback
+    /// verification (e.g., mid-session `config_restore` or `skills::disable`).
+    pub fn mark_restored(
+        &self,
+        device_id: &str,
+        platform: TargetPlatformKind,
+        resource_id: &str,
+        now: u64,
+    ) -> BridgeResult<()> {
+        let mutex = device_mutex(&self.lock_key(device_id))?;
+        let _guard = mutex.lock().map_err(|_| "stateUnavailable")?;
+        let path = self.profile_path(device_id);
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut profile = self.load_profile_unlocked(device_id, platform, now)?;
+        if let Some(record) = profile
+            .records
+            .iter_mut()
+            .find(|item| item.resource_id == resource_id)
+        {
+            record.state = ResourceState::Restored;
+            record.updated_at = now;
+            profile.revision = profile.revision.saturating_add(1);
+            profile.updated_at = now;
+            self.save_profile_unlocked(&profile)?;
+        }
+        Ok(())
     }
 }

@@ -118,7 +118,7 @@ export interface BridgeSummary {
 }
 export type BridgeCapability = "proxy" | "cc";
 export interface BridgeCapabilityChange { targetId: string; capability: BridgeCapability; enabled: boolean; expectedRevision: number; ccLocalPort: number }
-export type TargetPlatformKind = "windows" | "linux" | "macOsReserved";
+export type TargetPlatformKind = "windows" | "linux" | "macOsReserved" | "unknown";
 export type ExitRestoreModeKind = "fullRestore" | "partialRestore" | "retainConfiguration";
 export type ExitRestoreMode =
   | { mode: "fullRestore" }
@@ -140,6 +140,33 @@ export type ResourceOwnership = "managedBySession" | "retainedFromPriorSession" 
 export type PrivilegeLevel = "user" | "elevatedAdmin";
 export type ResourceState = "prepared" | "applied" | "retained" | "restoring" | "restored" | "conflict" | "pending" | "failed" | "manualOnly";
 export type PreviewItemAction = "restore" | "retain" | "manualOnly";
+export type ReadReason = "offline" | "permissionDenied" | "unsupported" | "readFailed" | "missingBaseline" | "corruptState";
+export type ObservationStatus = "liveVerified" | "staleCached" | "offline" | "permissionDenied" | "unsupported" | "readFailed";
+export type CompareState = "alreadyRestored" | "matchesWritten" | "externalConflict" | "unmanagedOrUnknown" | "unverified";
+export type ExecutionClass = "localDirect" | "remoteUser" | "remoteElevated" | "targetOneShot" | "manualOnly";
+export type ExecutionOutcome =
+  | "verifiedRestored"
+  | "alreadyRestored"
+  | "dispatchedUnverified"
+  | "deliveryUnknown"
+  | "retained"
+  | "manualRequired"
+  | "pending"
+  | "conflictSkipped"
+  | "failed";
+export type RecoveryRisk = "mayInterruptSsh" | "mayInterruptRemoteDesktop" | "requiresAdminPrivilege" | "offlinePending";
+export type DiffValue =
+  | { kind: "absent" }
+  | { kind: "unknown"; reason: ReadReason }
+  | { kind: "serviceState"; state: "running" | "stopped" | "unknown" }
+  | { kind: "startupType"; state: "automatic" | "manual" | "disabled" | "unknown" }
+  | { kind: "networkCategory"; category: "public" | "private" | "domainAuthenticated" | "unknown" }
+  | { kind: "packageState"; state: "installed" | "notInstalled" | "unknown" }
+  | { kind: "managedRule"; present: boolean; port: number; profile: "public" | "private" | "domain" | "any" | "unknown" }
+  | { kind: "managedKey"; present: boolean; fingerprintHint: string }
+  | { kind: "configState"; state: "original" | "managedRoute" | "externalModified" | "absent" | "unknown" }
+  | { kind: "managedFiles"; count: number; state: "original" | "managedRoute" | "externalModified" | "absent" | "unknown" }
+  | { kind: "redacted" };
 export interface DependencyConflict { resourceId: string; dependsOnId: string; code: string }
 export interface RestorePreviewItem {
   resourceId: string;
@@ -155,16 +182,34 @@ export interface RestorePreviewItem {
   nonRestorableReason?: string | null;
   dependencies?: string[];
   manualGuidance?: string | null;
+  original?: DiffValue;
+  sessionBefore?: DiffValue | null;
+  written?: DiffValue;
+  current?: DiffValue;
+  desired?: DiffValue;
+  observedAt?: number | null;
+  observationStatus?: ObservationStatus;
+  compareState?: CompareState;
+  executionClass?: ExecutionClass;
+  risks?: RecoveryRisk[];
+  unmodifiedPreexisting?: boolean;
 }
 export interface RestorePreview {
+  planId?: string;
   deviceId: string;
   platform: TargetPlatformKind;
   generation: number;
+  journalRevision?: number;
   changeSetDigest: string;
   mode: ExitRestoreModeKind;
+  observedAt?: number;
+  expiresAt?: number;
+  isLiveSession?: boolean;
+  targetReachable?: boolean;
   dataPlaneCutoffAlways: boolean;
   items: RestorePreviewItem[];
   conflicts: DependencyConflict[];
+  risks?: RecoveryRisk[];
   canExecute: boolean;
 }
 export interface RestoreItemResult {
@@ -172,46 +217,47 @@ export interface RestoreItemResult {
   kind: ManagedResourceKind;
   scope: string;
   finalState: ResourceState;
+  outcome?: ExecutionOutcome;
+  verified?: boolean;
+  original?: DiffValue;
+  current?: DiffValue;
+  desired?: DiffValue;
   reason?: string | null;
   manualGuidance?: string | null;
 }
 export interface RestoreReport {
+  planId?: string | null;
   deviceId: string;
   generation: number;
   mode: ExitRestoreModeKind;
   dataPlaneClosed: boolean;
+  cleanupIncomplete?: boolean;
   haltedByRevocation: boolean;
+  verifiedCount?: number;
+  dispatchedUnverifiedCount?: number;
+  deliveryUnknownCount?: number;
+  retainedCount?: number;
+  attentionCount?: number;
   items: RestoreItemResult[];
 }
-export interface ManagedResourceRecord {
-  deviceId: string;
-  hostFingerprint: string;
-  account: string;
-  platform: TargetPlatformKind;
-  sessionId: string;
-  generation: number;
-  resourceId: string;
-  kind: ManagedResourceKind;
-  scope: string;
-  ownership: ResourceOwnership;
-  privilege: PrivilegeLevel;
-  retainable: boolean;
-  state: ResourceState;
-  updatedAt: number;
-  manualGuidance?: string | null;
-}
-export interface DeviceRecoveryProfile {
+export interface DeviceRecoverySummary {
   version: number;
   deviceId: string;
   platform: TargetPlatformKind;
   defaultMode: ExitRestoreModeKind;
   defaultRetainKinds: ManagedResourceKind[];
-  records: ManagedResourceRecord[];
   revision: number;
   updatedAt: number;
+  activeCount: number;
+  retainedCount: number;
+  pendingCount: number;
+  conflictCount: number;
+  manualCount: number;
+  hasRestorable: boolean;
 }
 export interface DisconnectWithModeRequest {
   confirmed: boolean;
+  planId?: string;
   generation: number;
   changeSetDigest: string;
   mode: ExitRestoreMode;
@@ -222,6 +268,7 @@ export interface DisconnectWithModeResult {
 }
 export interface RestoreRetainedRequest {
   deviceId: string;
+  planId?: string;
   expectedRevision: number;
   changeSetDigest: string;
   mode: ExitRestoreMode;
@@ -339,9 +386,10 @@ export const remoteBackend = {
   openTargetConfig: (targetId:string) => invoke<void>("remote_bridge_open_target_config",{targetId}),
   launchMobaxterm: (targetId:string) => invoke<void>("remote_bridge_launch_mobaxterm", { targetId }),
   disconnectPreview: (mode: ExitRestoreMode) => invoke<RestorePreview>("remote_bridge_disconnect_preview", { mode }),
+  restoreRetainedPreview: (deviceId: string, platform: TargetPlatformKind | undefined, mode: ExitRestoreMode) => invoke<RestorePreview>("remote_bridge_restore_retained_preview", { deviceId, platform, mode }),
   disconnectWithMode: (request: DisconnectWithModeRequest) => invoke<DisconnectWithModeResult>("remote_bridge_disconnect_with_mode", { request }),
-  deviceRecoveryProfile: (deviceId: string, platform?: TargetPlatformKind) => invoke<DeviceRecoveryProfile>("remote_bridge_device_recovery_profile", { deviceId, platform }),
-  saveRestorePreference: (deviceId: string, platform: TargetPlatformKind | undefined, defaultMode: ExitRestoreModeKind, defaultRetainKinds: ManagedResourceKind[]) => invoke<DeviceRecoveryProfile>("remote_bridge_save_restore_preference", { deviceId, platform, defaultMode, defaultRetainKinds }),
+  deviceRecoveryProfile: (deviceId: string, platform?: TargetPlatformKind) => invoke<DeviceRecoverySummary>("remote_bridge_device_recovery_profile", { deviceId, platform }),
+  saveRestorePreference: (deviceId: string, platform: TargetPlatformKind | undefined, defaultMode: ExitRestoreModeKind, defaultRetainKinds: ManagedResourceKind[]) => invoke<DeviceRecoverySummary>("remote_bridge_save_restore_preference", { deviceId, platform, defaultMode, defaultRetainKinds }),
   restoreRetained: (request: RestoreRetainedRequest) => invoke<RestoreReport>("remote_bridge_restore_retained", { request }),
 };
 export function useRemoteBridge() {

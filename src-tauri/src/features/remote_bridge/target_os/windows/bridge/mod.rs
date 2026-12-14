@@ -13,7 +13,7 @@ mod authority;
 #[cfg(windows)]
 mod deadline;
 #[cfg(windows)]
-mod handshake;
+pub(in crate::features::remote_bridge) mod handshake;
 #[cfg(windows)]
 pub(in crate::features::remote_bridge) mod remote_terminal;
 pub(in crate::features::remote_bridge) mod safety;

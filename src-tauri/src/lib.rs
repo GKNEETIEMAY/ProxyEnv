@@ -111,6 +111,7 @@ pub fn run() {
             commands::remote_bridge::remote_bridge_connect,
             commands::remote_bridge::remote_bridge_disconnect,
             commands::remote_bridge::remote_bridge_disconnect_preview,
+            commands::remote_bridge::remote_bridge_restore_retained_preview,
             commands::remote_bridge::remote_bridge_disconnect_with_mode,
             commands::remote_bridge::remote_bridge_device_recovery_profile,
             commands::remote_bridge::remote_bridge_save_restore_preference,
