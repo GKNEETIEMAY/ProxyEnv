@@ -64,7 +64,7 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     }
     let mut state = lock()?;
     refresh(&mut state);
-    if state.child.is_none()
+    if !state.has_active_transport()
         || state
             .summary
             .target
@@ -106,7 +106,17 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     } else {
         EventAction::Disable
     };
-    let result = if change.enabled {
+    let is_windows_session = state.has_windows_session();
+    let result = if is_windows_session {
+        #[cfg(windows)]
+        {
+            set_windows_capability(&mut state, &change)
+        }
+        #[cfg(not(windows))]
+        {
+            Err("bridgeUnavailable".into())
+        }
+    } else if change.enabled {
         enable(&mut state, &change, cc_port, &fingerprint)
     } else {
         disable(
@@ -140,8 +150,9 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     state.extension_pending = None;
     sync_tool_states(&mut state.summary);
     refresh(&mut state);
-    let auto_proxy_test = change.enabled && change.capability == Capability::Proxy;
-    let auto_setup = change.enabled && change.capability == Capability::Cc;
+    let auto_proxy_test =
+        !is_windows_session && change.enabled && change.capability == Capability::Proxy;
+    let auto_setup = !is_windows_session && change.enabled && change.capability == Capability::Cc;
     if auto_setup {
         for tool in [
             tool_adapter::RemoteToolId::Codex,
@@ -171,6 +182,91 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
         });
     }
     Ok(snapshot)
+}
+
+#[cfg(windows)]
+fn set_windows_capability(state: &mut Store, change: &CapabilityChange) -> BridgeResult<()> {
+    let owner = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
+    if !owner.is_active() {
+        return Err("bridgeUnavailable".into());
+    }
+    match (change.capability, change.enabled) {
+        (Capability::Proxy, false) => {
+            if !owner.has_network_lane() {
+                return Err("bridgeUnavailable".into());
+            }
+            owner.set_relay_enabled(false);
+            let view = owner.view();
+            state.paused_proxy = state.summary.proxy.take();
+            state.summary.proxy_status = None;
+            state.proxy_status = Status::Disconnected;
+            state.summary.windows_bridge = Some(view);
+            Ok(())
+        }
+        (Capability::Proxy, true) => {
+            if !owner.has_network_lane() {
+                // Adding an unverified network lane without SSH -R + listener + receipt is forbidden.
+                return Err("reconnectRequired".into());
+            }
+            let endpoint = state.paused_proxy.clone().ok_or("relayUnavailable")?;
+            if !listening(&endpoint.local) {
+                return Err("proxyUnavailable".into());
+            }
+            if Some(change.expected_revision) != state.summary.active_proxy_revision {
+                return Err("activeChanged".into());
+            }
+            let bound_identity = state.bound_proxy_client_identity.clone();
+            verify_bound_proxy_context(
+                change.expected_revision,
+                Some(&endpoint.local),
+                bound_identity.as_deref(),
+            )?;
+            let owner = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
+            owner.ensure_migration_authorized()?;
+            owner.set_relay_enabled(true);
+            let view = owner.view();
+            state.summary.proxy = state.paused_proxy.take();
+            state.summary.proxy_status = Some(Status::Connected);
+            state.proxy_status = Status::Connected;
+            state.summary.windows_bridge = Some(view);
+            Ok(())
+        }
+        (Capability::Cc, false) => {
+            if !owner.has_ai_lane() {
+                return Err("ccUnavailable".into());
+            }
+            owner.set_ai_lane_enabled(false)?;
+            let view = owner.view();
+            state.paused_cc = state.summary.cc.take();
+            state.summary.cc_status = None;
+            state.cc_status = Status::Disconnected;
+            state.ai_migration_state = AiMigrationState::Idle;
+            state.summary.ai_migration_state = None;
+            state.summary.ai_migration_candidate = None;
+            state.summary.windows_bridge = Some(view);
+            Ok(())
+        }
+        (Capability::Cc, true) => {
+            if !owner.has_ai_lane() {
+                // Never fabricate a verified remote AI forward without full SSH -R + listener + receipt.
+                return Err("reconnectRequired".into());
+            }
+            let endpoint = state.paused_cc.clone().ok_or("relayUnavailable")?;
+            if !listening(&endpoint.local) {
+                return Err("ccUnavailable".into());
+            }
+            owner.ensure_migration_authorized()?;
+            owner.set_ai_lane_enabled(true)?;
+            let view = owner.view();
+            state.summary.cc = state.paused_cc.take();
+            state.summary.cc_status = Some(Status::Connected);
+            state.cc_status = Status::Connected;
+            state.ai_migration_state = AiMigrationState::Idle;
+            state.summary.ai_migration_state = Some(AiMigrationState::Idle);
+            state.summary.windows_bridge = Some(view);
+            Ok(())
+        }
+    }
 }
 
 fn network_setup(

@@ -5063,3 +5063,331 @@ fn dfd_f27_f28_f29_real_fingerprint_same_ip_ambiguity_pid_reuse_and_key_init_rol
     assert!(final_ak.contains(pre_existing));
     assert!(final_ak.contains(&init_ok.canonical_line));
 }
+
+/// DF-E (F30 / F31 / F32 / F33 / F34): Real Windows production pipeline covering
+/// Network-only, AI-only (ZERO ActiveProxyStore dependency), Both with
+/// independent lane teardown and shared parent cutoff revocation, CC Switch
+/// port migration + hijack rejection, and honest managed terminal boundary.
+#[test]
+fn dfe_f30_f31_f32_f33_f34_windows_network_only_ai_only_both_hotplug_and_honest_pty() {
+    use super::transport::{
+        establish_windows_bridge_with_plan_at, WindowsAiPlanInput, WindowsCapabilityPlan,
+    };
+    use crate::features::remote_bridge::{
+        ai_policy::{AiRoutePolicy, AiToolScope},
+        authenticated_relay::AiRouteMetadata,
+        cc_compatibility::CcContractId,
+        target_os::{WindowsAiState, WindowsTerminalState},
+    };
+    use std::collections::HashMap;
+
+    let root = TempDirGuard::new("dfe-win-prod");
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let (bound, effective, key_path) =
+        make_bound_target_with_real_ssh_g(root.path(), "10.0.0.55", "winuser", 2222, &blob, "");
+
+    let (proxy_upstream, proxy_hits, stop_proxy) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let (cc_upstream_1, cc_hits_1, stop_cc_1) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let (cc_upstream_2, cc_hits_2, stop_cc_2) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let proxy_ctx = make_active_proxy_context(&proxy_upstream, 21, "client:clash-verge:2222");
+
+    // Map remote_port -> local verification-gated ingress port so Both mode verifies TWO tunnels!
+    let port_map: Arc<std::sync::Mutex<HashMap<u16, u16>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let port_map_for_receipt = Arc::clone(&port_map);
+
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
+    let engine = Arc::new(engine.with_test_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |remote_port, payload| {
+            let ingress = *port_map_for_receipt
+                .lock()
+                .unwrap()
+                .get(&remote_port)
+                .ok_or_else(|| "windowsForwardReceiptFailed".to_owned())?;
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress))
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            stream
+                .write_all(payload)
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Ok(())
+        })),
+        Some(Arc::new(|_, _, _| Ok(()))),
+    ));
+    let server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+
+    let data_root = root.path().join("data");
+    let (client_pub, _) = init_test_client_key(&data_root);
+    let now = unix_now();
+    let mut payload = make_enrollment_payload_with_client(
+        "rev-dfe-01",
+        "10.0.0.55",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    payload.capabilities = vec!["network".into(), "ai".into()];
+    let bundle = engine.enroll(payload).expect("enroll network+ai");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "dfe.json");
+
+    let make_spawner = || {
+        let map = Arc::clone(&port_map);
+        let fp_owned = fp.clone();
+        let kp_owned = key_path.clone();
+        move |args: &[String; 7], _deadline: Instant, _c: Option<&AtomicBool>| {
+            let spec = &args[5];
+            let parts: Vec<&str> = spec.split(':').collect();
+            let remote_port: u16 = parts[1].parse().unwrap();
+            let ingress_port: u16 = parts[3].parse().unwrap();
+            map.lock().unwrap().insert(remote_port, ingress_port);
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.55", &fp_owned, &kp_owned),
+            })
+        }
+    };
+
+    let make_ai_meta = |install: &str, rev: u64| AiRouteMetadata {
+        instance_id: Some("cc-inst-01".into()),
+        install_identity: Some(install.into()),
+        cc_service_revision: rev,
+        policy: AiRoutePolicy {
+            contract_id: CcContractId::V4_0_51,
+            tool_scope: AiToolScope::all(),
+        },
+    };
+
+    let send_http_ping = |port: u16, token: Option<&str>| -> Option<String> {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        let req = match token {
+            Some(tok) => format!(
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nX-ProxyEnv-Session: {tok}\r\nConnection: close\r\n\r\n"
+            ),
+            None => "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n".to_owned(),
+        };
+        s.write_all(req.as_bytes()).ok()?;
+        let mut resp = String::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if resp.contains("PONG") || resp.len() >= 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if resp.is_empty() {
+            None
+        } else {
+            Some(resp)
+        }
+    };
+
+    // === F31: AI-only WITHOUT ActiveProxyStore (proxy_context = None) ===
+    let staged_ai_only = establish_windows_bridge_with_plan_at(
+        &data_root,
+        &bound,
+        &effective,
+        1,
+        WindowsCapabilityPlan::AiOnly {
+            ai: WindowsAiPlanInput {
+                remote_ai_port: 18821,
+                local_cc_upstream: cc_upstream_1.clone(),
+                metadata: make_ai_meta("install:cc-main", 1),
+            },
+        },
+        None,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        make_spawner(),
+    )
+    .expect("F31 AI-only must succeed without ActiveProxyStore");
+    assert_eq!(staged_ai_only.remote_port(), None);
+    assert_eq!(staged_ai_only.ai_remote_port(), Some(18821));
+    let mut ai_owner = staged_ai_only.activate().expect("activate AI-only");
+    assert!(!ai_owner.has_network_lane());
+    assert!(ai_owner.has_ai_lane());
+    assert!(ai_owner.is_active());
+    assert_eq!(ai_owner.ai_remote_port(), Some(18821));
+    assert_eq!(ai_owner.view().ai, WindowsAiState::Prepared);
+
+    let ai_ingress = ai_owner.ai_lane().unwrap().local_ingress_port();
+    let ai_token = ai_owner.ai_lane().unwrap().token().to_owned();
+    let ai_resp = send_http_ping(ai_ingress, Some(&ai_token)).expect("AI-only HTTP response");
+    assert!(ai_resp.contains("PONG"), "AI-only response: {ai_resp}");
+    assert_eq!(cc_hits_1.load(Ordering::SeqCst), 1);
+
+    let (rep_ai, leftover_ai) =
+        ai_owner.close(End::Cancelled, Instant::now() + Duration::from_secs(3));
+    assert!(rep_ai.is_complete(), "{rep_ai:?}");
+    assert!(leftover_ai.is_none());
+
+    // === F30 + F32 + F33 + F34: Both lanes (Network + AI) ===
+    let staged_both = establish_windows_bridge_with_plan_at(
+        &data_root,
+        &bound,
+        &effective,
+        2,
+        WindowsCapabilityPlan::Both {
+            remote_proxy_port: 18810,
+            expected_proxy_revision: 21,
+            ai: WindowsAiPlanInput {
+                remote_ai_port: 18822,
+                local_cc_upstream: cc_upstream_1.clone(),
+                metadata: make_ai_meta("install:cc-main", 2),
+            },
+        },
+        Some(&proxy_ctx),
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        make_spawner(),
+    )
+    .expect("F32 Both lanes must stage & verify two real forwards");
+    assert_eq!(staged_both.remote_port(), Some(18810));
+    assert_eq!(staged_both.ai_remote_port(), Some(18822));
+
+    let mut both_owner = staged_both.activate().expect("activate Both");
+    assert!(both_owner.has_network_lane());
+    assert!(both_owner.has_ai_lane());
+    let net_port = both_owner.ingress_port().expect("network ingress");
+    let ai_port = both_owner.ai_lane().unwrap().local_ingress_port();
+    let ai_tok = both_owner.ai_lane().unwrap().token().to_owned();
+
+    // Both lanes forward real traffic independently
+    assert!(send_http_ping(net_port, None)
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert!(send_http_ping(ai_port, Some(&ai_tok))
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(cc_hits_1.load(Ordering::SeqCst), 2);
+
+    // === F34: Managed terminal stays honestly unavailable & never disrupts live lanes ===
+    const {
+        assert!(!super::remote_terminal::WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE);
+    }
+    assert_eq!(
+        both_owner.view().terminal,
+        WindowsTerminalState::Unavailable
+    );
+    assert_eq!(
+        both_owner
+            .launch_managed_terminal(RemoteWindowsShell::WindowsPowerShell51, None)
+            .unwrap_err(),
+        "windowsSupervisionOwnershipRequired"
+    );
+    assert!(both_owner.has_network_lane());
+    assert!(both_owner.has_ai_lane());
+
+    // === F33: CC Switch port migration works & rejects hijack/non-loopback/untrusted ===
+    assert_eq!(
+        both_owner
+            .migrate_ai_lane_upstream(
+                ProxyEndpoint {
+                    host: "192.168.1.20".into(),
+                    port: 15721,
+                    protocol: ProxyProtocol::Http,
+                },
+                make_ai_meta("install:cc-main", 3),
+                false,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err(),
+        "ccNonLoopbackUnsupported"
+    );
+    assert_eq!(
+        both_owner
+            .migrate_ai_lane_upstream(
+                cc_upstream_2.clone(),
+                make_ai_meta("install:other-hijack", 3),
+                false,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err(),
+        "ccInstanceSwitchRequired"
+    );
+    assert_eq!(
+        both_owner
+            .migrate_ai_lane_upstream(
+                cc_upstream_2.clone(),
+                make_ai_meta("", 3),
+                true,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err(),
+        "ccUntrustedProcess"
+    );
+    let mig_binding = both_owner
+        .migrate_ai_lane_upstream(
+            cc_upstream_2.clone(),
+            make_ai_meta("install:cc-main", 3),
+            false,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("legal same-install CC Switch port migration must succeed");
+    assert!(mig_binding.route_generation >= 2);
+    assert!(send_http_ping(ai_port, Some(&ai_tok))
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(cc_hits_2.load(Ordering::SeqCst), 1);
+
+    // === F32: Disabling ONLY Network lane keeps AI lane alive! ===
+    both_owner
+        .disable_network_lane(Instant::now() + Duration::from_secs(2))
+        .expect("disable only network lane");
+    assert!(!both_owner.has_network_lane());
+    assert!(both_owner.has_ai_lane());
+    assert!(both_owner.is_active());
+    assert!(send_http_ping(ai_port, Some(&ai_tok))
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(cc_hits_2.load(Ordering::SeqCst), 2);
+
+    // === F32: Parent cutoff expiry/revocation immediately kills remaining AI lane! ===
+    both_owner.force_cutoff_expired_for_test();
+    assert!(
+        send_http_ping(ai_port, Some(&ai_tok)).is_none(),
+        "parent cutoff expiry must immediately cut off AI lane"
+    );
+    assert_eq!(cc_hits_2.load(Ordering::SeqCst), 2);
+
+    let (rep_both, leftover_both) =
+        both_owner.close(End::Expired, Instant::now() + Duration::from_secs(3));
+    assert!(rep_both.is_complete(), "{rep_both:?}");
+    assert!(leftover_both.is_none());
+
+    stop_proxy.store(true, Ordering::Release);
+    stop_cc_1.store(true, Ordering::Release);
+    stop_cc_2.store(true, Ordering::Release);
+}

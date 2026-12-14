@@ -616,10 +616,7 @@ impl Store {
             true
         }
     }
-    pub(super) fn has_active_transport(&self) -> bool {
-        if self.child.is_some() {
-            return true;
-        }
+    pub(super) fn has_windows_session(&self) -> bool {
         #[cfg(windows)]
         {
             self.windows_session.is_some()
@@ -628,6 +625,9 @@ impl Store {
         {
             false
         }
+    }
+    pub(super) fn has_active_transport(&self) -> bool {
+        self.child.is_some() || self.has_windows_session()
     }
 }
 // Every Store access uses this guard, including monitor/reconnect try_lock paths.
@@ -3583,16 +3583,62 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                     Some(std::sync::Arc::clone(&cancel)),
                 )?;
                 if probe.platform == TargetPlatform::Windows {
-                    if request.cc_port.is_some() {
-                        return Err("windowsAiUnsupported".into());
-                    }
-                    let remote_port = request.proxy_port.ok_or("noCapability")?;
+                    let ai_plan = if let Some(cc_endpoint) = next.cc.as_ref() {
+                        let meta = {
+                            let state = store().lock().map_err(|_| "stateUnavailable")?;
+                            let obs = state
+                                .cc_service
+                                .current_observation()
+                                .filter(|obs| {
+                                    obs.local_port == cc_endpoint.local.port
+                                        && obs.is_authorized_for_ai()
+                                })
+                                .ok_or("ccUnavailable")?;
+                            let contract_id = obs.contract_id.ok_or("ccUnavailable")?;
+                            authenticated_relay::AiRouteMetadata {
+                                instance_id: obs.instance_id.clone(),
+                                install_identity: obs.install_identity.clone(),
+                                cc_service_revision: state.cc_service.published_ticket(),
+                                policy: ai_policy::AiRoutePolicy {
+                                    contract_id,
+                                    tool_scope: ai_policy::AiToolScope::all(),
+                                },
+                            }
+                        };
+                        Some(target_os::windows_bridge::transport::WindowsAiPlanInput {
+                            remote_ai_port: cc_endpoint.remote_port,
+                            local_cc_upstream: cc_endpoint.local.clone(),
+                            metadata: meta,
+                        })
+                    } else {
+                        None
+                    };
+                    let plan = match (request.proxy_port, ai_plan) {
+                        (Some(remote_proxy_port), None) => {
+                            target_os::windows_bridge::transport::WindowsCapabilityPlan::NetworkOnly {
+                                remote_proxy_port,
+                                expected_proxy_revision: request.expected_revision,
+                            }
+                        }
+                        (None, Some(ai)) => {
+                            target_os::windows_bridge::transport::WindowsCapabilityPlan::AiOnly {
+                                ai,
+                            }
+                        }
+                        (Some(remote_proxy_port), Some(ai)) => {
+                            target_os::windows_bridge::transport::WindowsCapabilityPlan::Both {
+                                remote_proxy_port,
+                                expected_proxy_revision: request.expected_revision,
+                                ai,
+                            }
+                        }
+                        (None, None) => return Err("noCapability".into()),
+                    };
                     let staged =
-                        target_os::windows_bridge::transport::establish_windows_network_bridge(
+                        target_os::windows_bridge::transport::establish_windows_bridge_with_plan(
                             &request.target_id,
                             generation,
-                            remote_port,
-                            request.expected_revision,
+                            plan,
                             &probe.windows_probe,
                             Some(cancel.as_ref()),
                         )?;
@@ -3602,19 +3648,21 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                     {
                         return Err("sshConfigChanged".into());
                     }
-                    verify_bound_proxy_context(
-                        request.expected_revision,
-                        Some(staged.bound_proxy_endpoint()),
-                        staged.bound_proxy_client_identity(),
-                    )?;
-                    let (_, rechecked_identity) = preview_with_binding(&request)?;
-                    if rechecked_identity != bound_proxy_client_identity {
-                        return Err("activeChanged".into());
+                    if request.proxy_port.is_some() {
+                        verify_bound_proxy_context(
+                            request.expected_revision,
+                            staged.bound_proxy_endpoint(),
+                            staged.bound_proxy_client_identity(),
+                        )?;
+                        let (_, rechecked_identity) = preview_with_binding(&request)?;
+                        if rechecked_identity != bound_proxy_client_identity {
+                            return Err("activeChanged".into());
+                        }
                     }
                     next.target_platform = Some(TargetPlatform::Windows);
                     next.status = Status::Connected;
-                    next.proxy_status = Some(Status::Connected);
-                    next.cc_status = None;
+                    next.proxy_status = next.proxy.as_ref().map(|_| Status::Connected);
+                    next.cc_status = next.cc.as_ref().map(|_| Status::Connected);
                     next.post_connect_status = PostConnectStatus::Ready;
                     next.session_environment_state = RuntimeState::Ready;
                     next.vscode_state = RuntimeState::Ready;
@@ -3791,16 +3839,43 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                 match staged.activate() {
                     Ok(owner) => {
                         summary.windows_bridge = Some(owner.view());
-                        summary.route_generation = Some(owner.current_route_generation());
-                        summary.network_migration_state = Some(NetworkMigrationState::Idle);
+                        summary.route_generation = owner
+                            .has_network_lane()
+                            .then(|| owner.current_route_generation());
+                        summary.ai_route_generation = owner.ai_route_generation();
+                        summary.network_migration_state =
+                            summary.proxy.as_ref().map(|_| NetworkMigrationState::Idle);
                         summary.network_migration_candidate = None;
+                        summary.ai_migration_state =
+                            summary.cc.as_ref().map(|_| AiMigrationState::Idle);
+                        summary.ai_migration_candidate = None;
                         state.network_migration_state = NetworkMigrationState::Idle;
                         state.migration_in_flight = None;
+                        state.ai_migration_state = AiMigrationState::Idle;
+                        state.ai_migration_in_flight = None;
+                        state.bound_cc_instance = summary.cc.as_ref().and_then(|cc| {
+                            let rev = state.cc_service.published_ticket();
+                            state
+                                .cc_service
+                                .current_observation()
+                                .filter(|obs| obs.local_port == cc.local.port)
+                                .and_then(|obs| obs.to_bound_instance(rev, rev))
+                        });
                         state.bound_proxy_client_identity = bound_proxy_client_identity;
+                        let has_proxy = summary.proxy.is_some();
+                        let has_cc = summary.cc.is_some();
                         state.summary = *summary;
                         state.last_request = Some(request.clone());
-                        state.proxy_status = Status::Connected;
-                        state.cc_status = Status::Disconnected;
+                        state.proxy_status = if has_proxy {
+                            Status::Connected
+                        } else {
+                            Status::Disconnected
+                        };
+                        state.cc_status = if has_cc {
+                            Status::Connected
+                        } else {
+                            Status::Disconnected
+                        };
                         state.windows_session = Some(owner);
                         state.ssh_auth = SshAuthState {
                             mode: SshAuthMode::NonInteractive,

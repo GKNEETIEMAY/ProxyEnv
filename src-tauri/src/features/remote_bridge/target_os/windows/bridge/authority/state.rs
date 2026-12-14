@@ -43,6 +43,10 @@ pub struct AuthorityReviewRecord {
     pub enrollment: OwnerEnrollmentPayload,
     pub sequence: u64,
     pub revoked: bool,
+    #[serde(default)]
+    pub last_status_issued: Option<u64>,
+    #[serde(default)]
+    pub last_status_expires: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

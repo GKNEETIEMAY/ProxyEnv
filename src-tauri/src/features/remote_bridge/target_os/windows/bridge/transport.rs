@@ -48,7 +48,7 @@ use super::{
     },
 };
 use crate::features::{
-    proxy::{active, plan as proxy_plan, ProxyEndpoint},
+    proxy::{active, plan as proxy_plan, ProxyEndpoint, ProxyProtocol},
     remote_bridge::{
         authenticated_relay::{
             AiRouteMetadata, AuthenticatedRelay, RelayClose, RelayGateState, RelayRevoker,
@@ -207,8 +207,45 @@ impl WindowsShutdownReport {
     }
 }
 
+/// Unverified candidate AI remote port & local CC Switch upstream input
+/// passed to the Windows production bridge planner (DF-E R01 / F31 / F32).
+/// `VerifiedRemoteAiEndpoint` is ONLY produced after full SSH forward,
+/// listener audit, and end-to-end receipt verification succeed.
+#[derive(Clone, Debug)]
+pub(in crate::features::remote_bridge) struct WindowsAiPlanInput {
+    pub remote_ai_port: u16,
+    pub local_cc_upstream: ProxyEndpoint,
+    pub metadata: AiRouteMetadata,
+}
+
+/// Authorized capability plan for establishing a Windows production bridge
+/// (`NetworkOnly`, `AiOnly` without requiring a general proxy, or `Both`).
+#[derive(Clone, Debug)]
+pub(in crate::features::remote_bridge) enum WindowsCapabilityPlan {
+    NetworkOnly {
+        remote_proxy_port: u16,
+        expected_proxy_revision: u64,
+    },
+    AiOnly {
+        ai: WindowsAiPlanInput,
+    },
+    Both {
+        remote_proxy_port: u16,
+        expected_proxy_revision: u64,
+        ai: WindowsAiPlanInput,
+    },
+}
+
+struct StagedAiLane {
+    frozen: FrozenResources,
+    ssh_process: OwnedProcess,
+    relay: AuthenticatedRelay,
+    verified_remote: VerifiedRemoteAiEndpoint,
+    install_identity: Option<String>,
+}
+
 /// Staged, verified Windows session built completely outside `Store` lock.
-/// Upstream proxy traffic stays strictly blocked until `commit_and_activate()`
+/// Upstream proxy & AI traffic stay strictly blocked until `activate()`
 /// succeeds under `Store` lock.
 pub(in crate::features::remote_bridge) struct StagedWindowsSession {
     target_id: String,
@@ -219,13 +256,14 @@ pub(in crate::features::remote_bridge) struct StagedWindowsSession {
     history_dir: PathBuf,
     lifecycle: OwnedPolicyLifecycle,
     lease: OwnedRecord,
-    frozen: FrozenResources,
-    ssh_process: OwnedProcess,
-    relay: AuthenticatedRelay,
-    verified_endpoint: VerifiedRemoteEndpoint,
-    bound_proxy_endpoint: ProxyEndpoint,
-    bound_proxy_revision: u64,
+    frozen: Option<FrozenResources>,
+    ssh_process: Option<OwnedProcess>,
+    relay: Option<AuthenticatedRelay>,
+    verified_endpoint: Option<VerifiedRemoteEndpoint>,
+    bound_proxy_endpoint: Option<ProxyEndpoint>,
+    bound_proxy_revision: Option<u64>,
     bound_proxy_client_identity: Option<String>,
+    staged_ai: Option<StagedAiLane>,
     supported_shells: Vec<RemoteWindowsShell>,
 }
 
@@ -234,15 +272,28 @@ impl StagedWindowsSession {
         &self.target_fingerprint
     }
 
-    pub(in crate::features::remote_bridge) fn remote_port(&self) -> u16 {
-        self.verified_endpoint.remote_port()
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn remote_port(&self) -> Option<u16> {
+        self.verified_endpoint
+            .as_ref()
+            .map(VerifiedRemoteEndpoint::remote_port)
     }
 
-    pub(in crate::features::remote_bridge) fn bound_proxy_endpoint(&self) -> &ProxyEndpoint {
-        &self.bound_proxy_endpoint
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn ai_remote_port(&self) -> Option<u16> {
+        self.staged_ai
+            .as_ref()
+            .map(|lane| lane.verified_remote.remote_port())
     }
 
-    pub(in crate::features::remote_bridge) fn bound_proxy_revision(&self) -> u64 {
+    pub(in crate::features::remote_bridge) fn bound_proxy_endpoint(
+        &self,
+    ) -> Option<&ProxyEndpoint> {
+        self.bound_proxy_endpoint.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn bound_proxy_revision(&self) -> Option<u64> {
         self.bound_proxy_revision
     }
 
@@ -250,11 +301,12 @@ impl StagedWindowsSession {
         self.bound_proxy_client_identity.as_deref()
     }
 
-    /// Attaches the lock-free `AuthorizationCutoff` to the relay, unlocks the
-    /// verification gate, and starts the decoupled hard-deadline enforcer +
-    /// status refresh controller (C-F08). Must ONLY be called after final
-    /// Store-locked generation/proxy/update checks pass.
-    pub(in crate::features::remote_bridge) fn activate(self) -> BridgeResult<WindowsSessionOwner> {
+    /// Attaches the shared lock-free `AuthorizationCutoff` to whichever verified
+    /// lane(s) were staged, unlocks their verification gates, and starts the
+    /// decoupled hard-deadline enforcer + status refresh controller (C-F08 / DF-E).
+    pub(in crate::features::remote_bridge) fn activate(
+        mut self,
+    ) -> BridgeResult<WindowsSessionOwner> {
         let now = clock_now();
         let (initial_exp_unix, initial_exp_mono) = self
             .lifecycle
@@ -277,10 +329,54 @@ impl StagedWindowsSession {
             max_unix_cap,
             max_mono_cap,
         ));
-        self.relay
-            .attach_authorization_cutoff(Arc::clone(&cutoff))?;
-        let revoker = self.relay.revocation_handle();
-        self.relay.unlock_verified_general_proxy()?;
+
+        let both_lanes = self.relay.is_some() && self.staged_ai.is_some();
+        if let Some(relay) = self.relay.as_ref() {
+            if both_lanes {
+                // Both lanes present: observe shared cutoff so disabling ONLY one lane
+                // never kills the sibling lane; parent close/expiry revokes cutoff directly.
+                relay.attach_observed_authorization_cutoff(Arc::clone(&cutoff))?;
+            } else {
+                relay.attach_authorization_cutoff(Arc::clone(&cutoff))?;
+            }
+            relay.unlock_verified_general_proxy()?;
+        }
+        let ai_lane = if let Some(staged_ai) = self.staged_ai.take() {
+            if both_lanes {
+                staged_ai
+                    .relay
+                    .attach_observed_authorization_cutoff(Arc::clone(&cutoff))?;
+            } else {
+                staged_ai
+                    .relay
+                    .attach_authorization_cutoff(Arc::clone(&cutoff))?;
+            }
+            staged_ai.relay.unlock_verified_general_proxy()?;
+            Some(WindowsAiLane {
+                relay: staged_ai.relay,
+                ssh_process: Some(staged_ai.ssh_process),
+                frozen: Some(staged_ai.frozen),
+                remote_endpoint: staged_ai.verified_remote,
+                install_identity: staged_ai.install_identity,
+                state: WindowsAiState::Prepared,
+            })
+        } else {
+            None
+        };
+
+        let revoker = self
+            .relay
+            .as_ref()
+            .map(AuthenticatedRelay::revocation_handle)
+            .or_else(|| ai_lane.as_ref().map(|lane| lane.relay.revocation_handle()))
+            .ok_or("noCapability")?;
+
+        let primary_remote_port = self
+            .verified_endpoint
+            .as_ref()
+            .map(VerifiedRemoteEndpoint::remote_port)
+            .or_else(|| ai_lane.as_ref().map(WindowsAiLane::remote_port))
+            .ok_or("noCapability")?;
 
         let lifecycle = Arc::new(Mutex::new(self.lifecycle));
         let wd_scope = LeaseScope {
@@ -291,7 +387,7 @@ impl StagedWindowsSession {
             host_key_sha256: self.enrolled.host_key_sha256,
             config_fingerprint: self.target_fingerprint.clone(),
             generation: self.generation,
-            remote_port: self.verified_endpoint.remote_port(),
+            remote_port: primary_remote_port,
         };
         let deadline_controller = WindowsDeadlineController::start(
             Arc::clone(&cutoff),
@@ -313,17 +409,21 @@ impl StagedWindowsSession {
             history_dir: self.history_dir,
             lifecycle,
             cutoff,
-            frozen: Some(self.frozen),
-            ssh_process: Some(self.ssh_process),
-            relay: Some(self.relay),
+            frozen: self.frozen,
+            ssh_process: self.ssh_process,
+            relay: self.relay,
             revoker,
-            verified_endpoint: Some(self.verified_endpoint),
-            bound_proxy_endpoint: self.bound_proxy_endpoint,
-            bound_proxy_revision: self.bound_proxy_revision,
+            verified_endpoint: self.verified_endpoint,
+            bound_proxy_endpoint: self.bound_proxy_endpoint.unwrap_or(ProxyEndpoint {
+                host: "127.0.0.1".to_owned(),
+                port: 0,
+                protocol: ProxyProtocol::Unknown,
+            }),
+            bound_proxy_revision: self.bound_proxy_revision.unwrap_or(0),
             bound_proxy_client_identity: self.bound_proxy_client_identity,
             supported_shells: self.supported_shells,
             terminal: RemoteTerminalSlot::new_unavailable(),
-            ai_lane: None,
+            ai_lane,
             transport_state: WindowsTransportState::Connected,
             deadline_controller,
             last_shutdown: None,
@@ -331,21 +431,36 @@ impl StagedWindowsSession {
     }
 
     /// Cleanly tears down staged resources if commit is aborted before activation.
+    #[allow(dead_code)]
     pub(in crate::features::remote_bridge) fn abort(mut self, deadline: Instant) {
-        self.relay.revoke();
-        let _ = self.ssh_process.close_until(deadline);
-        let _ = self.relay.close_until(deadline);
-        let _ = self.frozen.retire_until(deadline);
+        if let Some(mut relay) = self.relay.take() {
+            relay.revoke();
+            let _ = relay.close_until(deadline);
+        }
+        if let Some(mut proc) = self.ssh_process.take() {
+            let _ = proc.close_until(deadline);
+        }
+        if let Some(frozen) = self.frozen.take() {
+            let _ = frozen.retire_until(deadline);
+        }
+        if let Some(mut ai) = self.staged_ai.take() {
+            ai.relay.revoke();
+            let _ = ai.ssh_process.close_until(deadline);
+            let _ = ai.relay.close_until(deadline);
+            let _ = ai.frozen.retire_until(deadline);
+        }
     }
 }
 
 /// Independent Windows AI lane owned directly inside `WindowsSessionOwner`
-/// (D-F07 + D-F09): reuses `AuthenticatedRelay` (`RelayMode::AiHttp`), shares
-/// the session's lock-free `AuthorizationCutoff`, keeps `VerifiedRemoteAiEndpoint`
-/// compile-time isolated from local relay ports, and hot-plugs independently
-/// without tearing down the Windows network lane.
+/// (D-F07 + D-F09 + DF-E): owns its own verified SSH forward, frozen files,
+/// and `AuthenticatedRelay` (`RelayMode::AiHttp`), observes the shared
+/// lock-free `AuthorizationCutoff`, keeps `VerifiedRemoteAiEndpoint` isolated
+/// from local relay ports, and hot-plugs independently of the network lane.
 pub(in crate::features::remote_bridge) struct WindowsAiLane {
     relay: AuthenticatedRelay,
+    ssh_process: Option<OwnedProcess>,
+    frozen: Option<FrozenResources>,
     remote_endpoint: VerifiedRemoteAiEndpoint,
     install_identity: Option<String>,
     state: WindowsAiState,
@@ -419,18 +534,30 @@ impl WindowsSessionOwner {
         self.relay.as_ref().map(AuthenticatedRelay::port)
     }
 
-    pub(in crate::features::remote_bridge) fn is_active(&self) -> bool {
-        self.deadline_controller.is_allowed_now()
-            && !self.revoker.is_revoked()
-            && self.transport_state == WindowsTransportState::Connected
-            && self
-                .ssh_process
-                .as_ref()
-                .is_some_and(|proc| matches!(proc.is_running(), Ok(true)))
+    pub(in crate::features::remote_bridge) fn has_network_lane(&self) -> bool {
+        self.ssh_process
+            .as_ref()
+            .is_some_and(|proc| matches!(proc.is_running(), Ok(true)))
             && self
                 .relay
                 .as_ref()
                 .is_some_and(AuthenticatedRelay::is_running)
+    }
+
+    pub(in crate::features::remote_bridge) fn has_ai_lane(&self) -> bool {
+        self.ai_lane.as_ref().is_some_and(|lane| {
+            lane.relay.is_running()
+                && lane
+                    .ssh_process
+                    .as_ref()
+                    .is_none_or(|proc| matches!(proc.is_running(), Ok(true)))
+        })
+    }
+
+    pub(in crate::features::remote_bridge) fn is_active(&self) -> bool {
+        self.deadline_controller.is_allowed_now()
+            && self.transport_state == WindowsTransportState::Connected
+            && (self.has_network_lane() || self.has_ai_lane())
     }
 
     pub(in crate::features::remote_bridge) fn verified_endpoint(
@@ -485,6 +612,52 @@ impl WindowsSessionOwner {
             .map_or(0, AuthenticatedRelay::route_generation)
     }
 
+    pub(in crate::features::remote_bridge) fn ai_route_generation(&self) -> Option<u64> {
+        self.ai_lane
+            .as_ref()
+            .map(|lane| lane.relay.route_generation())
+    }
+
+    pub(in crate::features::remote_bridge) fn ai_remote_port(&self) -> Option<u16> {
+        self.ai_lane.as_ref().map(WindowsAiLane::remote_port)
+    }
+
+    pub(in crate::features::remote_bridge) fn ai_migration_handle(
+        &self,
+    ) -> BridgeResult<RouteMigrationHandle> {
+        if !self.enrolled.allows_ai() {
+            return Err("windowsAiUnsupported".into());
+        }
+        self.ensure_migration_authorized()?;
+        self.ai_lane
+            .as_ref()
+            .filter(|lane| lane.relay.is_running())
+            .map(|lane| lane.relay.migration_handle())
+            .ok_or_else(|| "relayUnavailable".into())
+    }
+
+    pub(in crate::features::remote_bridge) fn commit_ai_relay_migration(
+        &mut self,
+        expected_staged_generation: u64,
+        next_upstream: ProxyEndpoint,
+        next_metadata: AiRouteMetadata,
+    ) -> BridgeResult<RouteBinding> {
+        if !self.enrolled.allows_ai() {
+            return Err("windowsAiUnsupported".into());
+        }
+        self.ensure_migration_authorized()?;
+        let lane = self.ai_lane.as_mut().ok_or("relayUnavailable")?;
+        let next_install = next_metadata.install_identity.clone();
+        let binding = lane.relay.commit_ai_route_migration(
+            expected_staged_generation,
+            next_upstream,
+            next_metadata,
+        )?;
+        lane.install_identity = next_install;
+        lane.state = WindowsAiState::Prepared;
+        Ok(binding)
+    }
+
     /// Verifies that this Windows production session still holds an active,
     /// non-revoked, non-expired authorization lease and verified remote endpoint
     /// before permitting any upstream migration step (DR03 + DR10 + DR-T16 + C-R06).
@@ -500,7 +673,7 @@ impl WindowsSessionOwner {
         &self,
     ) -> BridgeResult<()> {
         self.deadline_controller.check_allowed_now()?;
-        if !self.is_active() || self.verified_endpoint.is_none() {
+        if !self.is_active() || (self.verified_endpoint.is_none() && self.ai_lane.is_none()) {
             return Err(match self.invalidated_reason() {
                 Some(End::Revoked) => "windowsForwardPolicyRevoked".into(),
                 Some(End::Expired) => "windowsForwardPolicyExpired".into(),
@@ -582,15 +755,7 @@ impl WindowsSessionOwner {
             let _ = self.close(reason, Instant::now() + NORMAL_CLOSE_BUDGET);
             return false;
         }
-        let ssh_alive = self
-            .ssh_process
-            .as_ref()
-            .is_some_and(|proc| matches!(proc.is_running(), Ok(true)));
-        let relay_alive = self
-            .relay
-            .as_ref()
-            .is_some_and(AuthenticatedRelay::is_running);
-        if !ssh_alive || !relay_alive {
+        if !self.has_network_lane() && !self.has_ai_lane() {
             let _ = self.close(End::ProcessExited, Instant::now() + NORMAL_CLOSE_BUDGET);
             return false;
         }
@@ -621,7 +786,7 @@ impl WindowsSessionOwner {
             },
             ai: if !self.enrolled.allows_ai() {
                 WindowsAiState::Unavailable
-            } else if !self.deadline_controller.is_allowed_now() || self.revoker.is_revoked() {
+            } else if !self.deadline_controller.is_allowed_now() || self.cutoff.is_revoked() {
                 WindowsAiState::Invalidated
             } else if let Some(lane) = self.ai_lane.as_ref() {
                 lane.state
@@ -678,11 +843,46 @@ impl WindowsSessionOwner {
         relay.attach_observed_authorization_cutoff(Arc::clone(&self.cutoff))?;
         self.ai_lane = Some(WindowsAiLane {
             relay,
+            ssh_process: None,
+            frozen: None,
             remote_endpoint: verified_remote,
             install_identity,
             state: WindowsAiState::Prepared,
         });
         Ok(verified_remote)
+    }
+
+    /// Independently tears down ONLY the Windows network lane while keeping an
+    /// active Windows AI lane alive and uninterrupted (DF-E / F32).
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn disable_network_lane(
+        &mut self,
+        deadline: Instant,
+    ) -> BridgeResult<()> {
+        self.verified_endpoint = None;
+        let relay_ok = if let Some(mut relay) = self.relay.take() {
+            relay.revoke();
+            relay.close_until(deadline).complete()
+        } else {
+            true
+        };
+        let proc_ok = if let Some(mut proc) = self.ssh_process.take() {
+            let report = proc.close_until(deadline);
+            report.process_exited && report.job_empty
+        } else {
+            true
+        };
+        if let Some(frozen) = self.frozen.take() {
+            if proc_ok {
+                let _ = frozen.retire_until(deadline);
+            } else {
+                let _ = frozen.retire_unclosed(std::io::ErrorKind::TimedOut);
+            }
+        }
+        if !relay_ok || !proc_ok {
+            return Err("relayCleanupFailed".into());
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -720,8 +920,23 @@ impl WindowsSessionOwner {
     ) -> BridgeResult<()> {
         if let Some(mut lane) = self.ai_lane.take() {
             lane.relay.revoke();
+            let proc_ok = lane
+                .ssh_process
+                .take()
+                .map(|mut p| {
+                    let r = p.close_until(deadline);
+                    r.process_exited && r.job_empty
+                })
+                .unwrap_or(true);
             let report = lane.relay.close_until(deadline);
-            if !report.complete() {
+            if let Some(frozen) = lane.frozen.take() {
+                if proc_ok {
+                    let _ = frozen.retire_until(deadline);
+                } else {
+                    let _ = frozen.retire_unclosed(std::io::ErrorKind::TimedOut);
+                }
+            }
+            if !report.complete() || !proc_ok {
                 lane.state = WindowsAiState::CleanupIncomplete;
                 self.ai_lane = Some(lane);
                 return Err("relayCleanupFailed".into());
@@ -833,21 +1048,37 @@ impl WindowsSessionOwner {
             deadline
         };
 
-        // Step 1: Invalidate session, revoke lock-free cutoff & stop enforcer/refresh.
+        // Step 1: Invalidate session, revoke lock-free cutoff (immediately cuts BOTH lanes!) & stop enforcer/refresh.
         self.transport_state = WindowsTransportState::Closing;
         self.verified_endpoint = None;
+        self.cutoff.revoke();
         self.revoker.revoke();
         self.deadline_controller.stop_and_join(deadline);
         if let Ok(mut lc) = self.lifecycle.try_lock() {
             lc.stop();
         }
 
-        // Step 2: Confirm local relay gate revoked & active connections aborted (including optional AI lane).
+        // Step 2: Confirm local relay gate revoked & active connections aborted (including optional AI lane SSH forward).
         self.revoker.revoke();
         let ai_lane_cleanup_ok = if let Some(mut lane) = self.ai_lane.take() {
             lane.relay.revoke();
+            let proc_ok = lane
+                .ssh_process
+                .take()
+                .map(|mut proc| {
+                    let report = proc.close_until(deadline);
+                    report.process_exited && report.job_empty
+                })
+                .unwrap_or(true);
             let report = lane.relay.close_until(deadline);
-            report.complete()
+            if let Some(frozen) = lane.frozen.take() {
+                if proc_ok {
+                    let _ = frozen.retire_until(deadline);
+                } else {
+                    let _ = frozen.retire_unclosed(std::io::ErrorKind::TimedOut);
+                }
+            }
+            report.complete() && proc_ok
         } else {
             true
         };
@@ -1044,9 +1275,42 @@ pub(super) fn project_enrollment_windows_view(approval: EnrollmentLookup) -> Win
     }
 }
 
-/// Production Windows network bridge establishment entry point.
+/// Production Windows bridge establishment entry point supporting
+/// `NetworkOnly`, `AiOnly` (without requiring `ActiveProxyStore`), and `Both`
+/// (DF-E R01 / F30 / F31 / F32).
 /// Runs completely outside `Store` lock using the real protected data root and
 /// real Windows system OpenSSH binary.
+pub(in crate::features::remote_bridge) fn establish_windows_bridge_with_plan(
+    target_id: &str,
+    generation: u64,
+    plan: WindowsCapabilityPlan,
+    platform: &WindowsTargetProbe,
+    cancelled: Option<&AtomicBool>,
+) -> BridgeResult<StagedWindowsSession> {
+    let root = production_data_root()?;
+    let (bound, effective) = BoundTarget::capture_with_effective(target_id, cancelled)?;
+    // F31: AI-only mode MUST NOT depend on ActiveProxyStore or general proxy availability.
+    let proxy_ctx = match &plan {
+        WindowsCapabilityPlan::AiOnly { .. } => None,
+        WindowsCapabilityPlan::NetworkOnly { .. } | WindowsCapabilityPlan::Both { .. } => {
+            Some(active::refresh_and_verify().map_err(|_| "proxyUnavailable")?)
+        }
+    };
+    establish_windows_bridge_with_plan_at(
+        &root,
+        &bound,
+        &effective,
+        generation,
+        plan,
+        proxy_ctx.as_ref(),
+        platform,
+        cancelled,
+        spawn_real_windows_ssh_forward,
+    )
+}
+
+/// Legacy single-lane network wrapper kept for compatibility with existing callers/tests.
+#[allow(dead_code)]
 pub(in crate::features::remote_bridge) fn establish_windows_network_bridge(
     target_id: &str,
     generation: u64,
@@ -1055,28 +1319,19 @@ pub(in crate::features::remote_bridge) fn establish_windows_network_bridge(
     platform: &WindowsTargetProbe,
     cancelled: Option<&AtomicBool>,
 ) -> BridgeResult<StagedWindowsSession> {
-    let root = production_data_root()?;
-    let (bound, effective) = BoundTarget::capture_with_effective(target_id, cancelled)?;
-    let proxy_ctx = active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
-    establish_windows_network_bridge_at(
-        &root,
-        &bound,
-        &effective,
+    establish_windows_bridge_with_plan(
+        target_id,
         generation,
-        remote_port,
-        expected_proxy_revision,
-        &proxy_ctx,
+        WindowsCapabilityPlan::NetworkOnly {
+            remote_proxy_port: remote_port,
+            expected_proxy_revision,
+        },
         platform,
         cancelled,
-        spawn_real_windows_ssh_forward,
     )
 }
 
-/// Full production admission & transport pipeline with injectable protected
-/// root and SSH launcher so isolated tests can exercise the real enrollment
-/// store, authority server, DPAPI policy storage, NTFS frozen resources,
-/// verification-gated relay, listener/receipt proofs, and hard-deadline
-/// watchdog without touching real remote hosts or user `%LOCALAPPDATA%`.
+/// Legacy single-lane network test pipeline wrapper kept for compatibility.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn establish_windows_network_bridge_at<FSpawn>(
     data_root: &Path,
@@ -1093,98 +1348,59 @@ pub(super) fn establish_windows_network_bridge_at<FSpawn>(
 where
     FSpawn: FnOnce(&[String; 7], Instant, Option<&AtomicBool>) -> BridgeResult<SpawnedSshTunnel>,
 {
-    if ssh::is_cancelled(cancelled) {
-        return Err("operationCancelled".into());
-    }
-    let WindowsTargetProbe::Confirmed { shell } = platform else {
-        return Err("remoteUnsupported".into());
-    };
-    if proxy_context.revision != expected_proxy_revision || !proxy_context.available {
-        return Err("activeChanged".into());
-    }
-    let candidate = proxy_context
-        .available_candidate()
-        .ok_or("proxyUnavailable")?;
-    let upstream = proxy_plan::validate_and_normalize_endpoint(&active::endpoint(candidate))
-        .map_err(|_| "proxyUnavailable")?;
-    let bound_proxy_client_identity = candidate
-        .client_identity
-        .clone()
-        .filter(|id| !id.is_empty());
-
-    let (host, account, ssh_port) = bound.endpoint_identity();
-    let now_sample = clock_now();
-
-    // 1. Load & verify out-of-band owner enrollment (REVIEWED_TEST_HOSTS stays empty).
-    let store = EnrollmentStore::open_at(data_root.to_path_buf());
-    let enrolled = store
-        .find_for_endpoint(host, account, ssh_port, now_sample.unix_seconds)?
-        .ok_or("windowsBridgeAwaitingAuthorization")?;
-    enrolled.check_port(remote_port)?;
-    enrolled.check_active_window(now_sample.unix_seconds)?;
-
-    // 2. Verify host trust equivalence & local publickey IdentityFile boundary.
-    verify_host_trust_equivalence(
+    let mut once = Some(
+        move |args: &[String; 7], deadline: Instant, c: Option<&AtomicBool>| {
+            spawn_ssh(args, deadline, c)
+        },
+    );
+    establish_windows_bridge_with_plan_at(
+        data_root,
+        bound,
         effective_ssh_config,
-        &enrolled.host,
-        enrolled.ssh_port,
-        &enrolled.host_public_blob,
-        enrolled.host_key_sha256,
-    )?;
-    let identity_file = verify_production_identity_file(bound)?;
-
-    // 3. Open or initialize DPAPI + NTFS anti-rollback PolicyStorage in protected root.
-    let history_dir = production_history_dir(data_root);
-    let (history, enrollment_mode) = if history_dir.exists() {
-        let storage = PolicyStorage::open(&history_dir).map_err(|_| "windowsHistoryUnavailable")?;
-        let mode = match storage.read(&enrolled.history_key()) {
-            Ok(Some(_)) => Enrollment::Existing,
-            Ok(None) => Enrollment::IndependentlyApproved,
-            Err(_) => return Err("windowsHistoryUnavailable".into()),
-        };
-        (storage, mode)
-    } else {
-        let storage =
-            PolicyStorage::initialize(&history_dir).map_err(|_| "windowsHistoryUnavailable")?;
-        (storage, Enrollment::IndependentlyApproved)
-    };
-
-    // 4. Load verified client request-signing key & request fresh signed Lease
-    //    and challenge-bound Status from independent AuthorityClient (C-F03).
-    let client_auth_key = load_verified_client_auth_key(data_root, &enrolled.client_public_key)?;
-    let scope = LeaseScope {
-        review: enrolled.review_scope(),
-        host: enrolled.host.clone(),
-        account: enrolled.account.clone(),
-        ssh_port: enrolled.ssh_port,
-        host_key_sha256: enrolled.host_key_sha256,
-        config_fingerprint: bound.config_fingerprint().to_owned(),
         generation,
-        remote_port,
-    };
-    let mut authority = AuthorityClient::new_authenticated(
-        enrolled.status_endpoint,
-        enrolled.issuer.key,
-        Arc::clone(&client_auth_key),
-    );
-    let lease = authority.request_lease(&scope, 300, Instant::now() + Duration::from_secs(10))?;
+        WindowsCapabilityPlan::NetworkOnly {
+            remote_proxy_port: remote_port,
+            expected_proxy_revision,
+        },
+        Some(proxy_context),
+        platform,
+        cancelled,
+        |args, deadline, c| {
+            let f = once.take().ok_or("stateUnavailable")?;
+            f(args, deadline, c)
+        },
+    )
+}
 
-    let mut lifecycle = OwnedPolicyLifecycle::new(
-        enrolled.issuer,
-        scope.clone(),
-        enrolled.expires_at,
-        enrollment_mode,
-    );
-    lifecycle.refresh(lease.borrow(), &history, &mut authority, || Observation {
-        scope: &scope,
-        clock: clock_now(),
-    });
-    let (verified_policy, checked_clock) = match lifecycle.check_current(&history, || Observation {
+#[allow(clippy::too_many_arguments)]
+fn stage_verified_forward_lane<FSpawn>(
+    data_root: &Path,
+    bound: &BoundTarget,
+    effective_ssh_config: &str,
+    enrolled: &EnrolledHost,
+    identity_file: &Path,
+    generation: u64,
+    remote_port: u16,
+    upstream: &ProxyEndpoint,
+    proxy_revision: u64,
+    mut relay: AuthenticatedRelay,
+    scope: LeaseScope,
+    lifecycle: &mut OwnedPolicyLifecycle,
+    history: &PolicyStorage,
+    authority: &mut AuthorityClient,
+    cancelled: Option<&AtomicBool>,
+    spawn_ssh: &mut FSpawn,
+) -> BridgeResult<(FrozenResources, OwnedProcess, AuthenticatedRelay)>
+where
+    FSpawn: FnMut(&[String; 7], Instant, Option<&AtomicBool>) -> BridgeResult<SpawnedSshTunnel>,
+{
+    let (verified_policy, checked_clock) = match lifecycle.check_current(history, || Observation {
         scope: &scope,
         clock: clock_now(),
     }) {
         Some((policy, sample)) => (policy.clone(), sample),
         None => {
+            let _ = relay.close_until(Instant::now() + Duration::from_secs(2));
             return Err(match lifecycle.state() {
                 PolicyState::Revoked => "windowsForwardPolicyRevoked",
                 PolicyState::Expired => "windowsForwardPolicyExpired",
@@ -1195,13 +1411,6 @@ where
         }
     };
 
-    // 5. Start verification-gated local relay (ZERO upstream traffic until unlocked!).
-    let expected_receipt_len = super::safety::FRAME_PREFIX.len() + 8 + 2 + 2 + 16;
-    let mut relay = AuthenticatedRelay::start_verification_gated(
-        upstream.clone(),
-        upstream.protocol,
-        expected_receipt_len,
-    )?;
     let ingress_port = relay.port();
     let ingress_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ingress_port);
     if ingress_addr.port() < 1024
@@ -1211,14 +1420,23 @@ where
         return Err("unsafeBinding".into());
     }
 
-    // 6. Materialize FrozenResources inside protected NTFS session directory.
+    // Materialize FrozenResources inside protected NTFS session directory.
     let mut session_nonce = [0u8; 8];
-    getrandom::fill(&mut session_nonce).map_err(|_| "stateUnavailable")?;
+    getrandom::fill(&mut session_nonce).map_err(|_| {
+        let _ = relay.close_until(Instant::now() + Duration::from_secs(2));
+        "stateUnavailable".to_owned()
+    })?;
     let frozen_parent = production_frozen_root(data_root);
     let _ = std::fs::create_dir_all(&frozen_parent);
     let frozen_dir = frozen_parent.join(format!("s-{}", hex::encode(session_nonce)));
     let profile: FrozenProfile =
-        build_production_frozen_profile(&enrolled, &frozen_dir, &identity_file)?;
+        match build_production_frozen_profile(enrolled, &frozen_dir, identity_file) {
+            Ok(p) => p,
+            Err(code) => {
+                let _ = relay.close_until(Instant::now() + Duration::from_secs(2));
+                return Err(code);
+            }
+        };
     let mut frozen = FrozenResources::create(&frozen_dir, profile).map_err(|_| {
         let _ = relay.close_until(Instant::now() + Duration::from_secs(2));
         "sshConfigUnsafe".to_owned()
@@ -1231,7 +1449,7 @@ where
     let prepared = PreparedForward::from_owned_checked(
         scope.clone(),
         upstream.clone(),
-        proxy_context.revision,
+        proxy_revision,
         ingress_port,
         &forward_spec,
         frozen
@@ -1242,12 +1460,8 @@ where
     );
     let launch_args = prepared.args.clone();
 
-    // 7. Spawn real system OpenSSH (or injected fixture launcher) & verify actual handshake identity!
-    let spawned = match spawn_ssh(
-        &launch_args,
-        verified_policy_deadline(&lifecycle),
-        cancelled,
-    ) {
+    // Spawn real system OpenSSH (or injected fixture launcher) & verify actual handshake identity!
+    let spawned = match spawn_ssh(&launch_args, verified_policy_deadline(lifecycle), cancelled) {
         Ok(spawned) => spawned,
         Err(code) => {
             let _ = relay.close_until(Instant::now() + Duration::from_secs(2));
@@ -1257,11 +1471,11 @@ where
     };
     let mut ssh_process = spawned.process;
     let pid = ssh_process.pid().unwrap_or(0);
-    let handshake_expiry = verified_policy_deadline(&lifecycle);
+    let handshake_expiry = verified_policy_deadline(lifecycle);
 
     let verified_host = match verify_and_issue_host_identity(
         bound,
-        &enrolled,
+        enrolled,
         effective_ssh_config,
         &mut frozen,
         &spawned.handshake_stderr,
@@ -1278,7 +1492,6 @@ where
             return Err(code);
         }
     };
-    // Assert host identity binds exact target, generation, and Forward purpose.
     if let Err(code) = verified_host.key_for_purpose(bound, generation, HandshakePurpose::Forward) {
         let _ = ssh_process.close_until(Instant::now() + Duration::from_secs(2));
         let _ = relay.close_until(Instant::now() + Duration::from_secs(2));
@@ -1286,7 +1499,7 @@ where
         return Err(code);
     }
 
-    // 8. Run safety::Verification state machine: signed IPv4+IPv6 ListenerReport + real forwarded receipt!
+    // Run safety::Verification state machine: signed IPv4+IPv6 ListenerReport + real forwarded receipt!
     let checked_profile = frozen
         .checked_profile()
         .map_err(|_| "sshConfigUnsafe")?
@@ -1331,7 +1544,6 @@ where
         return Err(code);
     }
 
-    // Trigger remote receipt over the ACTUAL forwarded port and receive it on the gated ingress!
     let expected_receipt = verification.expected_receipt();
     if let Err(code) = authority.send_forward_receipt(
         &enrolled.review_scope(),
@@ -1364,8 +1576,8 @@ where
         return Err(code);
     }
 
-    // 9. Final verification finish: re-verify frozen files, policy history, and launch args.
-    let (final_policy, final_clock) = match lifecycle.check_current(&history, || Observation {
+    // Final verification finish: re-verify frozen files, policy history, and launch args.
+    let (final_policy, final_clock) = match lifecycle.check_current(history, || Observation {
         scope: &scope,
         clock: clock_now(),
     }) {
@@ -1385,7 +1597,7 @@ where
     let final_prepared = PreparedForward::from_owned_checked(
         scope,
         upstream.clone(),
-        proxy_context.revision,
+        proxy_revision,
         ingress_port,
         &forward_spec,
         final_profile.clone(),
@@ -1403,8 +1615,361 @@ where
         return Err(code);
     }
 
-    let verified_endpoint =
-        VerifiedRemoteEndpoint::issue(generation, remote_port, upstream.protocol)?;
+    Ok((frozen, ssh_process, relay))
+}
+
+/// Full production admission & transport pipeline with injectable protected
+/// root and SSH launcher supporting `NetworkOnly`, `AiOnly` (zero dependency
+/// on `ActiveProxyStore`), and `Both` (DF-E R01 / F30 / F31 / F32).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn establish_windows_bridge_with_plan_at<FSpawn>(
+    data_root: &Path,
+    bound: &BoundTarget,
+    effective_ssh_config: &str,
+    generation: u64,
+    plan: WindowsCapabilityPlan,
+    proxy_context: Option<&active::ActiveProxyContext>,
+    platform: &WindowsTargetProbe,
+    cancelled: Option<&AtomicBool>,
+    mut spawn_ssh: FSpawn,
+) -> BridgeResult<StagedWindowsSession>
+where
+    FSpawn: FnMut(&[String; 7], Instant, Option<&AtomicBool>) -> BridgeResult<SpawnedSshTunnel>,
+{
+    if ssh::is_cancelled(cancelled) {
+        return Err("operationCancelled".into());
+    }
+    let WindowsTargetProbe::Confirmed { shell } = platform else {
+        return Err("remoteUnsupported".into());
+    };
+
+    // Unpack requested lanes without forcing ActiveProxyStore on AiOnly (F31).
+    let (network_plan, ai_plan) = match plan {
+        WindowsCapabilityPlan::NetworkOnly {
+            remote_proxy_port,
+            expected_proxy_revision,
+        } => (Some((remote_proxy_port, expected_proxy_revision)), None),
+        WindowsCapabilityPlan::AiOnly { ai } => (None, Some(ai)),
+        WindowsCapabilityPlan::Both {
+            remote_proxy_port,
+            expected_proxy_revision,
+            ai,
+        } => {
+            if remote_proxy_port == ai.remote_ai_port {
+                return Err("portInUse".into());
+            }
+            (Some((remote_proxy_port, expected_proxy_revision)), Some(ai))
+        }
+    };
+
+    let network_upstream = if let Some((remote_proxy_port, expected_proxy_revision)) = network_plan
+    {
+        let ctx = proxy_context.ok_or("proxyUnavailable")?;
+        if ctx.revision != expected_proxy_revision || !ctx.available {
+            return Err("activeChanged".into());
+        }
+        let candidate = ctx.available_candidate().ok_or("proxyUnavailable")?;
+        let upstream = proxy_plan::validate_and_normalize_endpoint(&active::endpoint(candidate))
+            .map_err(|_| "proxyUnavailable")?;
+        let bound_client_id = candidate
+            .client_identity
+            .clone()
+            .filter(|id| !id.is_empty());
+        Some((remote_proxy_port, ctx.revision, upstream, bound_client_id))
+    } else {
+        None
+    };
+
+    if let Some(ai) = ai_plan.as_ref() {
+        if !ai
+            .local_cc_upstream
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err("ccNonLoopbackUnsupported".into());
+        }
+    }
+
+    let (host, account, ssh_port) = bound.endpoint_identity();
+    let now_sample = clock_now();
+
+    // 1. Load & verify out-of-band owner enrollment (REVIEWED_TEST_HOSTS stays empty).
+    let store = EnrollmentStore::open_at(data_root.to_path_buf());
+    let enrolled = store
+        .find_for_endpoint(host, account, ssh_port, now_sample.unix_seconds)?
+        .ok_or("windowsBridgeAwaitingAuthorization")?;
+    enrolled.check_active_window(now_sample.unix_seconds)?;
+    if let Some((remote_proxy_port, _, _, _)) = network_upstream.as_ref() {
+        enrolled.check_port(*remote_proxy_port)?;
+    }
+    if let Some(ai) = ai_plan.as_ref() {
+        if !enrolled.allows_ai() {
+            return Err("windowsAiUnsupported".into());
+        }
+        enrolled.check_port(ai.remote_ai_port)?;
+    }
+
+    // 2. Verify host trust equivalence & local publickey IdentityFile boundary.
+    verify_host_trust_equivalence(
+        effective_ssh_config,
+        &enrolled.host,
+        enrolled.ssh_port,
+        &enrolled.host_public_blob,
+        enrolled.host_key_sha256,
+    )?;
+    let identity_file = verify_production_identity_file(bound)?;
+
+    // 3. Open or initialize DPAPI + NTFS anti-rollback PolicyStorage in protected root.
+    let history_dir = production_history_dir(data_root);
+    let (history, enrollment_mode) = if history_dir.exists() {
+        let storage = PolicyStorage::open(&history_dir).map_err(|_| "windowsHistoryUnavailable")?;
+        let mode = match storage.read(&enrolled.history_key()) {
+            Ok(Some(_)) => Enrollment::Existing,
+            Ok(None) => Enrollment::IndependentlyApproved,
+            Err(_) => return Err("windowsHistoryUnavailable".into()),
+        };
+        (storage, mode)
+    } else {
+        let storage =
+            PolicyStorage::initialize(&history_dir).map_err(|_| "windowsHistoryUnavailable")?;
+        (storage, Enrollment::IndependentlyApproved)
+    };
+
+    // 4. Load verified client request-signing key & request fresh signed Lease
+    //    and challenge-bound Status from independent AuthorityClient (C-F03).
+    let client_auth_key = load_verified_client_auth_key(data_root, &enrolled.client_public_key)?;
+    let primary_remote_port = network_upstream
+        .as_ref()
+        .map(|(p, _, _, _)| *p)
+        .or_else(|| ai_plan.as_ref().map(|ai| ai.remote_ai_port))
+        .ok_or("noCapability")?;
+    let primary_scope = LeaseScope {
+        review: enrolled.review_scope(),
+        host: enrolled.host.clone(),
+        account: enrolled.account.clone(),
+        ssh_port: enrolled.ssh_port,
+        host_key_sha256: enrolled.host_key_sha256,
+        config_fingerprint: bound.config_fingerprint().to_owned(),
+        generation,
+        remote_port: primary_remote_port,
+    };
+    let mut authority = AuthorityClient::new_authenticated(
+        enrolled.status_endpoint,
+        enrolled.issuer.key,
+        Arc::clone(&client_auth_key),
+    );
+    let lease = authority.request_lease(
+        &primary_scope,
+        300,
+        Instant::now() + Duration::from_secs(10),
+    )?;
+
+    let mut lifecycle = OwnedPolicyLifecycle::new(
+        enrolled.issuer,
+        primary_scope.clone(),
+        enrolled.expires_at,
+        enrollment_mode,
+    );
+    lifecycle.refresh(lease.borrow(), &history, &mut authority, || Observation {
+        scope: &primary_scope,
+        clock: clock_now(),
+    });
+    if lifecycle
+        .check_current(&history, || Observation {
+            scope: &primary_scope,
+            clock: clock_now(),
+        })
+        .is_none()
+    {
+        return Err(match lifecycle.state() {
+            PolicyState::Revoked => "windowsForwardPolicyRevoked",
+            PolicyState::Expired => "windowsForwardPolicyExpired",
+            PolicyState::StorageFault => "windowsHistoryUnavailable",
+            _ => "windowsForwardPolicyDenied",
+        }
+        .into());
+    }
+
+    let expected_receipt_len = super::safety::FRAME_PREFIX.len() + 8 + 2 + 2 + 16;
+
+    // 5. Stage verified Network lane (if requested).
+    let mut staged_network =
+        if let Some((remote_proxy_port, proxy_revision, upstream, bound_client_id)) =
+            network_upstream
+        {
+            let relay = AuthenticatedRelay::start_verification_gated(
+                upstream.clone(),
+                upstream.protocol,
+                expected_receipt_len,
+            )?;
+            let (frozen, ssh_process, relay) = stage_verified_forward_lane(
+                data_root,
+                bound,
+                effective_ssh_config,
+                &enrolled,
+                &identity_file,
+                generation,
+                remote_proxy_port,
+                &upstream,
+                proxy_revision,
+                relay,
+                primary_scope.clone(),
+                &mut lifecycle,
+                &history,
+                &mut authority,
+                cancelled,
+                &mut spawn_ssh,
+            )?;
+            let verified_endpoint =
+                VerifiedRemoteEndpoint::issue(generation, remote_proxy_port, upstream.protocol)?;
+            Some((
+                frozen,
+                ssh_process,
+                relay,
+                verified_endpoint,
+                upstream,
+                proxy_revision,
+                bound_client_id,
+            ))
+        } else {
+            None
+        };
+
+    // 6. Stage verified AI lane (if requested) — runs FULL SSH forward,
+    //    listener audit, and end-to-end receipt verification BEFORE issuing
+    //    `VerifiedRemoteAiEndpoint` (DF-E R01 / F31 / F32).
+    let staged_ai = if let Some(ai) = ai_plan {
+        let ai_install_identity = ai.metadata.install_identity.clone();
+        let ai_relay = match AuthenticatedRelay::start_ai_verification_gated(
+            ai.local_cc_upstream.clone(),
+            ai.metadata.clone(),
+            expected_receipt_len,
+        ) {
+            Ok(r) => r,
+            Err(code) => {
+                if let Some((frozen, mut proc, mut rel, _, _, _, _)) = staged_network.take() {
+                    let _ = proc.close_until(Instant::now() + Duration::from_secs(2));
+                    let _ = rel.close_until(Instant::now() + Duration::from_secs(2));
+                    let _ = frozen.retire_until(Instant::now() + Duration::from_secs(2));
+                }
+                return Err(code);
+            }
+        };
+
+        let ai_result = if staged_network.is_some() {
+            // Both lanes requested: request a distinct signed lease bound to the AI remote port
+            // and verify through an Existing lifecycle before syncing the primary lifecycle.
+            let ai_scope = LeaseScope {
+                review: enrolled.review_scope(),
+                host: enrolled.host.clone(),
+                account: enrolled.account.clone(),
+                ssh_port: enrolled.ssh_port,
+                host_key_sha256: enrolled.host_key_sha256,
+                config_fingerprint: bound.config_fingerprint().to_owned(),
+                generation,
+                remote_port: ai.remote_ai_port,
+            };
+            authority
+                .request_lease(&ai_scope, 300, Instant::now() + Duration::from_secs(10))
+                .and_then(|ai_lease| {
+                    let mut ai_lifecycle = OwnedPolicyLifecycle::new(
+                        enrolled.issuer,
+                        ai_scope.clone(),
+                        enrolled.expires_at,
+                        Enrollment::Existing,
+                    );
+                    ai_lifecycle.refresh(ai_lease.borrow(), &history, &mut authority, || {
+                        Observation {
+                            scope: &ai_scope,
+                            clock: clock_now(),
+                        }
+                    });
+                    stage_verified_forward_lane(
+                        data_root,
+                        bound,
+                        effective_ssh_config,
+                        &enrolled,
+                        &identity_file,
+                        generation,
+                        ai.remote_ai_port,
+                        &ai.local_cc_upstream,
+                        ai.metadata.cc_service_revision,
+                        ai_relay,
+                        ai_scope,
+                        &mut ai_lifecycle,
+                        &history,
+                        &mut authority,
+                        cancelled,
+                        &mut spawn_ssh,
+                    )
+                })
+        } else {
+            // AI-only mode: primary_scope already targets ai.remote_ai_port.
+            stage_verified_forward_lane(
+                data_root,
+                bound,
+                effective_ssh_config,
+                &enrolled,
+                &identity_file,
+                generation,
+                ai.remote_ai_port,
+                &ai.local_cc_upstream,
+                ai.metadata.cc_service_revision,
+                ai_relay,
+                primary_scope.clone(),
+                &mut lifecycle,
+                &history,
+                &mut authority,
+                cancelled,
+                &mut spawn_ssh,
+            )
+        };
+
+        match ai_result {
+            Ok((ai_frozen, ai_ssh_process, ai_relay)) => {
+                // Keep primary lifecycle synced with policy history if AI lane updated decision sequence.
+                if staged_network.is_some()
+                    && lifecycle
+                        .check_current(&history, || Observation {
+                            scope: &primary_scope,
+                            clock: clock_now(),
+                        })
+                        .is_none()
+                {
+                    lifecycle = OwnedPolicyLifecycle::new(
+                        enrolled.issuer,
+                        primary_scope.clone(),
+                        enrolled.expires_at,
+                        Enrollment::Existing,
+                    );
+                    lifecycle.refresh(lease.borrow(), &history, &mut authority, || Observation {
+                        scope: &primary_scope,
+                        clock: clock_now(),
+                    });
+                }
+                let verified_remote = VerifiedRemoteAiEndpoint::new(ai.remote_ai_port)?;
+                Some(StagedAiLane {
+                    frozen: ai_frozen,
+                    ssh_process: ai_ssh_process,
+                    relay: ai_relay,
+                    verified_remote,
+                    install_identity: ai_install_identity,
+                })
+            }
+            Err(code) => {
+                if let Some((frozen, mut proc, mut rel, _, _, _, _)) = staged_network.take() {
+                    let _ = proc.close_until(Instant::now() + Duration::from_secs(2));
+                    let _ = rel.close_until(Instant::now() + Duration::from_secs(2));
+                    let _ = frozen.retire_until(Instant::now() + Duration::from_secs(2));
+                }
+                return Err(code);
+            }
+        }
+    } else {
+        None
+    };
+
     let supported_shells = vec![
         RemoteWindowsShell::from_detected(*shell),
         RemoteWindowsShell::Cmd,
@@ -1417,6 +1982,27 @@ where
         }
         acc
     });
+
+    let (
+        frozen,
+        ssh_process,
+        relay,
+        verified_endpoint,
+        bound_proxy_endpoint,
+        bound_proxy_revision,
+        bound_proxy_client_identity,
+    ) = match staged_network {
+        Some((f, p, r, ve, up, rev, cid)) => (
+            Some(f),
+            Some(p),
+            Some(r),
+            Some(ve),
+            Some(up),
+            Some(rev),
+            cid,
+        ),
+        None => (None, None, None, None, None, None, None),
+    };
 
     Ok(StagedWindowsSession {
         target_id: bound.public_target().id.clone(),
@@ -1431,9 +2017,10 @@ where
         ssh_process,
         relay,
         verified_endpoint,
-        bound_proxy_endpoint: upstream,
-        bound_proxy_revision: proxy_context.revision,
+        bound_proxy_endpoint,
+        bound_proxy_revision,
         bound_proxy_client_identity,
+        staged_ai,
         supported_shells,
     })
 }

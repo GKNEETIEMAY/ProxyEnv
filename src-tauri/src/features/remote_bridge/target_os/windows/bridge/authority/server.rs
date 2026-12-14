@@ -430,6 +430,8 @@ impl AuthorityEngine {
             enrollment: payload,
             sequence: 1,
             revoked: false,
+            last_status_issued: None,
+            last_status_expires: None,
         });
         self.state_store
             .lock()
@@ -649,13 +651,47 @@ impl AuthorityEngine {
                 }
                 // Re-read authoritative state AFTER drift check so concurrent
                 // revocation linearizes strictly ahead of status signing.
+                // Advance & persist `sequence` whenever an active status window
+                // advances so repeated reconnects, dual-lane establishment, or
+                // background status refreshes never equivocate under one sequence.
                 let (sequence, revoked, expires) = {
-                    let state = self.state.lock().map_err(|_| "stateUnavailable")?;
-                    let entry = Self::find_review(&state, &review)?;
+                    let mut state = self.state.lock().map_err(|_| "stateUnavailable")?;
+                    let mut next = state.clone();
+                    let entry = next
+                        .reviews
+                        .iter_mut()
+                        .find(|item| {
+                            item.enrollment.review_id == review.review
+                                && item.enrollment.revision == review.revision
+                                && item.enrollment.deployment == review.deployment
+                        })
+                        .ok_or("windowsForwardPolicyDenied")?;
                     let expires = now
                         .saturating_add(MAX_STATUS_SECONDS)
                         .min(entry.enrollment.expires_at);
-                    (entry.sequence, entry.revoked, expires)
+                    if !entry.revoked {
+                        let window_advanced = entry.last_status_issued.is_some()
+                            && (entry.last_status_issued != Some(now)
+                                || entry.last_status_expires != Some(expires));
+                        if window_advanced {
+                            entry.sequence = entry.sequence.saturating_add(1);
+                        }
+                        if window_advanced || entry.last_status_issued.is_none() {
+                            entry.last_status_issued = Some(now);
+                            entry.last_status_expires = Some(expires);
+                            let out = (entry.sequence, entry.revoked, expires);
+                            self.state_store
+                                .lock()
+                                .map_err(|_| "stateUnavailable")?
+                                .save_state(&next)?;
+                            *state = next;
+                            out
+                        } else {
+                            (entry.sequence, entry.revoked, expires)
+                        }
+                    } else {
+                        (entry.sequence, entry.revoked, expires)
+                    }
                 };
                 if expires <= now {
                     return Err("windowsForwardPolicyDenied".into());

@@ -178,27 +178,40 @@ where
             .map(|target| target.id.clone())
             .ok_or("bridgeUnavailable")?;
         let target_fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
-        let ssh_running = state
-            .child
-            .as_mut()
-            .is_some_and(|child| matches!(child.is_running(), Ok(true)));
-        if !ssh_running {
-            return Err("bridgeUnavailable".into());
-        }
-        let relay = state
-            .ai_relay
-            .as_ref()
-            .filter(|relay| relay.is_running())
-            .ok_or("relayUnavailable")?;
-        if relay.gate_state().is_cleanup_incomplete() && !relay.recheck_cleanup_drained() {
-            return Err("relayCleanupPending".into());
-        }
-        let prior_tool_scope = relay
-            .current_binding()
-            .ok()
-            .and_then(|binding| binding.ai_binding.map(|meta| meta.policy.tool_scope))
-            .unwrap_or_else(AiToolScope::all);
-        let handle = relay.migration_handle();
+        let (handle, prior_tool_scope) = if state.ai_relay.as_ref().is_some_and(|r| r.is_running())
+        {
+            let ssh_running = state
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.is_running(), Ok(true)));
+            if !ssh_running {
+                return Err("bridgeUnavailable".into());
+            }
+            let relay = state.ai_relay.as_ref().ok_or("relayUnavailable")?;
+            if relay.gate_state().is_cleanup_incomplete() && !relay.recheck_cleanup_drained() {
+                return Err("relayCleanupPending".into());
+            }
+            let scope = relay
+                .current_binding()
+                .ok()
+                .and_then(|binding| binding.ai_binding.map(|meta| meta.policy.tool_scope))
+                .unwrap_or_else(AiToolScope::all);
+            (relay.migration_handle(), scope)
+        } else {
+            #[cfg(windows)]
+            {
+                let owner = state.windows_session.as_ref().ok_or("bridgeUnavailable")?;
+                let handle = owner.ai_migration_handle()?;
+                if handle.gate_state().is_cleanup_incomplete() {
+                    return Err("relayCleanupPending".into());
+                }
+                (handle, AiToolScope::all())
+            }
+            #[cfg(not(windows))]
+            {
+                return Err("bridgeUnavailable".into());
+            }
+        };
 
         state.next_ai_migration_ticket = state.next_ai_migration_ticket.wrapping_add(1);
         let ticket = state.next_ai_migration_ticket;
@@ -379,17 +392,6 @@ where
         return fail_phase4_locked(&mut state, "activeChanged".into());
     }
 
-    let ssh_running = state
-        .child
-        .as_mut()
-        .is_some_and(|child| matches!(child.is_running(), Ok(true)));
-    if !ssh_running {
-        return fail_phase4_locked(&mut state, "bridgeUnavailable".into());
-    }
-    let Some(ai_relay) = state.ai_relay.as_ref().filter(|relay| relay.is_running()) else {
-        return fail_phase4_locked(&mut state, "relayUnavailable".into());
-    };
-
     let metadata = AiRouteMetadata {
         instance_id: Some(next_bound.instance_id.clone()),
         install_identity: Some(next_bound.install_identity.clone()),
@@ -399,13 +401,48 @@ where
             tool_scope: prior_tool_scope,
         },
     };
-    let binding = match ai_relay.commit_ai_route_migration(
-        drain.staged_generation,
-        next_endpoint.clone(),
-        metadata,
-    ) {
-        Ok(binding) => binding,
-        Err(code) => return fail_phase4_locked(&mut state, code),
+    let binding = if state.has_windows_session() {
+        #[cfg(windows)]
+        {
+            let Some(owner) = state.windows_session.as_mut() else {
+                return fail_phase4_locked(&mut state, "bridgeUnavailable".into());
+            };
+            match owner.commit_ai_relay_migration(
+                drain.staged_generation,
+                next_endpoint.clone(),
+                metadata,
+            ) {
+                Ok(binding) => {
+                    let view = owner.view();
+                    state.summary.windows_bridge = Some(view);
+                    binding
+                }
+                Err(code) => return fail_phase4_locked(&mut state, code),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            return fail_phase4_locked(&mut state, "bridgeUnavailable".into());
+        }
+    } else {
+        let ssh_running = state
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.is_running(), Ok(true)));
+        if !ssh_running {
+            return fail_phase4_locked(&mut state, "bridgeUnavailable".into());
+        }
+        let Some(ai_relay) = state.ai_relay.as_ref().filter(|relay| relay.is_running()) else {
+            return fail_phase4_locked(&mut state, "relayUnavailable".into());
+        };
+        match ai_relay.commit_ai_route_migration(
+            drain.staged_generation,
+            next_endpoint.clone(),
+            metadata,
+        ) {
+            Ok(binding) => binding,
+            Err(code) => return fail_phase4_locked(&mut state, code),
+        }
     };
 
     state.ai_migration_in_flight = None;

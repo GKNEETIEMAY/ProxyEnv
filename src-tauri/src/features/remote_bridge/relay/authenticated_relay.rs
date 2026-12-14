@@ -719,6 +719,32 @@ impl AuthenticatedRelay {
         )
     }
 
+    /// Starts an AI HTTP relay with its upstream ingress strictly gated behind
+    /// end-to-end forward verification (DF-E R01 / F31 / F32): accepted sockets
+    /// route ONLY to the bounded verification receipt collector and NEVER reach
+    /// CC Switch until `unlock_verified_general_proxy()` unlocks the gate.
+    #[cfg(windows)]
+    pub(super) fn start_ai_verification_gated(
+        upstream: ProxyEndpoint,
+        metadata: AiRouteMetadata,
+        max_receipt_bytes: usize,
+    ) -> BridgeResult<Self> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(VerificationGate {
+            unlocked: AtomicBool::new(false),
+            max_bytes: max_receipt_bytes.clamp(1, 512),
+            sender: Mutex::new(tx),
+        });
+        Self::start_inner(
+            upstream,
+            RelayMode::AiHttp,
+            None,
+            Some(metadata),
+            Some(gate),
+            Some(rx),
+        )
+    }
+
     pub(super) fn start_with_ai_route(
         upstream: ProxyEndpoint,
         mode: RelayMode,

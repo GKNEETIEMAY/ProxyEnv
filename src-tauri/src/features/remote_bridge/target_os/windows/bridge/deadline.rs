@@ -376,7 +376,7 @@ impl WindowsDeadlineController {
     /// Lock-free authorization & hard-deadline check used by `ensure_migration_authorized`
     /// without ever waiting on `lifecycle` mutex or network refresh I/O (C-R06).
     pub(super) fn check_allowed_now(&self) -> BridgeResult<()> {
-        if self.invalidated.load(Ordering::Acquire) || self.revoker.is_revoked() {
+        if self.invalidated.load(Ordering::Acquire) {
             return Err(match self.invalidated_reason() {
                 Some(End::Revoked) => "windowsForwardPolicyRevoked",
                 Some(End::Expired) => "windowsForwardPolicyExpired",
