@@ -174,9 +174,66 @@ enum Completion {
     },
 }
 
+struct StagedKnownHostsGuard {
+    path: std::path::PathBuf,
+}
+
+impl StagedKnownHostsGuard {
+    fn create(session_id: &str) -> BridgeResult<Self> {
+        let mut nonce = [0u8; 6];
+        getrandom::fill(&mut nonce).map_err(|_| "stateUnavailable")?;
+        let file_name = format!(
+            "routespan-kh-{}-{}.tmp",
+            &session_id[..8.min(session_id.len())],
+            hex::encode(nonce)
+        );
+        let path = std::env::temp_dir().join(file_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path).map_err(|_| "writeFailed")?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for StagedKnownHostsGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn format_user_known_hosts_option(
+    staged: &std::path::Path,
+    existing: &[std::path::PathBuf],
+) -> BridgeResult<String> {
+    let mut quoted = Vec::with_capacity(1 + existing.len());
+    for path in std::iter::once(staged).chain(existing.iter().map(std::path::PathBuf::as_path)) {
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        if normalized.is_empty()
+            || normalized.contains('"')
+            || normalized.chars().any(char::is_control)
+        {
+            return Err("unsafePath".into());
+        }
+        quoted.push(format!("\"{normalized}\""));
+    }
+    Ok(format!("UserKnownHostsFile={}", quoted.join(" ")))
+}
+
 struct Session {
     id: String,
     target_id: String,
+    target_host: String,
+    target_user: String,
+    target_port: u16,
     operation: Operation,
     auth: SshAuthState,
     status: SessionStatus,
@@ -203,7 +260,10 @@ struct Session {
     password_cache_eligible: bool,
     cached_password_attempted: bool,
     non_reusable_auth: bool,
-    pre_confirm_known_hosts: Option<(std::path::PathBuf, Vec<String>)>,
+    staged_known_hosts: Option<StagedKnownHostsGuard>,
+    global_known_hosts_path: Option<std::path::PathBuf>,
+    host_key_confirmed: bool,
+    confirmed_host_key_sha256: Option<String>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
@@ -771,10 +831,35 @@ fn begin_session(
 ) -> BridgeResult<Snapshot> {
     let target_fingerprint = ssh::fingerprint(&target_id)?;
     let marker = format!("{AUTH_MARKER_PREFIX}{id}__");
-    let (mut command, destination, host_key_policy) = match operation {
+    let spec = match operation {
         #[cfg(windows)]
         Operation::ProbePlatform => ssh::probe_login_command(&target_id, &target_fingerprint)?,
         _ => ssh::interactive_target_command(&target_id, Some(&target_fingerprint))?,
+    };
+    let mut command = spec.command;
+    let destination = spec.destination;
+    let host_key_policy = spec.host_key_policy;
+    let target_host = spec.host;
+    let target_user = spec.user;
+    let target_port = spec.port;
+    let mut existing_known_hosts = spec.user_known_hosts_files;
+    if existing_known_hosts.is_empty() {
+        if let Some(default_path) = super::recovery::default_known_hosts_path() {
+            existing_known_hosts.push(default_path);
+        }
+    }
+    let global_known_hosts_path = existing_known_hosts.first().cloned();
+    // DF-CLOSE-02 / R-04: When interactive host-key approval is allowed (`Ask`),
+    // isolate newly confirmed host keys in a per-session staged file so OpenSSH
+    // never mutates the shared global `known_hosts` before transactional target
+    // verification and RecoveryJournal intent persistence.
+    let staged_known_hosts = if host_key_policy == ssh::HostKeyPolicy::Ask {
+        let guard = StagedKnownHostsGuard::create(id)?;
+        let option = format_user_known_hosts_option(guard.path(), &existing_known_hosts)?;
+        command.arg("-o").arg(option);
+        Some(guard)
+    } else {
+        None
     };
     let (remote_command, completion) = match operation {
         #[cfg(windows)]
@@ -872,6 +957,9 @@ fn begin_session(
     let session = Session {
         id: id.into(),
         target_id,
+        target_host,
+        target_user,
+        target_port,
         operation,
         auth: SshAuthState {
             mode: SshAuthMode::Interactive,
@@ -904,7 +992,10 @@ fn begin_session(
         password_cache_eligible: true,
         cached_password_attempted: false,
         non_reusable_auth: false,
-        pre_confirm_known_hosts: None,
+        staged_known_hosts,
+        global_known_hosts_path,
+        host_key_confirmed: false,
+        confirmed_host_key_sha256: None,
     };
     lock_sessions()?.insert(id.into(), session);
     let result = (|| {
@@ -1259,82 +1350,39 @@ pub fn submit(session_id: &str, prompt_id: &str, response: String) -> BridgeResu
     state(session_id)
 }
 
-fn record_added_known_hosts_entries(
-    target_id: &str,
-    target_fingerprint: &str,
-    session_id: &str,
-    kh_path: &std::path::Path,
-    before_lines: &[String],
-) {
-    let Ok(after_text) = std::fs::read_to_string(kh_path) else {
-        return;
-    };
-    let before_set: std::collections::HashSet<&str> =
-        before_lines.iter().map(String::as_str).collect();
-    let added: Vec<String> = after_text
-        .lines()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !before_set.contains(*line))
-        .map(ToOwned::to_owned)
-        .collect();
-    if added.is_empty() {
-        return;
+fn commit_confirmed_known_hosts(session: &mut Session) -> BridgeResult<()> {
+    if !session.host_key_confirmed {
+        return Ok(());
     }
-    let Ok(journal) = super::recovery::RecoveryJournal::open_default() else {
-        return;
+    let Some(staged) = session.staged_known_hosts.take() else {
+        return Ok(());
     };
-    let (platform, account, generation) = super::lock()
-        .map(|s| {
-            (
-                s.resolved_target_platform(),
-                s.summary
-                    .target
-                    .as_ref()
-                    .and_then(|t| t.user.clone())
-                    .unwrap_or_default(),
-                s.connection_generation,
-            )
-        })
-        .unwrap_or((
-            super::recovery::TargetPlatformKind::Unknown,
-            String::new(),
-            0,
-        ));
+    let global_path = session
+        .global_known_hosts_path
+        .clone()
+        .or_else(super::recovery::default_known_hosts_path)
+        .ok_or("sshConfigMissing")?;
+    let journal = super::recovery::RecoveryJournal::open_default()?;
+    let (platform, generation) = super::lock()
+        .map(|s| (s.resolved_target_platform(), s.connection_generation))
+        .unwrap_or((super::recovery::TargetPlatformKind::Unknown, 0));
     let now = super::recovery_now_secs();
-    for line in added {
-        let checksum = super::recovery::model::checksum_value(&line);
-        let resource_id = format!("known-host:{}", &checksum[..12]);
-        let scope = format!("known_hosts:{}", &checksum[..12]);
-        if journal
-            .record_intent(
-                target_id,
-                target_fingerprint,
-                &account,
-                platform,
-                session_id,
-                generation,
-                &resource_id,
-                super::recovery::ManagedResourceKind::KnownHostsEntry,
-                &scope,
-                super::recovery::OriginalValue::Absent,
-                &line,
-                super::recovery::ResourceOwnership::ManagedBySession,
-                Vec::new(),
-                true,
-                super::recovery::UndoAction::RemoveLine,
-                None,
-                None,
-                now,
-            )
-            .is_ok()
-        {
-            if let Ok(Some(verified)) =
-                super::recovery::known_hosts::inspect_managed_known_host(kh_path, &line, &checksum)
-            {
-                let _ = journal.mark_applied(target_id, platform, &resource_id, &verified, now);
-            }
-        }
-    }
+    super::recovery::known_hosts::commit_staged_known_hosts_transactional(
+        &journal,
+        &session.target_id,
+        &session.target_fingerprint,
+        &session.target_user,
+        platform,
+        &session.id,
+        generation,
+        staged.path(),
+        &global_path,
+        &session.target_host,
+        session.target_port,
+        session.confirmed_host_key_sha256.as_deref(),
+        now,
+    )?;
+    Ok(())
 }
 
 pub fn confirm_host(session_id: &str, prompt_id: &str) -> BridgeResult<Snapshot> {
@@ -1353,19 +1401,11 @@ pub fn confirm_host(session_id: &str, prompt_id: &str) -> BridgeResult<Snapshot>
         if session.host_key_policy != ssh::HostKeyPolicy::Ask {
             return Err("hostKeyStrict".into());
         }
-        // DF-A (R03 / F01 / F13): Snapshot known_hosts lines BEFORE confirming host key so
-        // only newly appended exact line(s) are registered in the recovery journal.
-        if let Some(kh_path) = super::recovery::default_known_hosts_path() {
-            let before_lines = std::fs::read_to_string(&kh_path)
-                .map(|text| {
-                    text.lines()
-                        .map(|line| line.trim().to_owned())
-                        .filter(|line| !line.is_empty())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            session.pre_confirm_known_hosts = Some((kh_path, before_lines));
-        }
+        // DF-CLOSE-02 (R-04): Record user approval and the exact displayed SHA256
+        // fingerprint so `finish()` cryptographically verifies and merges ONLY
+        // this host's confirmed key from the isolated staged known_hosts file.
+        session.host_key_confirmed = true;
+        session.confirmed_host_key_sha256 = prompt.fingerprint.clone();
         write_response(session, b"yes", SshAuthMethod::Unknown, false)?;
     }
     state(session_id)
@@ -1390,14 +1430,14 @@ pub fn finish(session_id: &str) -> BridgeResult<Outcome> {
         .flatten();
     let has_password = password.is_some();
     let non_reusable = session.non_reusable_auth;
-    if let Some((kh_path, before_lines)) = session.pre_confirm_known_hosts.take() {
-        record_added_known_hosts_entries(
-            &session.target_id,
-            &session.target_fingerprint,
-            session_id,
-            &kh_path,
-            &before_lines,
-        );
+    if let Err(err) = commit_confirmed_known_hosts(&mut session) {
+        if matches!(
+            session.completion,
+            Completion::Connect { .. } | Completion::ConnectVerifyPlatform { .. }
+        ) {
+            super::cancel_interactive_connect(session_id, None);
+        }
+        return Err(err);
     }
     match session.completion {
         #[cfg(windows)]
@@ -2044,6 +2084,9 @@ mod tests {
         let session = Session {
             id: id.into(),
             target_id: "conpty-test-target".into(),
+            target_host: "127.0.0.1".into(),
+            target_user: "testuser".into(),
+            target_port: 22,
             operation,
             auth: SshAuthState {
                 mode: SshAuthMode::Interactive,
@@ -2075,7 +2118,10 @@ mod tests {
             password_cache_eligible: false,
             cached_password_attempted: false,
             non_reusable_auth: false,
-            pre_confirm_known_hosts: None,
+            staged_known_hosts: None,
+            global_known_hosts_path: None,
+            host_key_confirmed: false,
+            confirmed_host_key_sha256: None,
         };
         lock_sessions().unwrap().insert(id.into(), session);
     }

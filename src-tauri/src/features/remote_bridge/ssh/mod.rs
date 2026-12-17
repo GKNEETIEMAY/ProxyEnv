@@ -471,6 +471,95 @@ struct EffectiveTargetMetadata {
     identity_file: Option<String>,
     authentication_method: SshAuthMethod,
     raw_host_key_policy: RawHostKeyPolicy,
+    user_known_hosts_files: Vec<PathBuf>,
+}
+
+fn expand_ssh_config_path(raw: &str) -> Option<PathBuf> {
+    let value = raw.trim().trim_matches('"');
+    if value.is_empty() || value.eq_ignore_ascii_case("none") || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if let Some(suffix) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+        .or_else(|| value.strip_prefix("%d/"))
+        .or_else(|| value.strip_prefix("%d\\"))
+    {
+        Some(dirs::home_dir()?.join(suffix))
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+fn parse_ssh_g_known_hosts_list(value: &str) -> Vec<PathBuf> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    // Split tokens while preserving paths that contain spaces (e.g.
+    // `C:\Users\My Name/.ssh/known_hosts C:\Users\My Name/.ssh/known_hosts2`).
+    let mut raw_tokens: Vec<String> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let is_path_start = |slice: &str| -> bool {
+        slice.starts_with("~/")
+            || slice.starts_with("~\\")
+            || slice.starts_with("%d/")
+            || slice.starts_with("%d\\")
+            || slice.starts_with('/')
+            || (slice.len() >= 3
+                && slice.as_bytes()[0].is_ascii_alphabetic()
+                && slice.as_bytes()[1] == b':'
+                && matches!(slice.as_bytes()[2], b'\\' | b'/'))
+    };
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            raw_tokens.push(trimmed[start..i].to_owned());
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            let mut end = i;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_whitespace() {
+                    let mut next = i;
+                    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    if next >= bytes.len() || bytes[next] == b'"' || is_path_start(&trimmed[next..])
+                    {
+                        end = i;
+                        i = next;
+                        break;
+                    }
+                    i = next;
+                } else {
+                    i += 1;
+                    end = i;
+                }
+            }
+            if end > start {
+                raw_tokens.push(trimmed[start..end].to_owned());
+            }
+        }
+    }
+    raw_tokens
+        .into_iter()
+        .filter_map(|tok| expand_ssh_config_path(&tok))
+        .collect()
 }
 
 fn existing_identity_file(value: &str) -> Option<String> {
@@ -567,6 +656,9 @@ fn effective_target_metadata(text: &str) -> BridgeResult<EffectiveTargetMetadata
             }
             "stricthostkeychecking" => {
                 metadata.raw_host_key_policy = RawHostKeyPolicy::from_ssh_g(value);
+            }
+            "userknownhostsfile" => {
+                metadata.user_known_hosts_files = parse_ssh_g_known_hosts_list(value);
             }
             _ => (),
         }
@@ -1087,10 +1179,20 @@ fn remote_resolved_target_command(
     resolved_target_command(target, CommandMode::Batch)
 }
 
+pub(super) struct InteractiveTargetSpec {
+    pub(super) command: Command,
+    pub(super) destination: String,
+    pub(super) host_key_policy: HostKeyPolicy,
+    pub(super) host: String,
+    pub(super) user: String,
+    pub(super) port: u16,
+    pub(super) user_known_hosts_files: Vec<PathBuf>,
+}
+
 pub(super) fn interactive_target_command(
     id: &str,
     expected_fingerprint: Option<&str>,
-) -> BridgeResult<(Command, String, HostKeyPolicy)> {
+) -> BridgeResult<InteractiveTargetSpec> {
     let resolved = resolve(id)?;
     let effective = effective_resolved_target(&resolved)?;
     let bound = BoundTarget::from_effective(resolved, &effective)?;
@@ -1103,7 +1205,15 @@ pub(super) fn interactive_target_command(
         bound.host_key_policy,
     )?;
     bound.pin_endpoint(&mut command);
-    Ok((command, destination, bound.host_key_policy))
+    Ok(InteractiveTargetSpec {
+        command,
+        destination,
+        host_key_policy: bound.host_key_policy,
+        host: bound.host,
+        user: bound.user,
+        port: bound.port,
+        user_known_hosts_files: bound.user_known_hosts_files,
+    })
 }
 
 #[cfg(windows)]
@@ -1392,6 +1502,7 @@ pub(super) struct BoundTarget {
     port: u16,
     host_key_policy: HostKeyPolicy,
     identity_file: Option<String>,
+    user_known_hosts_files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1590,6 +1701,7 @@ impl BoundTarget {
             port: metadata.port.ok_or("sshConfigUnsafe")?,
             host_key_policy: metadata.raw_host_key_policy.interactive_execution_policy(),
             identity_file: metadata.identity_file,
+            user_known_hosts_files: metadata.user_known_hosts_files,
         })
     }
 
@@ -1843,7 +1955,7 @@ fn probe_with_login_cancellable_and_id(
 pub(super) fn probe_login_command(
     id: &str,
     fingerprint: &str,
-) -> BridgeResult<(Command, String, HostKeyPolicy)> {
+) -> BridgeResult<InteractiveTargetSpec> {
     let resolved = resolve(id)?;
     let effective = effective_resolved_target(&resolved)?;
     if !super::target_os::windows::allows_direct_probe(&effective) {
@@ -1860,7 +1972,52 @@ pub(super) fn probe_login_command(
     )?;
     target.pin_endpoint(&mut command);
     command.args(super::target_os::windows::SSH_READ_ONLY_OPTIONS);
-    Ok((command, destination, target.host_key_policy))
+    Ok(InteractiveTargetSpec {
+        command,
+        destination,
+        host_key_policy: target.host_key_policy,
+        host: target.host,
+        user: target.user,
+        port: target.port,
+        user_known_hosts_files: target.user_known_hosts_files,
+    })
+}
+
+/// Runs a bounded, non-interactive EncodedCommand PowerShell script on a bound
+/// Windows SSH target (strictly checking `target_fingerprint` + `allows_direct_probe`,
+/// with `SSH_READ_ONLY_OPTIONS` so no port forwards or agent forwarding can run).
+/// Used by `SshWindowsAuthorizedKeysTransport` for real remote `authorized_keys`
+/// inspection and atomic CAS updates (DF-CLOSE-02 / R-01 / R-02 / R-03).
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) fn run_bound_windows_powershell(
+    target_id: &str,
+    target_fingerprint: &str,
+    encoded_command_b64: &str,
+    timeout_secs: u64,
+) -> BridgeResult<String> {
+    if encoded_command_b64.is_empty()
+        || !encoded_command_b64
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+    {
+        return Err("invalidRequest".into());
+    }
+    let resolved = resolve(target_id)?;
+    let effective = effective_resolved_target(&resolved)?;
+    if !super::target_os::windows::allows_direct_probe(&effective) {
+        return Err("sshConfigUnsafe".into());
+    }
+    let bound = BoundTarget::from_effective(resolved, &effective)?;
+    if !target_fingerprint.is_empty() {
+        bound.check_fingerprint(target_fingerprint)?;
+    }
+    let (mut command, destination) = bound.build_remote_command()?;
+    command.args(super::target_os::windows::SSH_READ_ONLY_OPTIONS);
+    command.arg(destination);
+    command.arg(format!(
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded_command_b64}"
+    ));
+    output(command, None, timeout_secs).map_err(|code| bound.map_host_key_error(code))
 }
 
 pub struct OwnedChild {
