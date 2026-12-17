@@ -31,7 +31,19 @@ use super::{
     },
     supervision::{SupervisionManager, TerminationOutcome},
 };
-use crate::features::{proxy::ProxyProtocol, remote_bridge::BridgeResult};
+use crate::features::{
+    proxy::ProxyProtocol,
+    remote_bridge::{
+        recovery::target_finalize::{
+            FinalizeAcceptanceReceipt, FinalizeItemReceipt, FinalizeReceiptStatus,
+            OneShotFinalizePlan, TargetFinalizeAction, TargetFinalizeInspectItemResult,
+            TargetFinalizeInspectReply, TargetFinalizeInspectRequestItem, FINALIZE_PLAN_VERSION,
+            MAX_FINALIZE_PLAN_TTL_SECS, TARGET_FINALIZE_INSPECT_DOMAIN,
+            TARGET_FINALIZE_RECEIPT_DOMAIN,
+        },
+        BridgeResult,
+    },
+};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use std::{
@@ -63,6 +75,19 @@ pub type PolicyDriftVerifier = Arc<
 >;
 pub type SshSourceContextProvider =
     Arc<dyn Fn(&OwnerEnrollmentPayload, u64) -> SshSourceContextEvidence + Send + Sync>;
+pub type TargetFinalizeInspector = Arc<
+    dyn Fn(&[TargetFinalizeInspectRequestItem], u64) -> BridgeResult<TargetFinalizeInspectReply>
+        + Send
+        + Sync,
+>;
+pub type TargetFinalizeExecutor = Arc<
+    dyn Fn(
+            &OneShotFinalizePlan,
+            u64,
+        ) -> BridgeResult<(FinalizeReceiptStatus, Vec<FinalizeItemReceipt>)>
+        + Send
+        + Sync,
+>;
 
 /// Complete composite key for short-lived effective `sshd` policy cache (C-R05).
 /// Prevents cross-reuse across different source addresses, target addresses,
@@ -127,6 +152,10 @@ pub struct AuthorityEngine {
     receipt_sender: ReceiptSender,
     policy_drift_verifier: PolicyDriftVerifier,
     source_context_provider: SshSourceContextProvider,
+    finalize_inspector: TargetFinalizeInspector,
+    finalize_executor: TargetFinalizeExecutor,
+    finalize_consumed_nonces: Mutex<std::collections::HashSet<String>>,
+    finalize_tasks: Arc<Mutex<HashMap<String, FinalizeAcceptanceReceipt>>>,
     #[cfg(test)]
     policy_cache_enabled: bool,
 }
@@ -256,6 +285,30 @@ impl AuthorityEngine {
                     cache.lookup(enrollment, generation, now)
                 }
             });
+        let finalize_tasks: Arc<Mutex<HashMap<String, FinalizeAcceptanceReceipt>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let finalize_inspector: TargetFinalizeInspector = Arc::new(|items, now| {
+            #[cfg(windows)]
+            {
+                inspect_production_windows_finalize_resources(items, now)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (items, now);
+                Err("targetUnsupported".into())
+            }
+        });
+        let finalize_executor: TargetFinalizeExecutor = Arc::new(|plan, now| {
+            #[cfg(windows)]
+            {
+                execute_production_windows_finalize_plan(plan, now)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (plan, now);
+                Err("targetUnsupported".into())
+            }
+        });
         Self {
             state_store: Mutex::new(state_store),
             key_pair,
@@ -269,6 +322,10 @@ impl AuthorityEngine {
             receipt_sender,
             policy_drift_verifier,
             source_context_provider,
+            finalize_inspector,
+            finalize_executor,
+            finalize_consumed_nonces: Mutex::new(std::collections::HashSet::new()),
+            finalize_tasks,
             #[cfg(test)]
             policy_cache_enabled: true,
         }
@@ -305,6 +362,21 @@ impl AuthorityEngine {
     ) -> Self {
         self.source_context_provider = provider;
         self.policy_cache_enabled = enable_policy_cache;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_test_finalize_hooks(
+        mut self,
+        inspector: Option<TargetFinalizeInspector>,
+        executor: Option<TargetFinalizeExecutor>,
+    ) -> Self {
+        if let Some(inspector) = inspector {
+            self.finalize_inspector = inspector;
+        }
+        if let Some(executor) = executor {
+            self.finalize_executor = executor;
+        }
         self
     }
 
@@ -903,8 +975,351 @@ impl AuthorityEngine {
                     _ => Err("windowsManagedTerminalCleanupIncomplete".into()),
                 }
             }
+            PrivilegedWireOp::InspectTargetFinalize {
+                review: _,
+                generation: _,
+                items,
+            } => {
+                if revoked {
+                    return Err("windowsForwardPolicyRevoked".into());
+                }
+                if !(enrollment.valid_from..enrollment.expires_at).contains(&now) {
+                    return Err("windowsForwardPolicyDenied".into());
+                }
+                let mut reply = (self.finalize_inspector)(&items, now)?;
+                reply.authorization_active = true;
+                let record = sign_record(&self.key_pair, TARGET_FINALIZE_INSPECT_DOMAIN, &reply)?;
+                Ok(AuthorityWireResponse::TargetFinalizeInspect(record))
+            }
+            PrivilegedWireOp::ExecuteTargetFinalize {
+                review: _,
+                generation: _,
+                plan,
+            } => {
+                if revoked {
+                    return Err("windowsForwardPolicyRevoked".into());
+                }
+                if !(enrollment.valid_from..enrollment.expires_at).contains(&now) {
+                    return Err("windowsForwardPolicyDenied".into());
+                }
+                if plan.version != FINALIZE_PLAN_VERSION
+                    || plan.items.is_empty()
+                    || plan.plan_sha256 != plan.compute_digest()?
+                {
+                    return Err("finalizePlanTampered".into());
+                }
+                if plan.expires_at < plan.issued_at
+                    || plan.expires_at - plan.issued_at > MAX_FINALIZE_PLAN_TTL_SECS
+                    || now < plan.issued_at
+                    || now > plan.expires_at
+                {
+                    return Err("finalizePlanExpired".into());
+                }
+                if !plan.account.eq_ignore_ascii_case(&enrollment.account) {
+                    return Err("finalizeIdentityMismatch".into());
+                }
+                for item in &plan.items {
+                    item.action.validate()?;
+                }
+                {
+                    let mut nonces = self
+                        .finalize_consumed_nonces
+                        .lock()
+                        .map_err(|_| "stateUnavailable")?;
+                    if !nonces.insert(plan.nonce.clone()) {
+                        return Err("finalizePlanReplayed".into());
+                    }
+                }
+                let mut task_nonce = [0u8; 8];
+                getrandom::fill(&mut task_nonce).map_err(|_| "stateUnavailable")?;
+                let task_id = format!("task-{}", hex::encode(task_nonce));
+                let (status, item_outcomes) = (self.finalize_executor)(&plan, now)?;
+                let mut receipt = FinalizeAcceptanceReceipt {
+                    plan_id: plan.plan_id.clone(),
+                    nonce: plan.nonce.clone(),
+                    task_id: task_id.clone(),
+                    accepted_at: now,
+                    status,
+                    item_outcomes,
+                    receipt_digest: String::new(),
+                    signer_public_key_hex: None,
+                    signature_hex: None,
+                };
+                receipt.sign_with(&self.key_pair)?;
+                if let Ok(mut tasks) = self.finalize_tasks.lock() {
+                    tasks.insert(task_id, receipt.clone());
+                }
+                let record = sign_record(&self.key_pair, TARGET_FINALIZE_RECEIPT_DOMAIN, &receipt)?;
+                Ok(AuthorityWireResponse::TargetFinalizeReceipt(record))
+            }
+            PrivilegedWireOp::QueryTargetFinalizeStatus {
+                review: _,
+                generation: _,
+                task_id,
+            } => {
+                if revoked {
+                    return Err("windowsForwardPolicyRevoked".into());
+                }
+                let receipt = self
+                    .finalize_tasks
+                    .lock()
+                    .map_err(|_| "stateUnavailable")?
+                    .get(&task_id)
+                    .cloned()
+                    .ok_or("finalizeTaskNotFound")?;
+                let record = sign_record(&self.key_pair, TARGET_FINALIZE_RECEIPT_DOMAIN, &receipt)?;
+                Ok(AuthorityWireResponse::TargetFinalizeReceipt(record))
+            }
         }
     }
+}
+
+#[cfg(windows)]
+fn run_local_windows_ps_readonly(script: &str) -> BridgeResult<String> {
+    use std::os::windows::process::CommandExt;
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = crate::features::remote_bridge::base64_bytes(&bytes);
+    let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    let output = std::process::Command::new(ps)
+        .creation_flags(0x08000000)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .output()
+        .map_err(|_| "processFailed")?;
+    if !output.status.success() {
+        return Err("readFailed".into());
+    }
+    String::from_utf8(output.stdout).map_err(|_| "readFailed".into())
+}
+
+#[cfg(windows)]
+fn inspect_production_windows_finalize_resources(
+    items: &[TargetFinalizeInspectRequestItem],
+    now: u64,
+) -> BridgeResult<TargetFinalizeInspectReply> {
+    use crate::features::remote_bridge::recovery::ManagedResourceKind;
+    let is_elevated = run_local_windows_ps_readonly(
+        "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    )
+    .map(|s| s.trim().eq_ignore_ascii_case("true"))
+    .unwrap_or(false);
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let safe_scope = item
+            .scope
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '{' | '}'));
+        if !safe_scope || item.scope.is_empty() {
+            out.push(TargetFinalizeInspectItemResult {
+                resource_id: item.resource_id.clone(),
+                observed_ok: false,
+                privileged: is_elevated,
+                in_use_by_others: false,
+                current_value: None,
+                reason: Some("invalidRequest".into()),
+            });
+            continue;
+        }
+        let result = match item.kind {
+            ManagedResourceKind::FirewallRule => {
+                let script = format!(
+                    "$r = Get-NetFirewallRule -DisplayName '{}' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($null -eq $r) {{ 'ABSENT' }} else {{ $pf = ($r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Select-Object -First 1).LocalPort; 'PRESENT:port=' + $pf + ';profile=' + $r.Profile }}",
+                    item.scope
+                );
+                run_local_windows_ps_readonly(&script).map(|raw| {
+                    let t = raw.trim();
+                    if t == "ABSENT" {
+                        None
+                    } else {
+                        Some(t.trim_start_matches("PRESENT:").to_owned())
+                    }
+                })
+            }
+            ManagedResourceKind::SshdServiceState => {
+                run_local_windows_ps_readonly(
+                    "$s = Get-Service -Name sshd -ErrorAction SilentlyContinue; if ($null -eq $s) { 'ABSENT' } else { $s.Status.ToString() }",
+                )
+                .map(|raw| {
+                    let t = raw.trim();
+                    if t == "ABSENT" {
+                        None
+                    } else {
+                        Some(t.to_ascii_lowercase())
+                    }
+                })
+            }
+            ManagedResourceKind::SshdStartupType => {
+                run_local_windows_ps_readonly(
+                    "$s = Get-Service -Name sshd -ErrorAction SilentlyContinue; if ($null -eq $s) { 'ABSENT' } else { $s.StartType.ToString() }",
+                )
+                .map(|raw| {
+                    let t = raw.trim();
+                    if t == "ABSENT" {
+                        None
+                    } else {
+                        Some(t.to_ascii_lowercase())
+                    }
+                })
+            }
+            ManagedResourceKind::NetworkProfileCategory => {
+                let script = format!(
+                    "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceAlias -eq '{}' -or $_.InterfaceIndex.ToString() -eq '{}' }} | Select-Object -First 1; if ($null -eq $p) {{ 'ABSENT' }} else {{ $p.NetworkCategory.ToString() }}",
+                    item.scope, item.scope
+                );
+                run_local_windows_ps_readonly(&script).map(|raw| {
+                    let t = raw.trim();
+                    if t == "ABSENT" {
+                        None
+                    } else {
+                        Some(t.to_ascii_lowercase())
+                    }
+                })
+            }
+            ManagedResourceKind::OpenSshServerInstall => {
+                run_local_windows_ps_readonly(
+                    "$c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($null -eq $c) { 'ABSENT' } else { $c.State.ToString() }",
+                )
+                .map(|raw| {
+                    let t = raw.trim();
+                    if t.eq_ignore_ascii_case("NotPresent") || t == "ABSENT" {
+                        None
+                    } else {
+                        Some(t.to_ascii_lowercase())
+                    }
+                })
+            }
+            _ => Err("unsupported".into()),
+        };
+        match result {
+            Ok(current_value) => out.push(TargetFinalizeInspectItemResult {
+                resource_id: item.resource_id.clone(),
+                observed_ok: true,
+                privileged: is_elevated,
+                in_use_by_others: false,
+                current_value,
+                reason: None,
+            }),
+            Err(code) => out.push(TargetFinalizeInspectItemResult {
+                resource_id: item.resource_id.clone(),
+                observed_ok: false,
+                privileged: is_elevated,
+                in_use_by_others: false,
+                current_value: None,
+                reason: Some(code),
+            }),
+        }
+    }
+    Ok(TargetFinalizeInspectReply {
+        observed_at: now,
+        authorization_active: true,
+        items: out,
+    })
+}
+
+/// Strictly allowlisted production Windows one-shot target finalize executor:
+/// NEVER accepts arbitrary shell strings; ONLY executes validated
+/// `TargetFinalizeAction` variants and returns `AcceptedPendingExecution` for
+/// link-severing operations dispatched locally so the authority's signed receipt
+/// reaches the client BEFORE SSH drops (DF-CLOSE-03 / R-06).
+#[cfg(windows)]
+fn execute_production_windows_finalize_plan(
+    plan: &OneShotFinalizePlan,
+    _now: u64,
+) -> BridgeResult<(FinalizeReceiptStatus, Vec<FinalizeItemReceipt>)> {
+    let is_elevated = run_local_windows_ps_readonly(
+        "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    )
+    .map(|s| s.trim().eq_ignore_ascii_case("true"))
+    .unwrap_or(false);
+    if !is_elevated {
+        return Ok((
+            FinalizeReceiptStatus::Rejected {
+                reason: "privilegeRequired".into(),
+            },
+            plan.items
+                .iter()
+                .map(|i| FinalizeItemReceipt {
+                    resource_id: i.resource_id.clone(),
+                    verified: false,
+                    verified_after: None,
+                    reason: Some("privilegeRequired".into()),
+                })
+                .collect(),
+        ));
+    }
+    let mut scripts: Vec<(String, String)> = Vec::with_capacity(plan.items.len());
+    for item in &plan.items {
+        item.action.validate()?;
+        let cmd = match &item.action {
+            TargetFinalizeAction::RemoveManagedFirewallRule { rule_name, .. } => {
+                format!("Remove-NetFirewallRule -DisplayName '{rule_name}' -ErrorAction Stop")
+            }
+            TargetFinalizeAction::RestoreNetworkProfileCategory {
+                interface_guid,
+                target_category,
+            } => {
+                let cat = match target_category {
+                    crate::features::remote_bridge::recovery::model::NetworkDisplayCategory::Public => "Public",
+                    crate::features::remote_bridge::recovery::model::NetworkDisplayCategory::Private => "Private",
+                    crate::features::remote_bridge::recovery::model::NetworkDisplayCategory::DomainAuthenticated => {
+                        return Err("domainProfileManagedByAd".into());
+                    }
+                    crate::features::remote_bridge::recovery::model::NetworkDisplayCategory::Unknown => {
+                        return Err("unknownOriginalSnapshot".into());
+                    }
+                };
+                format!("Set-NetConnectionProfile -InterfaceAlias '{interface_guid}' -NetworkCategory {cat} -ErrorAction Stop")
+            }
+            TargetFinalizeAction::StopSshdService { .. } => {
+                "Stop-Service -Name sshd -ErrorAction Stop".to_owned()
+            }
+            TargetFinalizeAction::RestoreSshdStartupType { target_startup, .. } => {
+                let st = match target_startup {
+                    crate::features::remote_bridge::recovery::model::StartupDisplayType::Manual => "Manual",
+                    crate::features::remote_bridge::recovery::model::StartupDisplayType::Disabled => "Disabled",
+                    crate::features::remote_bridge::recovery::model::StartupDisplayType::Automatic => "Automatic",
+                    crate::features::remote_bridge::recovery::model::StartupDisplayType::Unknown => {
+                        return Err("unknownOriginalSnapshot".into());
+                    }
+                };
+                format!("Set-Service -Name sshd -StartupType {st} -ErrorAction Stop")
+            }
+            TargetFinalizeAction::UninstallOpenSshServer { capability_name } => {
+                format!("Remove-WindowsCapability -Online -Name '{capability_name}' -ErrorAction Stop | Out-Null")
+            }
+        };
+        scripts.push((item.resource_id.clone(), cmd));
+    }
+    // Dispatch link-severing target actions asynchronously AFTER returning the
+    // Ed25519-signed `AcceptedPendingExecution` receipt so the acknowledgement
+    // reaches the client before the network/firewall/sshd link drops.
+    let detached = scripts.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        for (_resource_id, cmd) in detached {
+            let _ = run_local_windows_ps_readonly(&cmd);
+        }
+    });
+    let outcomes = scripts
+        .into_iter()
+        .map(|(resource_id, _)| FinalizeItemReceipt {
+            resource_id,
+            verified: false,
+            verified_after: None,
+            reason: Some("acceptedPendingExecution".into()),
+        })
+        .collect();
+    Ok((FinalizeReceiptStatus::AcceptedPendingExecution, outcomes))
 }
 
 struct ActiveConnSlot {

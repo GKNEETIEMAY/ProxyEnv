@@ -20,16 +20,20 @@ use super::{
     engine::{ObservedResource, UndoReceipt},
     model::{
         checksum_value, FirewallDisplayProfile, ManagedResourceKind, ManagedResourceRecord,
-        NetworkDisplayCategory, ObservationStatus, ReadReason, StartupDisplayType,
+        NetworkDisplayCategory, ObservationStatus, OriginalValue, ReadReason, ResourceOwnership,
+        StartupDisplayType,
     },
 };
 use crate::features::remote_bridge::BridgeResult;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 pub const FINALIZE_PLAN_VERSION: u32 = 1;
 pub const MAX_FINALIZE_PLAN_TTL_SECS: u64 = 300;
+pub const TARGET_FINALIZE_RECEIPT_DOMAIN: &[u8] = b"RouteSpan/windows-target-finalize-receipt/v1\0";
+pub const TARGET_FINALIZE_INSPECT_DOMAIN: &[u8] = b"RouteSpan/windows-target-finalize-inspect/v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
@@ -224,6 +228,33 @@ pub struct FinalizeItemReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TargetFinalizeInspectRequestItem {
+    pub resource_id: String,
+    pub kind: ManagedResourceKind,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetFinalizeInspectItemResult {
+    pub resource_id: String,
+    pub observed_ok: bool,
+    pub privileged: bool,
+    pub in_use_by_others: bool,
+    pub current_value: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetFinalizeInspectReply {
+    pub observed_at: u64,
+    pub authorization_active: bool,
+    pub items: Vec<TargetFinalizeInspectItemResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FinalizeAcceptanceReceipt {
     pub plan_id: String,
     pub nonce: String,
@@ -232,6 +263,10 @@ pub struct FinalizeAcceptanceReceipt {
     pub status: FinalizeReceiptStatus,
     pub item_outcomes: Vec<FinalizeItemReceipt>,
     pub receipt_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
 }
 
 impl FinalizeAcceptanceReceipt {
@@ -247,6 +282,58 @@ impl FinalizeAcceptanceReceipt {
         ))
         .map_err(|_| "stateUnavailable")?;
         Ok(hex::encode(Sha256::digest(&bytes)))
+    }
+
+    fn signing_bytes(&self) -> BridgeResult<Vec<u8>> {
+        let payload = serde_json::to_vec(&(
+            &self.plan_id,
+            &self.nonce,
+            &self.task_id,
+            self.accepted_at,
+            &self.status,
+            &self.item_outcomes,
+            &self.receipt_digest,
+        ))
+        .map_err(|_| "stateUnavailable")?;
+        Ok([TARGET_FINALIZE_RECEIPT_DOMAIN, payload.as_slice()].concat())
+    }
+
+    /// Cryptographically signs this finalize receipt with the target Windows
+    /// owner authority's Ed25519 keypair (DF-CLOSE-03 / R-06).
+    pub fn sign_with(&mut self, key_pair: &Ed25519KeyPair) -> BridgeResult<()> {
+        self.receipt_digest = self.compute_digest()?;
+        let msg = self.signing_bytes()?;
+        self.signer_public_key_hex = Some(hex::encode(key_pair.public_key().as_ref()));
+        self.signature_hex = Some(hex::encode(key_pair.sign(&msg).as_ref()));
+        Ok(())
+    }
+
+    /// Strictly verifies both SHA-256 receipt digest AND Ed25519 signature
+    /// against `expected_authority_pubkey` (rejecting unsigned or forged receipts!).
+    pub fn verify_signed(&self, expected_authority_pubkey: &[u8; 32]) -> BridgeResult<()> {
+        if self.receipt_digest != self.compute_digest()? {
+            return Err("receiptDigestMismatch".into());
+        }
+        let signer_hex = self
+            .signer_public_key_hex
+            .as_deref()
+            .ok_or("receiptSignatureMissing")?;
+        let sig_hex = self
+            .signature_hex
+            .as_deref()
+            .ok_or("receiptSignatureMissing")?;
+        let signer_bytes = hex::decode(signer_hex).map_err(|_| "receiptSignatureInvalid")?;
+        if signer_bytes.as_slice() != expected_authority_pubkey.as_slice() {
+            return Err("receiptSignerMismatch".into());
+        }
+        let sig_bytes = hex::decode(sig_hex).map_err(|_| "receiptSignatureInvalid")?;
+        if sig_bytes.len() != 64 {
+            return Err("receiptSignatureInvalid".into());
+        }
+        let msg = self.signing_bytes()?;
+        UnparsedPublicKey::new(&ED25519, expected_authority_pubkey)
+            .verify(&msg, &sig_bytes)
+            .map_err(|_| "receiptSignatureInvalid".into())
     }
 }
 
@@ -439,20 +526,67 @@ where
     }
 }
 
+fn parse_firewall_port_and_profile(
+    written_value: &str,
+) -> BridgeResult<(u16, FirewallDisplayProfile)> {
+    let lower = written_value.to_ascii_lowercase();
+    let mut parsed_port: Option<u16> = None;
+    let mut parsed_profile: Option<FirewallDisplayProfile> = None;
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '=' && c != ':') {
+        if let Some(rest) = token
+            .strip_prefix("port=")
+            .or_else(|| token.strip_prefix("port:"))
+        {
+            if let Ok(port) = rest.parse::<u16>() {
+                if port > 0 {
+                    parsed_port = Some(port);
+                }
+            }
+        }
+        if let Some(rest) = token
+            .strip_prefix("profile=")
+            .or_else(|| token.strip_prefix("profile:"))
+        {
+            parsed_profile = match rest {
+                "public" => Some(FirewallDisplayProfile::Public),
+                "private" => Some(FirewallDisplayProfile::Private),
+                "domain" | "domainauthenticated" => Some(FirewallDisplayProfile::Domain),
+                _ => None,
+            };
+        }
+    }
+    let port = parsed_port.ok_or("unknownOriginalSnapshot")?;
+    let profile = parsed_profile.ok_or("unknownOriginalSnapshot")?;
+    Ok((port, profile))
+}
+
 /// Helper to build a canonical `OneShotFinalizeItem` from a managed Windows
-/// system resource record, enforcing strict identifier allowlisting.
-#[allow(dead_code)]
+/// system resource record, enforcing strict identifier allowlisting and NEVER
+/// fabricating hardcoded defaults (`port: 22`, `profile: Public`, or stopping a
+/// pre-existing running `sshd`) (DF-CLOSE-03 / R-06 / R-09).
 pub fn finalize_item_from_record(
     record: &ManagedResourceRecord,
 ) -> BridgeResult<OneShotFinalizeItem> {
+    if record.ownership == ResourceOwnership::ExternalManual {
+        return Err("externalManualChange".into());
+    }
     let action = match record.kind {
-        ManagedResourceKind::FirewallRule => TargetFinalizeAction::RemoveManagedFirewallRule {
-            rule_name: record.scope.clone(),
-            port: 22,
-            profile: FirewallDisplayProfile::Public,
-        },
-        ManagedResourceKind::SshdServiceState => TargetFinalizeAction::StopSshdService {
-            service_name: "sshd".to_owned(),
+        ManagedResourceKind::FirewallRule => {
+            if record.original_value != OriginalValue::Absent {
+                return Err("unknownOriginalSnapshot".into());
+            }
+            let (port, profile) = parse_firewall_port_and_profile(&record.written_value)?;
+            TargetFinalizeAction::RemoveManagedFirewallRule {
+                rule_name: record.scope.clone(),
+                port,
+                profile,
+            }
+        }
+        ManagedResourceKind::SshdServiceState => match record.original_value.canonical_str() {
+            Some(v) if v.eq_ignore_ascii_case("stopped") => TargetFinalizeAction::StopSshdService {
+                service_name: "sshd".to_owned(),
+            },
+            _ => return Err("unknownOriginalSnapshot".into()),
         },
         ManagedResourceKind::SshdStartupType => {
             let target_startup = match record.original_value.canonical_str() {
@@ -480,9 +614,14 @@ pub fn finalize_item_from_record(
                 target_category,
             }
         }
-        ManagedResourceKind::OpenSshServerInstall => TargetFinalizeAction::UninstallOpenSshServer {
-            capability_name: record.scope.clone(),
-        },
+        ManagedResourceKind::OpenSshServerInstall => {
+            if record.original_value != OriginalValue::Absent {
+                return Err("unknownOriginalSnapshot".into());
+            }
+            TargetFinalizeAction::UninstallOpenSshServer {
+                capability_name: record.scope.clone(),
+            }
+        }
         _ => return Err("invalidRequest".into()),
     };
     action.validate()?;

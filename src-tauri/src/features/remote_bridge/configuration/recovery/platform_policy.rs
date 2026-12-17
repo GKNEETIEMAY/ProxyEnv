@@ -20,7 +20,10 @@
 //!   `KnownHostsEntry` may be staged during pre-connect host verification before
 //!   the target platform is positively identified).
 
-use super::model::{ManagedResourceKind, TargetPlatformKind};
+use super::model::{
+    safe_display_scope, ManagedResourceKind, ManagedResourceRecord, OriginalValue,
+    ResourceOwnership, TargetPlatformKind,
+};
 
 /// Target-platform resource paths, service/package/firewall mechanisms, and
 /// applicability metadata supplied strictly by the target platform adapter.
@@ -205,8 +208,165 @@ pub fn can_interrupt_remote_desktop(
     }
 }
 
-/// Generates target-platform-specific manual recovery guidance when automatic
-/// execution is unavailable or unverified (Requirement 9).
+/// Generates target-platform-specific, **original-value-aware** manual recovery
+/// guidance (DF-CLOSE-03 / R-09).
+///
+/// Safety invariants:
+/// - NEVER hardcodes `-NetworkCategory Public`, `Stop-Service sshd`, or
+///   `-StartupType Manual` when the true pre-session `original_value` differs
+///   or is `Unknown` / `ExternalManual`.
+/// - Outputs concrete revert commands ONLY when `original_value` is proven
+///   (`Known(val)` or `Absent`) AND ownership is RouteSpan-managed.
+/// - Otherwise outputs read-only inspection commands so the operator inspects
+///   the device safely without breaking an already-configured host.
+pub fn manual_guidance_for_record(
+    platform: TargetPlatformKind,
+    record: &ManagedResourceRecord,
+) -> String {
+    let safe_scope = safe_display_scope(record.kind, &record.scope);
+    let desc = descriptor_for_platform(platform);
+    let is_managed = record.ownership != ResourceOwnership::ExternalManual;
+    match (platform, record.kind) {
+        (TargetPlatformKind::MacOsReserved, _) => format!(
+            "macOS target recovery is currently reserved; manually inspect '{safe_scope}' on the macOS host."
+        ),
+        (TargetPlatformKind::Unknown, _) => format!(
+            "Target platform could not be verified; reconnect to confirm OS before modifying '{safe_scope}'."
+        ),
+        (TargetPlatformKind::Windows, ManagedResourceKind::NetworkProfileCategory) => {
+            if is_managed {
+                match record.original_value.canonical_str() {
+                    Some(v) if v.eq_ignore_ascii_case("public") => format!(
+                        "Run on Windows target (Admin): Set-NetConnectionProfile -InterfaceAlias '{safe_scope}' -NetworkCategory Public"
+                    ),
+                    Some(v) if v.eq_ignore_ascii_case("private") => format!(
+                        "Run on Windows target (Admin): Set-NetConnectionProfile -InterfaceAlias '{safe_scope}' -NetworkCategory Private"
+                    ),
+                    Some(v) if v.to_ascii_lowercase().contains("domain") => format!(
+                        "Inspect domain network profile on Windows target (Admin): Get-NetConnectionProfile -InterfaceAlias '{safe_scope}' (DomainAuthenticated profiles are managed by Active Directory; do not force Public)."
+                    ),
+                    _ => format!(
+                        "Original network profile category for '{safe_scope}' is unknown; inspect read-only on Windows target: Get-NetConnectionProfile"
+                    ),
+                }
+            } else {
+                format!(
+                    "Network profile for '{safe_scope}' is externally managed; inspect read-only on Windows target: Get-NetConnectionProfile"
+                )
+            }
+        }
+        (TargetPlatformKind::Windows, ManagedResourceKind::FirewallRule) => {
+            if is_managed
+                && record.original_value == OriginalValue::Absent
+                && record.scope.starts_with("RouteSpan-")
+            {
+                format!(
+                    "Run on Windows target (Admin): Remove-NetFirewallRule -DisplayName '{safe_scope}'"
+                )
+            } else {
+                format!(
+                    "Inspect firewall rules read-only on Windows target before making changes: Get-NetFirewallRule -DisplayName '{safe_scope}'"
+                )
+            }
+        }
+        (TargetPlatformKind::Windows, ManagedResourceKind::SshdServiceState) => {
+            if is_managed {
+                match record.original_value.canonical_str() {
+                    Some(v) if v.eq_ignore_ascii_case("stopped") => {
+                        "Run on Windows target (Admin): Stop-Service sshd".to_owned()
+                    }
+                    Some(v) if v.eq_ignore_ascii_case("running") => {
+                        "sshd was already Running before RouteSpan; inspect read-only on Windows target (do not stop it): Get-Service sshd".to_owned()
+                    }
+                    _ => {
+                        "Original sshd service state is unknown; inspect read-only on Windows target: Get-Service sshd".to_owned()
+                    }
+                }
+            } else {
+                "sshd service is externally managed; inspect read-only on Windows target: Get-Service sshd".to_owned()
+            }
+        }
+        (TargetPlatformKind::Windows, ManagedResourceKind::SshdStartupType) => {
+            if is_managed {
+                match record.original_value.canonical_str() {
+                    Some(v) if v.eq_ignore_ascii_case("manual") => {
+                        "Run on Windows target (Admin): Set-Service -Name sshd -StartupType Manual"
+                            .to_owned()
+                    }
+                    Some(v) if v.eq_ignore_ascii_case("disabled") => {
+                        "Run on Windows target (Admin): Set-Service -Name sshd -StartupType Disabled"
+                            .to_owned()
+                    }
+                    Some(v) if v.eq_ignore_ascii_case("automatic") => {
+                        "Run on Windows target (Admin): Set-Service -Name sshd -StartupType Automatic"
+                            .to_owned()
+                    }
+                    _ => {
+                        "Original sshd startup type is unknown; inspect read-only on Windows target: Get-Service sshd | Select-Object Name,StartType,Status".to_owned()
+                    }
+                }
+            } else {
+                "sshd startup type is externally managed; inspect read-only on Windows target: Get-Service sshd | Select-Object Name,StartType,Status".to_owned()
+            }
+        }
+        (TargetPlatformKind::Windows, ManagedResourceKind::OpenSshServerInstall) => {
+            if is_managed && record.original_value == OriginalValue::Absent {
+                format!(
+                    "Run on Windows target (Admin): Remove-WindowsCapability -Online -Name '{safe_scope}'"
+                )
+            } else {
+                "OpenSSH Server was pre-installed or baseline is unknown; inspect read-only on Windows target (do not uninstall): Get-WindowsCapability -Online -Name 'OpenSSH.Server*'".to_owned()
+            }
+        }
+        (TargetPlatformKind::Windows, ManagedResourceKind::DedicatedAuthorizedKey) => {
+            if is_managed && record.original_value == OriginalValue::Absent {
+                format!(
+                    "Remove only the RouteSpan-tagged key entry for '{safe_scope}' from {}.",
+                    desc.authorized_keys_path_hint
+                        .unwrap_or("%USERPROFILE%\\.ssh\\authorized_keys")
+                )
+            } else {
+                format!(
+                    "Inspect {} read-only; do not delete pre-existing SSH keys.",
+                    desc.authorized_keys_path_hint
+                        .unwrap_or("%USERPROFILE%\\.ssh\\authorized_keys")
+                )
+            }
+        }
+        (TargetPlatformKind::Linux, ManagedResourceKind::DedicatedAuthorizedKey) => {
+            if is_managed && record.original_value == OriginalValue::Absent {
+                format!(
+                    "Remove only the RouteSpan-tagged key entry for '{safe_scope}' from {}.",
+                    desc.authorized_keys_path_hint
+                        .unwrap_or("~/.ssh/authorized_keys")
+                )
+            } else {
+                format!(
+                    "Inspect {} read-only; do not delete pre-existing SSH keys.",
+                    desc.authorized_keys_path_hint
+                        .unwrap_or("~/.ssh/authorized_keys")
+                )
+            }
+        }
+        (TargetPlatformKind::Linux, ManagedResourceKind::AiToolConfig) => format!(
+            "Reconnect to the Linux target to verify and restore '{safe_scope}' from its RouteSpan backup."
+        ),
+        (TargetPlatformKind::Linux, ManagedResourceKind::ProjectedSkill) => format!(
+            "Reconnect to the Linux target to remove projected skill '{safe_scope}'."
+        ),
+        (_, ManagedResourceKind::KnownHostsEntry) => format!(
+            "Remove only the RouteSpan-added host key entry '{safe_scope}' from local ~/.ssh/known_hosts."
+        ),
+        _ => format!(
+            "Inspect managed resource '{safe_scope}' read-only on the {:?} target before modifying.",
+            platform
+        ),
+    }
+}
+
+/// Safe fallback guidance when only `(platform, kind, safe_scope)` is known
+/// (NEVER emits destructive Windows commands without a proven original snapshot!).
+#[allow(dead_code)]
 pub fn default_manual_guidance(
     platform: TargetPlatformKind,
     kind: ManagedResourceKind,
@@ -221,27 +381,27 @@ pub fn default_manual_guidance(
             "Target platform could not be verified; reconnect to confirm OS before modifying '{safe_scope}'."
         ),
         (TargetPlatformKind::Windows, ManagedResourceKind::NetworkProfileCategory) => format!(
-            "Run on Windows target (Admin): Set-NetConnectionProfile -InterfaceAlias '{safe_scope}' -NetworkCategory Public"
+            "Inspect network profile read-only on Windows target: Get-NetConnectionProfile -InterfaceAlias '{safe_scope}'"
         ),
         (TargetPlatformKind::Windows, ManagedResourceKind::FirewallRule) => format!(
-            "Run on Windows target (Admin): Remove-NetFirewallRule -DisplayName '{safe_scope}'"
+            "Inspect RouteSpan firewall rule read-only on Windows target: Get-NetFirewallRule -DisplayName '{safe_scope}'"
         ),
         (TargetPlatformKind::Windows, ManagedResourceKind::SshdServiceState) => {
-            "Run on Windows target (Admin): Stop-Service sshd".to_owned()
+            "Inspect sshd service read-only on Windows target: Get-Service sshd".to_owned()
         }
         (TargetPlatformKind::Windows, ManagedResourceKind::SshdStartupType) => {
-            "Run on Windows target (Admin): Set-Service -Name sshd -StartupType Manual".to_owned()
+            "Inspect sshd startup type read-only on Windows target: Get-Service sshd | Select-Object Name,StartType,Status".to_owned()
         }
-        (TargetPlatformKind::Windows, ManagedResourceKind::OpenSshServerInstall) => format!(
-            "Run on Windows target (Admin): Remove-WindowsCapability -Online -Name '{safe_scope}'"
-        ),
+        (TargetPlatformKind::Windows, ManagedResourceKind::OpenSshServerInstall) => {
+            "Inspect OpenSSH Server capability read-only on Windows target: Get-WindowsCapability -Online -Name 'OpenSSH.Server*'".to_owned()
+        }
         (TargetPlatformKind::Windows, ManagedResourceKind::DedicatedAuthorizedKey) => format!(
-            "Remove only the RouteSpan-tagged key entry for '{safe_scope}' from {}.",
+            "Inspect or remove only the RouteSpan-tagged key entry for '{safe_scope}' in {}.",
             desc.authorized_keys_path_hint
                 .unwrap_or("%USERPROFILE%\\.ssh\\authorized_keys")
         ),
         (TargetPlatformKind::Linux, ManagedResourceKind::DedicatedAuthorizedKey) => format!(
-            "Remove only the RouteSpan-tagged key entry for '{safe_scope}' from {}.",
+            "Inspect or remove only the RouteSpan-tagged key entry for '{safe_scope}' in {}.",
             desc.authorized_keys_path_hint
                 .unwrap_or("~/.ssh/authorized_keys")
         ),
@@ -255,7 +415,7 @@ pub fn default_manual_guidance(
             "Remove only the RouteSpan-added host key entry '{safe_scope}' from local ~/.ssh/known_hosts."
         ),
         _ => format!(
-            "Verify and revert managed resource '{safe_scope}' manually on the {:?} target.",
+            "Inspect managed resource '{safe_scope}' read-only on the {:?} target before modifying.",
             platform
         ),
     }

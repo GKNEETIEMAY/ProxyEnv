@@ -20,6 +20,7 @@ use super::{
     },
     platform_policy::{
         can_interrupt_remote_desktop, can_interrupt_ssh, is_kind_applicable_for_execution,
+        manual_guidance_for_record,
     },
 };
 use crate::features::remote_bridge::BridgeResult;
@@ -529,6 +530,16 @@ impl RestoreEngine {
             let unmodified_preexisting = record.ownership == ResourceOwnership::ExternalManual
                 && matches!(compare_state, CompareState::AlreadyRestored);
 
+            let effective_guidance = record.manual_guidance.clone().or_else(|| {
+                matches!(
+                    executable_status,
+                    PreviewExecutableStatus::ManualOnly
+                        | PreviewExecutableStatus::ConflictSkipped
+                        | PreviewExecutableStatus::NeedsReadVerification
+                )
+                .then(|| manual_guidance_for_record(profile.platform, record))
+            });
+
             items.push(RestorePreviewItem {
                 resource_id: record.resource_id.clone(),
                 kind: record.kind,
@@ -543,7 +554,7 @@ impl RestoreEngine {
                 executable_status,
                 non_restorable_reason: conflict_reason,
                 dependencies: record.dependencies.clone(),
-                manual_guidance: record.manual_guidance.clone(),
+                manual_guidance: effective_guidance,
                 original: original_diff,
                 session_before: session_before_diff,
                 written: written_diff,
@@ -823,6 +834,12 @@ impl RestoreEngine {
                 };
                 profile.records[idx].state = ResourceState::ManualOnly;
                 profile.records[idx].updated_at = now;
+                let guidance = record_snapshot.manual_guidance.clone().or_else(|| {
+                    Some(manual_guidance_for_record(
+                        profile.platform,
+                        &record_snapshot,
+                    ))
+                });
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
@@ -838,7 +855,7 @@ impl RestoreEngine {
                         reason: ReadReason::MissingBaseline,
                     },
                     reason: Some(reason.to_owned()),
-                    manual_guidance: record_snapshot.manual_guidance,
+                    manual_guidance: guidance,
                 });
                 continue;
             }
@@ -942,6 +959,12 @@ impl RestoreEngine {
             if !observed.privileged {
                 profile.records[idx].state = ResourceState::Pending;
                 profile.records[idx].updated_at = now;
+                let guidance = record_snapshot.manual_guidance.clone().or_else(|| {
+                    Some(manual_guidance_for_record(
+                        profile.platform,
+                        &record_snapshot,
+                    ))
+                });
                 results.push(RestoreItemResult {
                     resource_id: record_snapshot.resource_id,
                     kind: record_snapshot.kind,
@@ -955,7 +978,7 @@ impl RestoreEngine {
                     },
                     desired: original_diff,
                     reason: Some("privilegeRequired".to_owned()),
-                    manual_guidance: record_snapshot.manual_guidance,
+                    manual_guidance: guidance,
                 });
                 continue;
             }
@@ -1230,6 +1253,8 @@ impl RestoreEngine {
             data_plane_closed,
             cleanup_incomplete,
             halted_by_revocation,
+            cleanup_warnings: Vec::new(),
+            uncertain_inflight_ops: Vec::new(),
             verified_count,
             dispatched_unverified_count,
             delivery_unknown_count,

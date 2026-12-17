@@ -22,8 +22,10 @@ use super::{
         safe_display_scope, ManagedResourceKind, ManagedResourceRecord, ObservationStatus,
         ReadReason, TargetPlatformKind,
     },
-    platform_policy::{default_manual_guidance, is_kind_applicable_for_execution},
+    platform_policy::{is_kind_applicable_for_execution, manual_guidance_for_record},
 };
+#[cfg(windows)]
+use crate::features::remote_bridge::target_os::windows_bridge::handshake;
 use crate::features::remote_bridge::{
     skills::{self, SkillProjectionState},
     ssh, vscode_network,
@@ -83,6 +85,10 @@ pub struct LiveRecoveryAdapter {
     ctx: Option<RecoveryTargetContext>,
     known_hosts_path: Option<PathBuf>,
     authorized_keys_path: Option<PathBuf>,
+    #[cfg(windows)]
+    authorized_keys_transport: Option<Box<dyn handshake::TargetAuthorizedKeysTransport>>,
+    #[cfg(windows)]
+    cached_remote_auth_keys: HashMap<String, (String, bool)>,
     target_reachable: bool,
     authorization_active: bool,
     now: u64,
@@ -97,6 +103,10 @@ impl LiveRecoveryAdapter {
             ctx: None,
             known_hosts_path,
             authorized_keys_path: None,
+            #[cfg(windows)]
+            authorized_keys_transport: None,
+            #[cfg(windows)]
+            cached_remote_auth_keys: HashMap::new(),
             target_reachable,
             authorization_active: true,
             now,
@@ -106,9 +116,27 @@ impl LiveRecoveryAdapter {
     }
 
     pub fn with_context(ctx: RecoveryTargetContext, now: u64) -> Self {
+        #[cfg(windows)]
+        let authorized_keys_transport: Option<
+            Box<dyn handshake::TargetAuthorizedKeysTransport>,
+        > = if ctx.platform == TargetPlatformKind::Windows
+            && ctx.reachable
+            && ctx.authorized_keys_path.is_none()
+        {
+            Some(Box::new(handshake::SshWindowsAuthorizedKeysTransport::new(
+                ctx.target_id.clone(),
+                ctx.target_fingerprint.clone(),
+            )))
+        } else {
+            None
+        };
         Self {
             known_hosts_path: ctx.known_hosts_path.clone(),
             authorized_keys_path: ctx.authorized_keys_path.clone(),
+            #[cfg(windows)]
+            authorized_keys_transport,
+            #[cfg(windows)]
+            cached_remote_auth_keys: HashMap::new(),
             target_reachable: ctx.reachable,
             authorization_active: ctx.authorization_active,
             ctx: Some(ctx),
@@ -130,6 +158,20 @@ impl LiveRecoveryAdapter {
     #[allow(dead_code)]
     pub fn with_authorized_keys_path(mut self, path: PathBuf) -> Self {
         self.authorized_keys_path = Some(path);
+        #[cfg(windows)]
+        {
+            self.authorized_keys_transport = None;
+        }
+        self
+    }
+
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(in crate::features::remote_bridge) fn with_authorized_keys_transport(
+        mut self,
+        transport: Box<dyn handshake::TargetAuthorizedKeysTransport>,
+    ) -> Self {
+        self.authorized_keys_transport = Some(transport);
         self
     }
 
@@ -370,10 +412,9 @@ impl LiveRecoveryAdapter {
     fn undo_ai_tool_config(&mut self, record: &ManagedResourceRecord) -> UndoReceipt {
         let Some(ctx) = self.ctx.clone() else {
             return UndoReceipt::UnverifiedPending {
-                guidance: default_manual_guidance(
+                guidance: manual_guidance_for_record(
                     self.effective_target_platform(record),
-                    record.kind,
-                    &safe_display_scope(record.kind, &record.scope),
+                    record,
                 ),
             };
         };
@@ -389,11 +430,7 @@ impl LiveRecoveryAdapter {
             let recheck = self.inspect_ai_tool_config(record);
             if !recheck.is_live_verified() {
                 return UndoReceipt::UnverifiedPending {
-                    guidance: default_manual_guidance(
-                        ctx.platform,
-                        record.kind,
-                        &safe_display_scope(record.kind, &record.scope),
-                    ),
+                    guidance: manual_guidance_for_record(ctx.platform, record),
                 };
             }
             if recheck.current_value.as_deref() == Some("externalModified") {
@@ -407,11 +444,7 @@ impl LiveRecoveryAdapter {
         }
         let Some(restore_ctx) = self.tool_restore_ctx.get(&record.resource_id).cloned() else {
             return UndoReceipt::UnverifiedPending {
-                guidance: default_manual_guidance(
-                    ctx.platform,
-                    record.kind,
-                    &safe_display_scope(record.kind, &record.scope),
-                ),
+                guidance: manual_guidance_for_record(ctx.platform, record),
             };
         };
         match ssh::remote(
@@ -542,6 +575,126 @@ impl LiveRecoveryAdapter {
     }
 
     fn inspect_authorized_key(&mut self, record: &ManagedResourceRecord) -> ObservedResource {
+        let target_platform = self.effective_target_platform(record);
+        if target_platform != TargetPlatformKind::Windows {
+            return ObservedResource::unverified(
+                self.target_reachable,
+                true,
+                self.authorization_active,
+                ObservationStatus::Unsupported,
+                ReadReason::Unsupported,
+                self.now,
+            );
+        }
+        #[cfg(windows)]
+        if self.authorized_keys_transport.is_some() {
+            let context_ok = self.target_reachable
+                && (self.ctx.is_none() || self.verify_context_matches_record(record));
+            if !context_ok {
+                return ObservedResource::unverified(
+                    false,
+                    record.approved_scope.as_deref() != Some("adminSharedAuthorizedKeys"),
+                    self.authorization_active,
+                    ObservationStatus::Offline,
+                    ReadReason::Offline,
+                    self.now,
+                );
+            }
+            let Some(transport) = self.authorized_keys_transport.as_mut() else {
+                unreachable!("guarded by is_some");
+            };
+            let probe_result = transport.probe_account_and_authorized_keys();
+            match probe_result {
+                Ok(probe) => {
+                    if probe.is_reparse_or_symlink {
+                        return ObservedResource::unverified(
+                            true,
+                            true,
+                            self.authorization_active,
+                            ObservationStatus::ReadFailed,
+                            ReadReason::CorruptState,
+                            self.now,
+                        );
+                    }
+                    if probe.custom_authorized_keys_configured {
+                        return ObservedResource::unverified(
+                            true,
+                            true,
+                            self.authorization_active,
+                            ObservationStatus::Unsupported,
+                            ReadReason::Unsupported,
+                            self.now,
+                        );
+                    }
+                    let expected_admin =
+                        record.approved_scope.as_deref() == Some("adminSharedAuthorizedKeys");
+                    if record.approved_scope.is_some() && probe.account_is_admin != expected_admin {
+                        return ObservedResource::unverified(
+                            true,
+                            false,
+                            self.authorization_active,
+                            ObservationStatus::PermissionDenied,
+                            ReadReason::PermissionDenied,
+                            self.now,
+                        );
+                    }
+                    self.cached_remote_auth_keys.insert(
+                        record.resource_id.clone(),
+                        (probe.target_path.clone(), probe.account_is_admin),
+                    );
+                    if !probe.file_exists {
+                        return ObservedResource::live(
+                            true,
+                            self.authorization_active,
+                            false,
+                            None,
+                            self.now,
+                        );
+                    }
+                    let text = probe.content.as_deref().unwrap_or("");
+                    let exact_found = text.lines().any(|line| {
+                        line.trim().trim_start_matches('\u{feff}') == record.written_value
+                    });
+                    let current = if exact_found {
+                        Some(record.written_value.clone())
+                    } else {
+                        handshake::find_existing_ed25519_key_line(text, &record.written_value)
+                    };
+                    return ObservedResource::live(
+                        true,
+                        self.authorization_active,
+                        false,
+                        current,
+                        self.now,
+                    );
+                }
+                Err(code)
+                    if matches!(
+                        code.as_str(),
+                        "sshTimeout" | "sshConnectionRefused" | "sshHostUnreachable"
+                    ) =>
+                {
+                    return ObservedResource::unverified(
+                        false,
+                        record.approved_scope.as_deref() != Some("adminSharedAuthorizedKeys"),
+                        self.authorization_active,
+                        ObservationStatus::Offline,
+                        ReadReason::Offline,
+                        self.now,
+                    );
+                }
+                Err(_) => {
+                    return ObservedResource::unverified(
+                        true,
+                        record.approved_scope.as_deref() != Some("adminSharedAuthorizedKeys"),
+                        self.authorization_active,
+                        ObservationStatus::ReadFailed,
+                        ReadReason::ReadFailed,
+                        self.now,
+                    );
+                }
+            }
+        }
         if let Some(path) = self.authorized_keys_path.as_ref() {
             match std::fs::symlink_metadata(path) {
                 Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
@@ -577,7 +730,9 @@ impl LiveRecoveryAdapter {
             }
             match std::fs::read_to_string(path) {
                 Ok(text) => {
-                    let found = text.lines().any(|line| line.trim() == record.written_value);
+                    let found = text.lines().any(|line| {
+                        line.trim().trim_start_matches('\u{feff}') == record.written_value
+                    });
                     let current = found.then(|| record.written_value.clone());
                     return ObservedResource::live(
                         true,
@@ -619,42 +774,174 @@ impl LiveRecoveryAdapter {
 
     fn undo_authorized_key(&mut self, record: &ManagedResourceRecord) -> UndoReceipt {
         let target_platform = self.effective_target_platform(record);
+        if target_platform != TargetPlatformKind::Windows {
+            return UndoReceipt::Failed {
+                reason: "resourcePlatformMismatch".to_owned(),
+            };
+        }
+        let fallback_guidance = || {
+            record
+                .manual_guidance
+                .clone()
+                .unwrap_or_else(|| manual_guidance_for_record(target_platform, record))
+        };
         #[cfg(windows)]
-        if target_platform == TargetPlatformKind::Windows {
-            if let Some(path) = self.authorized_keys_path.as_ref() {
-                use crate::features::remote_bridge::target_os::windows_bridge::handshake;
-                match handshake::remove_managed_authorized_key_cas(
-                    path,
-                    &record.written_value,
-                    &record.written_checksum,
-                ) {
-                    Ok(_) => {
-                        // Readback verify line is gone while leaving existing keys intact.
-                        let still_present = std::fs::read_to_string(path)
-                            .map(|t| t.lines().any(|l| l.trim() == record.written_value))
-                            .unwrap_or(false);
-                        if still_present {
-                            return UndoReceipt::Failed {
-                                reason: "writeFailed".to_owned(),
-                            };
-                        }
-                        return UndoReceipt::Verified;
-                    }
-                    Err(code) if code == "configConflict" => {
-                        return UndoReceipt::Conflict { reason: code }
-                    }
-                    Err(code) => return UndoReceipt::Failed { reason: code },
+        if self.authorized_keys_transport.is_some() {
+            if !self.target_reachable
+                || (self.ctx.is_some() && !self.verify_context_matches_record(record))
+            {
+                return UndoReceipt::UnverifiedPending {
+                    guidance: fallback_guidance(),
+                };
+            }
+            if !self
+                .cached_remote_auth_keys
+                .contains_key(&record.resource_id)
+            {
+                let recheck = self.inspect_authorized_key(record);
+                if !recheck.is_live_verified() {
+                    return UndoReceipt::UnverifiedPending {
+                        guidance: fallback_guidance(),
+                    };
                 }
             }
+            let Some((remote_path, admin_shared)) = self
+                .cached_remote_auth_keys
+                .get(&record.resource_id)
+                .cloned()
+            else {
+                return UndoReceipt::UnverifiedPending {
+                    guidance: fallback_guidance(),
+                };
+            };
+            let Some(transport) = self.authorized_keys_transport.as_mut() else {
+                return UndoReceipt::UnverifiedPending {
+                    guidance: fallback_guidance(),
+                };
+            };
+            let current = match transport.read_authorized_keys(&remote_path) {
+                Ok(handshake::RemoteAuthorizedKeysRead::Absent) => {
+                    return UndoReceipt::Verified;
+                }
+                Ok(handshake::RemoteAuthorizedKeysRead::Present { content, sha256 }) => {
+                    (content, sha256)
+                }
+                Err(_) => {
+                    return UndoReceipt::UnverifiedPending {
+                        guidance: fallback_guidance(),
+                    };
+                }
+            };
+            if super::model::checksum_value(&record.written_value) != record.written_checksum {
+                return UndoReceipt::Conflict {
+                    reason: "configConflict".to_owned(),
+                };
+            }
+            let (content, sha256) = current;
+            let has_bom = content.starts_with('\u{feff}');
+            let body = content.strip_prefix('\u{feff}').unwrap_or(&content);
+            let line_ending = if body.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut removed = false;
+            let mut kept = Vec::new();
+            for raw_line in body.lines() {
+                let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                if stripped == record.written_value && !removed {
+                    removed = true;
+                    continue;
+                }
+                kept.push(stripped);
+            }
+            if !removed {
+                if handshake::find_existing_ed25519_key_line(&content, &record.written_value)
+                    .is_some()
+                {
+                    return UndoReceipt::Conflict {
+                        reason: "externalModification".to_owned(),
+                    };
+                }
+                return UndoReceipt::Verified;
+            }
+            let mut rewritten = String::new();
+            if has_bom {
+                rewritten.push('\u{feff}');
+            }
+            if !kept.is_empty() {
+                rewritten.push_str(&kept.join(line_ending));
+                rewritten.push_str(line_ending);
+            }
+            match transport.write_authorized_keys_atomic_cas(
+                &remote_path,
+                Some(&sha256),
+                &rewritten,
+                admin_shared,
+            ) {
+                Ok(_) => {
+                    // R-02: NEVER unwrap_or(false) on readback!
+                    match transport.read_authorized_keys(&remote_path) {
+                        Ok(handshake::RemoteAuthorizedKeysRead::Absent) => UndoReceipt::Verified,
+                        Ok(handshake::RemoteAuthorizedKeysRead::Present {
+                            content: after_text,
+                            ..
+                        }) => {
+                            let still_present = after_text.lines().any(|l| {
+                                l.trim().trim_start_matches('\u{feff}') == record.written_value
+                            });
+                            if still_present {
+                                UndoReceipt::Failed {
+                                    reason: "writeFailed".to_owned(),
+                                }
+                            } else {
+                                UndoReceipt::Verified
+                            }
+                        }
+                        Err(_) => UndoReceipt::UnverifiedPending {
+                            guidance: fallback_guidance(),
+                        },
+                    }
+                }
+                Err(code) if code == "configConflict" => UndoReceipt::Conflict { reason: code },
+                Err(code) => UndoReceipt::Failed { reason: code },
+            }
+        } else if let Some(path) = self.authorized_keys_path.as_ref() {
+            match handshake::remove_managed_authorized_key_cas(
+                path,
+                &record.written_value,
+                &record.written_checksum,
+            ) {
+                Ok(_) => {
+                    // R-02: Explicit match on readback error — NEVER `.unwrap_or(false)`!
+                    match std::fs::read_to_string(path) {
+                        Ok(t) => {
+                            let still_present = t.lines().any(|l| {
+                                l.trim().trim_start_matches('\u{feff}') == record.written_value
+                            });
+                            if still_present {
+                                UndoReceipt::Failed {
+                                    reason: "writeFailed".to_owned(),
+                                }
+                            } else {
+                                UndoReceipt::Verified
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            UndoReceipt::Verified
+                        }
+                        Err(_) => UndoReceipt::UnverifiedPending {
+                            guidance: fallback_guidance(),
+                        },
+                    }
+                }
+                Err(code) if code == "configConflict" => UndoReceipt::Conflict { reason: code },
+                Err(code) => UndoReceipt::Failed { reason: code },
+            }
+        } else {
+            UndoReceipt::UnverifiedPending {
+                guidance: fallback_guidance(),
+            }
         }
+        #[cfg(not(windows))]
         UndoReceipt::UnverifiedPending {
-            guidance: record.manual_guidance.clone().unwrap_or_else(|| {
-                default_manual_guidance(
-                    target_platform,
-                    record.kind,
-                    &safe_display_scope(record.kind, &record.scope),
-                )
-            }),
+            guidance: fallback_guidance(),
         }
     }
 }
@@ -749,6 +1036,62 @@ impl ResourceAdapter for LiveRecoveryAdapter {
                     )
                 }
             }
+            ManagedResourceKind::HelperStaticFiles if record.scope == "vscode_network" => {
+                let Some(ctx) = self.ctx.as_ref() else {
+                    return ObservedResource::unverified(
+                        false,
+                        true,
+                        self.authorization_active,
+                        ObservationStatus::Offline,
+                        ReadReason::Offline,
+                        self.now,
+                    );
+                };
+                if ctx.platform != TargetPlatformKind::Linux {
+                    return ObservedResource::unverified(
+                        self.target_reachable,
+                        true,
+                        self.authorization_active,
+                        ObservationStatus::Unsupported,
+                        ReadReason::Unsupported,
+                        self.now,
+                    );
+                }
+                if !self.target_reachable || !self.verify_context_matches_record(record) {
+                    return ObservedResource::unverified(
+                        false,
+                        true,
+                        self.authorization_active,
+                        ObservationStatus::Offline,
+                        ReadReason::Offline,
+                        self.now,
+                    );
+                }
+                match vscode_network::is_managed(&ctx.target_id) {
+                    Ok(true) => ObservedResource::live(
+                        true,
+                        self.authorization_active,
+                        false,
+                        Some(record.written_value.clone()),
+                        self.now,
+                    ),
+                    Ok(false) => ObservedResource::live(
+                        true,
+                        self.authorization_active,
+                        false,
+                        record.original_value.canonical_str().map(ToOwned::to_owned),
+                        self.now,
+                    ),
+                    Err(_) => ObservedResource::unverified(
+                        true,
+                        true,
+                        self.authorization_active,
+                        ObservationStatus::ReadFailed,
+                        ReadReason::ReadFailed,
+                        self.now,
+                    ),
+                }
+            }
             ManagedResourceKind::HelperStaticFiles | ManagedResourceKind::AiToolTemplate => {
                 if !self.target_reachable {
                     ObservedResource::unverified(
@@ -822,22 +1165,34 @@ impl ResourceAdapter for LiveRecoveryAdapter {
             ManagedResourceKind::DedicatedAuthorizedKey => self.undo_authorized_key(record),
             ManagedResourceKind::HelperStaticFiles if record.scope == "vscode_network" => {
                 if let Some(ctx) = self.ctx.as_ref() {
-                    if ctx.platform != TargetPlatformKind::Linux {
+                    if ctx.platform != TargetPlatformKind::Linux
+                        || !self.verify_context_matches_record(record)
+                    {
                         return UndoReceipt::Failed {
                             reason: "resourcePlatformMismatch".to_owned(),
                         };
                     }
                     match vscode_network::restore(&ctx.target_id) {
-                        Ok(()) => UndoReceipt::Verified,
+                        Ok(()) => match vscode_network::is_managed(&ctx.target_id) {
+                            Ok(false) => UndoReceipt::Verified,
+                            Ok(true) => UndoReceipt::UnverifiedPending {
+                                guidance: format!(
+                                    "Verify VS Code remote settings restoration on '{}'.",
+                                    safe_display_scope(record.kind, &record.scope)
+                                ),
+                            },
+                            Err(_) => UndoReceipt::UnverifiedPending {
+                                guidance: format!(
+                                    "VS Code remote settings restore sent for '{}', but readback failed.",
+                                    safe_display_scope(record.kind, &record.scope)
+                                ),
+                            },
+                        },
                         Err(code) => UndoReceipt::Failed { reason: code },
                     }
                 } else {
                     UndoReceipt::UnverifiedPending {
-                        guidance: default_manual_guidance(
-                            target_platform,
-                            record.kind,
-                            &safe_display_scope(record.kind, &record.scope),
-                        ),
+                        guidance: manual_guidance_for_record(target_platform, record),
                     }
                 }
             }
@@ -855,23 +1210,17 @@ impl ResourceAdapter for LiveRecoveryAdapter {
                     return dispatcher.dispatch_target_undo(record, self.now);
                 }
                 UndoReceipt::UnverifiedPending {
-                    guidance: record.manual_guidance.clone().unwrap_or_else(|| {
-                        default_manual_guidance(
-                            target_platform,
-                            record.kind,
-                            &safe_display_scope(record.kind, &record.scope),
-                        )
-                    }),
+                    guidance: record
+                        .manual_guidance
+                        .clone()
+                        .unwrap_or_else(|| manual_guidance_for_record(target_platform, record)),
                 }
             }
             _ => UndoReceipt::UnverifiedPending {
-                guidance: record.manual_guidance.clone().unwrap_or_else(|| {
-                    default_manual_guidance(
-                        target_platform,
-                        record.kind,
-                        &safe_display_scope(record.kind, &record.scope),
-                    )
-                }),
+                guidance: record
+                    .manual_guidance
+                    .clone()
+                    .unwrap_or_else(|| manual_guidance_for_record(target_platform, record)),
             },
         }
     }
@@ -919,5 +1268,107 @@ mod tests {
             "owned": false,
             "previousPort": null
         })));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn df_close_02_adapter_readback_failure_never_reports_verified() {
+        use super::super::model::{
+            checksum_value, OriginalValue, PrivilegeLevel, ResourceOwnership, ResourceState,
+            UndoAction,
+        };
+        struct FailReadbackAfterWrite {
+            wrote: bool,
+            key_line: String,
+        }
+        impl handshake::TargetAuthorizedKeysTransport for FailReadbackAfterWrite {
+            fn probe_account_and_authorized_keys(
+                &mut self,
+            ) -> crate::features::remote_bridge::BridgeResult<handshake::RemoteAccountKeyProbe>
+            {
+                let sha = checksum_value(&format!("{}\n", self.key_line));
+                Ok(handshake::RemoteAccountKeyProbe {
+                    account_sid: "S-1-5-21-0-0-0-1001".into(),
+                    account_is_admin: false,
+                    target_path: r"C:\Users\alice\.ssh\authorized_keys".into(),
+                    custom_authorized_keys_configured: false,
+                    file_exists: true,
+                    file_sha256: Some(sha),
+                    content: Some(format!("{}\n", self.key_line)),
+                    is_reparse_or_symlink: false,
+                })
+            }
+            fn read_authorized_keys(
+                &mut self,
+                _: &str,
+            ) -> crate::features::remote_bridge::BridgeResult<handshake::RemoteAuthorizedKeysRead>
+            {
+                if self.wrote {
+                    Err("sshTimeout".into())
+                } else {
+                    let content = format!("{}\n", self.key_line);
+                    let sha256 = checksum_value(&content);
+                    Ok(handshake::RemoteAuthorizedKeysRead::Present { content, sha256 })
+                }
+            }
+            fn write_authorized_keys_atomic_cas(
+                &mut self,
+                _: &str,
+                _: Option<&str>,
+                new_content: &str,
+                _: bool,
+            ) -> crate::features::remote_bridge::BridgeResult<String> {
+                self.wrote = true;
+                Ok(checksum_value(new_content))
+            }
+        }
+
+        let key_line =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRouteSpanReadbackFail00001 routespan-managed-rb";
+        let record = ManagedResourceRecord {
+            resource_id: "auth-key:alice:0001".into(),
+            device_id: "win-1".into(),
+            host_fingerprint: "SHA256:win-fp".into(),
+            account: "alice".into(),
+            platform: TargetPlatformKind::Windows,
+            kind: ManagedResourceKind::DedicatedAuthorizedKey,
+            scope: "authorized_keys:routespan-managed-rb".into(),
+            original_value: OriginalValue::Absent,
+            session_before_value: None,
+            written_value: key_line.into(),
+            written_checksum: checksum_value(key_line),
+            ownership: ResourceOwnership::ManagedBySession,
+            privilege: PrivilegeLevel::User,
+            dependencies: Vec::new(),
+            retainable: true,
+            undo_action: UndoAction::RemoveLine,
+            state: ResourceState::Applied,
+            session_id: "s1".into(),
+            generation: 1,
+            updated_at: 100,
+            approved_scope: Some("userAuthorizedKeys".into()),
+            backup_ref: None,
+            operation_id: None,
+            manual_guidance: None,
+        };
+        let ctx = RecoveryTargetContext {
+            target_id: "win-1".into(),
+            target_fingerprint: "SHA256:win-fp".into(),
+            platform: TargetPlatformKind::Windows,
+            reachable: true,
+            authorization_active: true,
+            known_hosts_path: None,
+            authorized_keys_path: None,
+        };
+        let mut adapter = LiveRecoveryAdapter::with_context(ctx, 200)
+            .with_authorized_keys_transport(Box::new(FailReadbackAfterWrite {
+                wrote: false,
+                key_line: key_line.into(),
+            }));
+        let receipt = adapter.apply_undo(&record);
+        assert!(
+            matches!(receipt, UndoReceipt::UnverifiedPending { .. }),
+            "readback error after write MUST return UnverifiedPending, got {receipt:?}"
+        );
     }
 }

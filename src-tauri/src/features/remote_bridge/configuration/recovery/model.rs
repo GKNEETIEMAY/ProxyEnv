@@ -823,6 +823,10 @@ pub struct RestoreReport {
     #[serde(default)]
     pub cleanup_incomplete: bool,
     pub halted_by_revocation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_inflight_ops: Vec<String>,
     pub verified_count: u32,
     pub dispatched_unverified_count: u32,
     pub delivery_unknown_count: u32,

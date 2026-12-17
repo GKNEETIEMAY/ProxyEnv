@@ -1836,6 +1836,8 @@ fn dfc_f21_f22_f23_f25_f26_oneshot_finalize_tamper_replay_delivery_and_condition
                         reason: None,
                     }],
                     receipt_digest: String::new(),
+                    signer_public_key_hex: None,
+                    signature_hex: None,
                 };
                 receipt.receipt_digest = receipt.compute_digest().unwrap();
                 FinalizeDeliveryOutcome::Completed(receipt)
@@ -1849,6 +1851,8 @@ fn dfc_f21_f22_f23_f25_f26_oneshot_finalize_tamper_replay_delivery_and_condition
                     status: FinalizeReceiptStatus::AcceptedPendingExecution,
                     item_outcomes: Vec::new(),
                     receipt_digest: String::new(),
+                    signer_public_key_hex: None,
+                    signature_hex: None,
                 };
                 receipt.receipt_digest = receipt.compute_digest().unwrap();
                 FinalizeDeliveryOutcome::AcceptedPending(receipt)
@@ -2548,5 +2552,198 @@ fn final_09_to_14_cross_platform_boundaries_unknown_verification_injection_and_m
     assert_eq!(
         unk_preview.items[0].non_restorable_reason.as_deref(),
         Some("targetPlatformUnknown")
+    );
+}
+
+#[test]
+fn df_close_03_missing_plan_id_rejected_and_historical_windows_auth_fails_closed() {
+    use crate::features::remote_bridge::{
+        disconnect_with_mode, resolve_historical_authorization_active, restore_retained_settings,
+    };
+    let disc_err = disconnect_with_mode(super::DisconnectWithModeRequest {
+        confirmed: true,
+        plan_id: None,
+        generation: 0,
+        change_set_digest: "deadbeef".into(),
+        mode: ExitRestoreMode::FullRestore,
+    })
+    .unwrap_err();
+    assert!(
+        disc_err == "restorePreviewStale" || disc_err == "bridgeUnavailable",
+        "missing plan_id must fail closed, got {disc_err}"
+    );
+
+    let hist_err = restore_retained_settings(super::RestoreRetainedRequest {
+        device_id: "manual|nonexistent-win-host".into(),
+        plan_id: None,
+        expected_revision: 1,
+        change_set_digest: "deadbeef".into(),
+        mode: ExitRestoreMode::FullRestore,
+    })
+    .unwrap_err();
+    assert_eq!(hist_err, "restorePreviewStale");
+
+    // R-05: Unenrolled / historical Windows device MUST fail closed (false), NEVER auto-true!
+    assert!(!resolve_historical_authorization_active(
+        "manual|unenrolled-win-target",
+        TargetPlatformKind::Windows,
+        1_700_000_000,
+    ));
+    assert!(!resolve_historical_authorization_active(
+        "manual|reserved-mac-target",
+        TargetPlatformKind::MacOsReserved,
+        1_700_000_000,
+    ));
+    assert!(!resolve_historical_authorization_active(
+        "manual|unknown-target",
+        TargetPlatformKind::Unknown,
+        1_700_000_000,
+    ));
+}
+
+#[test]
+fn df_close_03_manual_guidance_and_finalize_items_respect_original_values() {
+    use super::{
+        model::{
+            FirewallDisplayProfile, NetworkDisplayCategory, PrivilegeLevel, StartupDisplayType,
+        },
+        platform_policy::manual_guidance_for_record,
+        target_finalize::{finalize_item_from_record, TargetFinalizeAction},
+    };
+    let make_rec = |kind, scope: &str, original: OriginalValue, written: &str, ownership| {
+        ManagedResourceRecord {
+            device_id: "win-r09".into(),
+            host_fingerprint: "SHA256:fp".into(),
+            account: "alice".into(),
+            platform: TargetPlatformKind::Windows,
+            session_id: "s1".into(),
+            generation: 1,
+            resource_id: format!("res-{kind:?}"),
+            kind,
+            scope: scope.into(),
+            original_value: original,
+            session_before_value: None,
+            written_value: written.into(),
+            written_checksum: super::model::checksum_value(written),
+            ownership,
+            privilege: PrivilegeLevel::ElevatedAdmin,
+            dependencies: Vec::new(),
+            retainable: true,
+            undo_action: UndoAction::RestoreValue,
+            state: ResourceState::Applied,
+            approved_scope: Some("windows".into()),
+            backup_ref: None,
+            operation_id: None,
+            updated_at: 100,
+            manual_guidance: None,
+        }
+    };
+
+    // NetworkProfileCategory: Private -> Private (NEVER hardcoded Public!), Domain/Unknown -> read-only!
+    let net_priv = make_rec(
+        ManagedResourceKind::NetworkProfileCategory,
+        "Ethernet",
+        OriginalValue::Known("Private".into()),
+        "Public",
+        ResourceOwnership::ManagedBySession,
+    );
+    let g_priv = manual_guidance_for_record(TargetPlatformKind::Windows, &net_priv);
+    assert!(g_priv.contains("-NetworkCategory Private"));
+    assert!(!g_priv.contains("-NetworkCategory Public"));
+    assert_eq!(
+        finalize_item_from_record(&net_priv).unwrap().action,
+        TargetFinalizeAction::RestoreNetworkProfileCategory {
+            interface_guid: "Ethernet".into(),
+            target_category: NetworkDisplayCategory::Private,
+        }
+    );
+
+    let net_dom = make_rec(
+        ManagedResourceKind::NetworkProfileCategory,
+        "CorpNIC",
+        OriginalValue::Known("DomainAuthenticated".into()),
+        "Private",
+        ResourceOwnership::ManagedBySession,
+    );
+    let g_dom = manual_guidance_for_record(TargetPlatformKind::Windows, &net_dom);
+    assert!(g_dom.contains("Get-NetConnectionProfile"));
+    assert!(!g_dom.contains("-NetworkCategory Public"));
+
+    let net_unk = make_rec(
+        ManagedResourceKind::NetworkProfileCategory,
+        "Wi-Fi",
+        OriginalValue::Unknown,
+        "Private",
+        ResourceOwnership::ManagedBySession,
+    );
+    let g_unk = manual_guidance_for_record(TargetPlatformKind::Windows, &net_unk);
+    assert!(g_unk.contains("Get-NetConnectionProfile"));
+    assert!(!g_unk.contains("Set-NetConnectionProfile"));
+    assert_eq!(
+        finalize_item_from_record(&net_unk).unwrap_err(),
+        "unknownOriginalSnapshot"
+    );
+
+    // SshdServiceState: Running before RouteSpan -> NEVER suggest Stop-Service and NEVER auto-stop!
+    let sshd_running = make_rec(
+        ManagedResourceKind::SshdServiceState,
+        "sshd",
+        OriginalValue::Known("Running".into()),
+        "Running",
+        ResourceOwnership::ManagedBySession,
+    );
+    let g_run = manual_guidance_for_record(TargetPlatformKind::Windows, &sshd_running);
+    assert!(g_run.contains("Get-Service sshd"));
+    assert!(!g_run.contains("Stop-Service sshd"));
+    assert_eq!(
+        finalize_item_from_record(&sshd_running).unwrap_err(),
+        "unknownOriginalSnapshot"
+    );
+
+    // SshdStartupType: Disabled -> Disabled (NEVER hardcoded Manual!), Unknown -> read-only!
+    let st_disabled = make_rec(
+        ManagedResourceKind::SshdStartupType,
+        "sshd",
+        OriginalValue::Known("Disabled".into()),
+        "Automatic",
+        ResourceOwnership::ManagedBySession,
+    );
+    let g_dis = manual_guidance_for_record(TargetPlatformKind::Windows, &st_disabled);
+    assert!(g_dis.contains("-StartupType Disabled"));
+    assert!(!g_dis.contains("-StartupType Manual"));
+    assert_eq!(
+        finalize_item_from_record(&st_disabled).unwrap().action,
+        TargetFinalizeAction::RestoreSshdStartupType {
+            service_name: "sshd".into(),
+            target_startup: StartupDisplayType::Disabled,
+        }
+    );
+
+    // FirewallRule: parses real port=2222 & profile=private instead of hardcoding 22 / Public!
+    let fw_custom = make_rec(
+        ManagedResourceKind::FirewallRule,
+        "RouteSpan-OpenSSH-In-2222",
+        OriginalValue::Absent,
+        "Present;Port=2222;Profile=Private",
+        ResourceOwnership::ManagedBySession,
+    );
+    assert_eq!(
+        finalize_item_from_record(&fw_custom).unwrap().action,
+        TargetFinalizeAction::RemoveManagedFirewallRule {
+            rule_name: "RouteSpan-OpenSSH-In-2222".into(),
+            port: 2222,
+            profile: FirewallDisplayProfile::Private,
+        }
+    );
+    let fw_missing = make_rec(
+        ManagedResourceKind::FirewallRule,
+        "RouteSpan-OpenSSH-In-NoMeta",
+        OriginalValue::Absent,
+        "Present",
+        ResourceOwnership::ManagedBySession,
+    );
+    assert_eq!(
+        finalize_item_from_record(&fw_missing).unwrap_err(),
+        "unknownOriginalSnapshot"
     );
 }

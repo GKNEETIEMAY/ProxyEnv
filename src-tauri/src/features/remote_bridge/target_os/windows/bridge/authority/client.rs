@@ -336,6 +336,106 @@ impl AuthorityClient {
             _ => Err("windowsManagedTerminalCleanupIncomplete".into()),
         }
     }
+
+    /// Queries real live state of Windows privileged target resources via the
+    /// authenticated Ed25519 owner authority (DF-CLOSE-03 / R-01 / R-06).
+    pub fn inspect_target_finalize(
+        &mut self,
+        review: &ReviewScope,
+        generation: u64,
+        items: Vec<
+            crate::features::remote_bridge::recovery::target_finalize::TargetFinalizeInspectRequestItem,
+        >,
+        deadline: Instant,
+    ) -> BridgeResult<
+        crate::features::remote_bridge::recovery::target_finalize::TargetFinalizeInspectReply,
+    > {
+        use crate::features::remote_bridge::recovery::target_finalize::{
+            TargetFinalizeInspectReply, TARGET_FINALIZE_INSPECT_DOMAIN,
+        };
+        match self.exchange_privileged(
+            PrivilegedWireOp::InspectTargetFinalize {
+                review: review.clone(),
+                generation,
+                items,
+            },
+            deadline,
+        )? {
+            AuthorityWireResponse::TargetFinalizeInspect(record) => {
+                let reply: TargetFinalizeInspectReply =
+                    verify_record(&self.issuer_key, TARGET_FINALIZE_INSPECT_DOMAIN, &record)?;
+                Ok(reply)
+            }
+            _ => Err("windowsAuthorityUnavailable".into()),
+        }
+    }
+
+    /// Dispatches a signed, single-use, allowlisted `OneShotFinalizePlan` to
+    /// the authenticated Windows owner authority and verifies its Ed25519
+    /// signed receipt before returning (DF-CLOSE-03 / R-01 / R-06).
+    pub fn execute_target_finalize(
+        &mut self,
+        review: &ReviewScope,
+        generation: u64,
+        plan: crate::features::remote_bridge::recovery::target_finalize::OneShotFinalizePlan,
+        deadline: Instant,
+    ) -> BridgeResult<
+        crate::features::remote_bridge::recovery::target_finalize::FinalizeAcceptanceReceipt,
+    > {
+        use crate::features::remote_bridge::recovery::target_finalize::{
+            FinalizeAcceptanceReceipt, TARGET_FINALIZE_RECEIPT_DOMAIN,
+        };
+        match self.exchange_privileged(
+            PrivilegedWireOp::ExecuteTargetFinalize {
+                review: review.clone(),
+                generation,
+                plan,
+            },
+            deadline,
+        )? {
+            AuthorityWireResponse::TargetFinalizeReceipt(record) => {
+                let receipt: FinalizeAcceptanceReceipt =
+                    verify_record(&self.issuer_key, TARGET_FINALIZE_RECEIPT_DOMAIN, &record)?;
+                receipt.verify_signed(&self.issuer_key)?;
+                Ok(receipt)
+            }
+            _ => Err("windowsAuthorityUnavailable".into()),
+        }
+    }
+
+    /// Queries the status of a previously accepted detached target finalize
+    /// task (e.g. after SSH link drop + reconnect) and verifies its Ed25519
+    /// signed receipt (DF-CLOSE-03 / R-06).
+    #[allow(dead_code)]
+    pub fn query_target_finalize_status(
+        &mut self,
+        review: &ReviewScope,
+        generation: u64,
+        task_id: &str,
+        deadline: Instant,
+    ) -> BridgeResult<
+        crate::features::remote_bridge::recovery::target_finalize::FinalizeAcceptanceReceipt,
+    > {
+        use crate::features::remote_bridge::recovery::target_finalize::{
+            FinalizeAcceptanceReceipt, TARGET_FINALIZE_RECEIPT_DOMAIN,
+        };
+        match self.exchange_privileged(
+            PrivilegedWireOp::QueryTargetFinalizeStatus {
+                review: review.clone(),
+                generation,
+                task_id: task_id.to_owned(),
+            },
+            deadline,
+        )? {
+            AuthorityWireResponse::TargetFinalizeReceipt(record) => {
+                let receipt: FinalizeAcceptanceReceipt =
+                    verify_record(&self.issuer_key, TARGET_FINALIZE_RECEIPT_DOMAIN, &record)?;
+                receipt.verify_signed(&self.issuer_key)?;
+                Ok(receipt)
+            }
+            _ => Err("windowsAuthorityUnavailable".into()),
+        }
+    }
 }
 
 impl StatusSource for AuthorityClient {

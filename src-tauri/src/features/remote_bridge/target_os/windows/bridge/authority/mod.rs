@@ -18,6 +18,8 @@ mod cli;
 mod client;
 #[cfg(windows)]
 pub mod enrollment_manager;
+#[cfg(windows)]
+mod finalize_dispatcher;
 mod policy;
 mod protocol;
 mod server;
@@ -32,6 +34,8 @@ pub use client::init_client_auth_key;
 #[cfg(windows)]
 pub use client::load_verified_client_auth_key;
 pub use client::AuthorityClient;
+#[cfg(windows)]
+pub(in crate::features::remote_bridge) use finalize_dispatcher::build_target_finalize_dispatcher;
 #[cfg(test)]
 pub(super) use policy::{
     config_has_conditional_match_blocks, hash_sshd_config_with_includes,

@@ -559,6 +559,23 @@ pub enum PrivilegedWireOp {
         generation: u64,
         attempt_hex: String,
     },
+    InspectTargetFinalize {
+        review: ReviewScope,
+        generation: u64,
+        items: Vec<
+            crate::features::remote_bridge::recovery::target_finalize::TargetFinalizeInspectRequestItem,
+        >,
+    },
+    ExecuteTargetFinalize {
+        review: ReviewScope,
+        generation: u64,
+        plan: crate::features::remote_bridge::recovery::target_finalize::OneShotFinalizePlan,
+    },
+    QueryTargetFinalizeStatus {
+        review: ReviewScope,
+        generation: u64,
+        task_id: String,
+    },
 }
 
 impl PrivilegedWireOp {
@@ -570,6 +587,9 @@ impl PrivilegedWireOp {
             Self::SpawnSupervisedShell { .. } => "spawnSupervisedShell",
             Self::RegisterShell { .. } => "registerShell",
             Self::TerminateShell { .. } => "terminateShell",
+            Self::InspectTargetFinalize { .. } => "inspectTargetFinalize",
+            Self::ExecuteTargetFinalize { .. } => "executeTargetFinalize",
+            Self::QueryTargetFinalizeStatus { .. } => "queryTargetFinalizeStatus",
         }
     }
 
@@ -580,7 +600,10 @@ impl PrivilegedWireOp {
             | Self::SendReceipt { review, .. }
             | Self::SpawnSupervisedShell { review, .. }
             | Self::RegisterShell { review, .. }
-            | Self::TerminateShell { review, .. } => review,
+            | Self::TerminateShell { review, .. }
+            | Self::InspectTargetFinalize { review, .. }
+            | Self::ExecuteTargetFinalize { review, .. }
+            | Self::QueryTargetFinalizeStatus { review, .. } => review,
         }
     }
 
@@ -591,7 +614,10 @@ impl PrivilegedWireOp {
             | Self::SendReceipt { generation, .. }
             | Self::SpawnSupervisedShell { generation, .. }
             | Self::RegisterShell { generation, .. }
-            | Self::TerminateShell { generation, .. } => *generation,
+            | Self::TerminateShell { generation, .. }
+            | Self::InspectTargetFinalize { generation, .. }
+            | Self::ExecuteTargetFinalize { generation, .. }
+            | Self::QueryTargetFinalizeStatus { generation, .. } => *generation,
         }
     }
 }
@@ -722,6 +748,8 @@ pub enum AuthorityWireResponse {
     ListenerAudit(OwnedRecord),
     ReceiptSent { delivered: bool },
     ShellSupervision(OwnedRecord),
+    TargetFinalizeInspect(OwnedRecord),
+    TargetFinalizeReceipt(OwnedRecord),
     Error { code: String },
 }
 

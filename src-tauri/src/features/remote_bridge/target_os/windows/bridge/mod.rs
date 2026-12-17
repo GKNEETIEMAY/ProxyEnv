@@ -23,7 +23,7 @@ pub(in crate::features::remote_bridge) mod transport;
 pub(in crate::features::remote_bridge) use authority::enrollment_manager;
 #[cfg(windows)]
 pub(in crate::features::remote_bridge) use authority::{
-    production_data_root, run_authority_cli, unix_now,
+    build_target_finalize_dispatcher, production_data_root, run_authority_cli, unix_now,
 };
 #[cfg(all(windows, test))]
 mod tests_production;
