@@ -504,9 +504,10 @@ pub async fn remote_bridge_disconnect(confirmed: bool) -> CommandResult<Summary>
 #[tauri::command]
 pub async fn remote_bridge_disconnect_preview(
     mode: bridge::recovery::ExitRestoreMode,
+    use_default_retain: Option<bool>,
 ) -> CommandResult<bridge::recovery::RestorePreview> {
     run("stateRead", Some("recovery"), move || {
-        bridge::disconnect_preview(mode)
+        bridge::disconnect_preview(mode, use_default_retain.unwrap_or(false))
     })
     .await
 }
@@ -515,9 +516,15 @@ pub async fn remote_bridge_restore_retained_preview(
     device_id: String,
     platform: Option<bridge::recovery::TargetPlatformKind>,
     mode: bridge::recovery::ExitRestoreMode,
+    use_default_retain: Option<bool>,
 ) -> CommandResult<bridge::recovery::RestorePreview> {
     run("stateRead", Some("recovery"), move || {
-        bridge::restore_retained_preview(device_id, platform, mode)
+        bridge::restore_retained_preview(
+            device_id,
+            platform,
+            mode,
+            use_default_retain.unwrap_or(false),
+        )
     })
     .await
 }
@@ -558,6 +565,15 @@ pub async fn remote_bridge_restore_retained(
 ) -> CommandResult<bridge::recovery::RestoreReport> {
     run("recoveryRestore", Some("recovery"), move || {
         bridge::restore_retained_settings(request)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn remote_bridge_probe_candidate_endpoints(
+    candidates: Vec<bridge::CandidateEndpointProbeInput>,
+) -> CommandResult<Vec<bridge::CandidateEndpointProbeResult>> {
+    run("probeCandidates", Some("probe"), move || {
+        bridge::probe_candidate_endpoints(candidates)
     })
     .await
 }
@@ -742,6 +758,16 @@ pub async fn remote_bridge_extension_preview(
     })
     .await
 }
+#[tauri::command]
+pub async fn remote_bridge_set_vscode_network_policy(
+    policy: bridge::VscodeNetworkPolicy,
+) -> CommandResult<Summary> {
+    run("vscodeSetup", Some("vscode"), move || {
+        bridge::set_vscode_network_policy(policy)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn remote_bridge_extension_apply(id: String, confirmed: bool) -> CommandResult<()> {
     run("extensionApply", Some("vscodeExtension"), move || {

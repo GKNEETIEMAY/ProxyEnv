@@ -24,7 +24,9 @@ mod codex_relay;
 mod config_transaction;
 #[path = "configuration/recovery/mod.rs"]
 pub mod recovery;
-use config_transaction::{config_apply_locked, config_preview_locked, verify_tool_for_generation};
+#[cfg(test)]
+use config_transaction::config_apply_locked;
+use config_transaction::{config_apply_live, config_preview_live, verify_tool_for_generation};
 pub use config_transaction::{config_restore, config_restore_preview};
 #[path = "runtime/connections.rs"]
 pub(crate) mod connections;
@@ -41,6 +43,10 @@ pub mod logging;
 #[path = "observability/observations.rs"]
 pub mod observations;
 pub mod security;
+#[path = "runtime/session_ops.rs"]
+mod session_ops;
+#[path = "runtime/task_scheduler.rs"]
+mod task_scheduler;
 use events::{Action as EventAction, Component as EventComponent, Outcome as EventOutcome};
 use observations::{DiagnosticSnapshot, DiagnosticState, ErrorCategory};
 #[path = "configuration/local_model.rs"]
@@ -194,8 +200,39 @@ pub enum RuntimeState {
     #[default]
     Pending,
     Preparing,
+    Launched,
     Ready,
     Warning,
+}
+
+/// Explicit host-side policy governing how RouteSpan interacts with remote
+/// VS Code Server `Machine/settings.json` network settings (DF-CLOSE-07 / R-12).
+///
+/// - `FollowActiveProxy`: apply managed proxy isolation ONLY when General Proxy
+///   is active (`proxy.is_some()`). AI-only mode (`proxy.is_none()`) NEVER
+///   modifies general `http.proxy` or `terminal.integrated.env.linux`.
+/// - `DirectServerNetwork`: keep the server's native direct network (never
+///   write proxy settings; restore any RouteSpan-owned proxy entry).
+/// - `PreserveExisting`: never overwrite pre-existing user `http.proxy` or
+///   VS Code remote terminal settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VscodeNetworkPolicy {
+    #[default]
+    FollowActiveProxy,
+    DirectServerNetwork,
+    PreserveExisting,
+}
+
+pub(super) fn should_apply_vscode_network(
+    policy: VscodeNetworkPolicy,
+    proxy: Option<&Endpoint>,
+) -> bool {
+    matches!(policy, VscodeNetworkPolicy::FollowActiveProxy) && proxy.is_some()
+}
+
+fn is_default_vscode_network_policy(policy: &VscodeNetworkPolicy) -> bool {
+    *policy == VscodeNetworkPolicy::FollowActiveProxy
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -322,6 +359,8 @@ pub struct Summary {
     pub session_environment_state: RuntimeState,
     pub session_environment_command: Option<String>,
     pub vscode_state: RuntimeState,
+    #[serde(skip_serializing_if = "is_default_vscode_network_policy")]
+    pub vscode_network_policy: VscodeNetworkPolicy,
     pub codex_state: RuntimeState,
     pub claude_state: RuntimeState,
     pub skills_state: RuntimeState,
@@ -524,6 +563,14 @@ struct Store {
     paused_tools: Vec<tool_adapter::RemoteToolId>,
     capability_vscode_managed: bool,
     vscode_bootstrap_pending: bool,
+    vscode_network_policy: VscodeNetworkPolicy,
+    last_tool_discovery_cache: Option<(
+        String,
+        String,
+        u64,
+        Instant,
+        tool_discovery::RemoteToolDiscoverySnapshot,
+    )>,
     proxy_relay: Option<authenticated_relay::AuthenticatedRelay>,
     ai_relay: Option<authenticated_relay::AuthenticatedRelay>,
     retiring_relays: Vec<authenticated_relay::AuthenticatedRelay>,
@@ -547,8 +594,10 @@ struct Store {
     profile_syncing: Option<ProfileSyncTask>,
     profile_sync_ticket: u64,
     connect_started_at: Option<Instant>,
+    capability_in_flight: bool,
     recovery_in_flight: bool,
     active_restore_plans: std::collections::HashMap<String, recovery::CachedRestorePlan>,
+    session_observations: recovery::observation_cache::SessionObservationCache,
 }
 
 impl Default for Store {
@@ -579,6 +628,8 @@ impl Default for Store {
             paused_tools: Vec::new(),
             capability_vscode_managed: false,
             vscode_bootstrap_pending: false,
+            vscode_network_policy: VscodeNetworkPolicy::FollowActiveProxy,
+            last_tool_discovery_cache: None,
             proxy_relay: None,
             ai_relay: None,
             retiring_relays: Vec::new(),
@@ -601,8 +652,10 @@ impl Default for Store {
             profile_syncing: None,
             profile_sync_ticket: 0,
             connect_started_at: None,
+            capability_in_flight: false,
             recovery_in_flight: false,
             active_restore_plans: std::collections::HashMap::new(),
+            session_observations: recovery::observation_cache::SessionObservationCache::default(),
         }
     }
 }
@@ -628,6 +681,18 @@ impl Store {
             false
         }
     }
+    pub(super) fn has_windows_ai_lane(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.windows_session
+                .as_ref()
+                .is_some_and(|session| session.has_ai_lane())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     pub(super) fn resolved_target_platform(&self) -> recovery::TargetPlatformKind {
         #[cfg(windows)]
         if self.windows_session.is_some() {
@@ -647,6 +712,8 @@ impl Store {
 #[derive(Default)]
 struct StateStore {
     inner: Mutex<Store>,
+    ops: session_ops::SessionOperationRegistry,
+    scheduler: task_scheduler::TaskScheduler,
     tray: tray_state::Cache,
     report: Mutex<Report>,
     summary_cache: Mutex<Summary>,
@@ -699,6 +766,11 @@ impl StateStore {
             report: &self.report,
             summary_cache: &self.summary_cache,
         };
+        let old_generation = state.connection_generation;
+        self.ops.freeze_generation(old_generation);
+        self.ops.freeze_all();
+        self.scheduler.clear_rate_limits();
+        state.session_observations.clear();
         if let Some(retry) = state.reconnect.as_mut() {
             retry.cancel_in_flight();
         }
@@ -706,7 +778,7 @@ impl StateStore {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         let terminal = Store {
-            connection_generation: state.connection_generation.wrapping_add(1),
+            connection_generation: old_generation.wrapping_add(1),
             ..Store::default()
         };
         // The guard publishes the terminal state before the caller drops the resources.
@@ -747,9 +819,39 @@ fn store() -> &'static StateStore {
 fn lock() -> BridgeResult<StoreGuard<'static>> {
     store().lock()
 }
+fn acquire_active_write_permit_locked(
+    state: &Store,
+    kind: session_ops::SessionOpKind,
+) -> BridgeResult<session_ops::SessionWritePermit> {
+    if is_stopping() {
+        return Err("bridgeUnavailable".into());
+    }
+    if state.recovery_in_flight {
+        return Err("restoreInProgress".into());
+    }
+    if !state.has_active_transport() {
+        return Err("bridgeUnavailable".into());
+    }
+    if !state.windows_authorization_active() {
+        return Err("windowsForwardPolicyDenied".into());
+    }
+    let target = state.summary.target.as_ref().ok_or("bridgeUnavailable")?;
+    let host_fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+    store()
+        .ops
+        .try_acquire_write_permit(session_ops::WritePermitBinding {
+            device_id: target.id.clone(),
+            account: target.user.clone().unwrap_or_default(),
+            host_fingerprint,
+            generation: state.connection_generation,
+            kind,
+        })
+}
 pub(crate) fn update_activity() -> BridgeResult<crate::desktop::updates::Activity> {
     let mut state = store().try_lock().map_err(|_| "updateBusy")?;
     if ssh_auth::update_busy()?
+        || state.recovery_in_flight
+        || state.capability_in_flight
         || state.profile_syncing.is_some()
         || state.summary.post_connect_status == PostConnectStatus::Preparing
         || state.summary.status == Status::Connecting
@@ -1211,7 +1313,16 @@ fn refresh(state: &mut Store) {
     }
     #[cfg(windows)]
     if state.windows_session.is_some() {
-        let current_obs = active::observation().ok();
+        // DF-CLOSE-06 / R-11: AI-only Windows sessions MUST have zero runtime
+        // dependency on ActiveProxyStore, and Network-only MUST have zero
+        // dependency on CC Switch.
+        let has_proxy_cap = state.summary.proxy.is_some();
+        let has_cc_cap = state.summary.cc.is_some();
+        let current_obs = if has_proxy_cap {
+            active::observation().ok()
+        } else {
+            None
+        };
         let current_ctx = current_obs
             .as_ref()
             .filter(|obs| obs.is_current())
@@ -1233,29 +1344,55 @@ fn refresh(state: &mut Store) {
                         })
                 })
         });
+        let bound_cc_ok = state
+            .summary
+            .cc
+            .as_ref()
+            .is_none_or(|bound| listening(&bound.local));
         let migration_active = state.migration_in_flight.is_some();
-        let (session_running, relay_gate) = if let Some(session) = state.windows_session.as_mut() {
-            let mut gate = session.relay_gate_state();
-            if !migration_active {
-                if gate.is_cleanup_incomplete() && session.recheck_relay_cleanup_drained() {
-                    gate = session.relay_gate_state();
+        let ai_migration_active = state.ai_migration_in_flight.is_some();
+        let (session_running, relay_gate, ai_gate) =
+            if let Some(session) = state.windows_session.as_mut() {
+                let mut gate = session.relay_gate_state();
+                if has_proxy_cap && !migration_active && session.has_network_lane() {
+                    if gate.is_cleanup_incomplete() && session.recheck_relay_cleanup_drained() {
+                        gate = session.relay_gate_state();
+                    }
+                    // C-F07: Windows refresh() shares the exact same RelayGateState
+                    // gate as Linux and NEVER reopens CleanupIncomplete, Migrating,
+                    // VerificationPending, or Revoked.
+                    if matches!(
+                        gate,
+                        authenticated_relay::RelayGateState::Active
+                            | authenticated_relay::RelayGateState::Paused
+                    ) {
+                        session.set_relay_enabled(bound_proxy_ok);
+                        gate = session.relay_gate_state();
+                    }
                 }
-                // C-F07: Windows refresh() shares the exact same RelayGateState
-                // gate as Linux and NEVER reopens CleanupIncomplete, Migrating,
-                // VerificationPending, or Revoked.
-                if matches!(
-                    gate,
-                    authenticated_relay::RelayGateState::Active
-                        | authenticated_relay::RelayGateState::Paused
-                ) {
-                    session.set_relay_enabled(bound_proxy_ok);
-                    gate = session.relay_gate_state();
+                let mut ai_g = session.ai_relay_gate_state();
+                if has_cc_cap && !ai_migration_active && session.has_ai_lane() {
+                    if ai_g.is_cleanup_incomplete() && session.recheck_ai_relay_cleanup_drained() {
+                        ai_g = session.ai_relay_gate_state();
+                    }
+                    if matches!(
+                        ai_g,
+                        authenticated_relay::RelayGateState::Active
+                            | authenticated_relay::RelayGateState::Paused
+                    ) {
+                        let _ = session.set_ai_lane_enabled(bound_cc_ok);
+                        ai_g = session.ai_relay_gate_state();
+                    }
                 }
-            }
-            (session.poll_health(), gate)
-        } else {
-            (false, authenticated_relay::RelayGateState::Revoked)
-        };
+                let alive = session.poll_health();
+                (alive, gate, ai_g)
+            } else {
+                (
+                    false,
+                    authenticated_relay::RelayGateState::Revoked,
+                    authenticated_relay::RelayGateState::Revoked,
+                )
+            };
         if !session_running {
             let mut retired = state.windows_session.take().unwrap();
             let reason = retired
@@ -1294,7 +1431,9 @@ fn refresh(state: &mut Store) {
                 .into(),
             );
             state.proxy_status = Status::Disconnected;
+            state.cc_status = Status::Disconnected;
             state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| Status::Disconnected);
+            state.summary.cc_status = state.summary.cc.as_ref().map(|_| Status::Disconnected);
             state.reachable = false;
             state.events.push(
                 EventComponent::Ssh,
@@ -1304,42 +1443,111 @@ fn refresh(state: &mut Store) {
                 None,
             );
         } else if let Some(session) = state.windows_session.as_ref() {
+            let has_net_lane = session.has_network_lane();
+            let has_ai_lane = session.has_ai_lane();
             state.summary.windows_bridge = Some(session.view());
-            state.summary.route_generation = Some(session.current_route_generation());
+            state.summary.route_generation =
+                has_net_lane.then(|| session.current_route_generation());
+            state.summary.ai_route_generation = session.ai_route_generation();
+
+            // Project Network lane state independently.
             state.summary.network_migration_candidate =
                 match (state.summary.proxy.as_ref(), current_ctx) {
-                    (Some(bound), Some(ctx)) => compute_migration_candidate(
+                    (Some(bound), Some(ctx)) if has_net_lane => compute_migration_candidate(
                         bound,
                         state.bound_proxy_client_identity.as_deref(),
                         ctx,
                     ),
                     _ => None,
                 };
-            let cleanup_incomplete = relay_gate.is_cleanup_incomplete();
-            let effective_proxy_ok = bound_proxy_ok && relay_gate.allows_traffic();
-            state.proxy_status = if effective_proxy_ok {
-                Status::Connected
-            } else if cleanup_incomplete {
-                Status::Unavailable
-            } else {
-                observed_status(&state.summary, current_ctx, false)
-            };
-            if migration_active {
-                state.summary.network_migration_state = Some(NetworkMigrationState::Switching);
-            } else if cleanup_incomplete {
-                state.network_migration_state = NetworkMigrationState::CleanupIncomplete;
-                state.summary.network_migration_state =
-                    Some(NetworkMigrationState::CleanupIncomplete);
-            } else {
-                state.network_migration_state = if effective_proxy_ok {
-                    NetworkMigrationState::Idle
+            let cleanup_incomplete =
+                has_proxy_cap && has_net_lane && relay_gate.is_cleanup_incomplete();
+            let effective_proxy_ok =
+                has_proxy_cap && has_net_lane && bound_proxy_ok && relay_gate.allows_traffic();
+            if has_proxy_cap {
+                state.proxy_status = if effective_proxy_ok {
+                    Status::Connected
+                } else if cleanup_incomplete || !has_net_lane {
+                    Status::Unavailable
                 } else {
-                    NetworkMigrationState::Paused
+                    observed_status(&state.summary, current_ctx, false)
                 };
-                state.summary.network_migration_state = Some(state.network_migration_state);
+                if migration_active {
+                    state.summary.network_migration_state = Some(NetworkMigrationState::Switching);
+                } else if cleanup_incomplete {
+                    state.network_migration_state = NetworkMigrationState::CleanupIncomplete;
+                    state.summary.network_migration_state =
+                        Some(NetworkMigrationState::CleanupIncomplete);
+                } else {
+                    state.network_migration_state = if effective_proxy_ok {
+                        NetworkMigrationState::Idle
+                    } else {
+                        NetworkMigrationState::Paused
+                    };
+                    state.summary.network_migration_state = Some(state.network_migration_state);
+                }
+            } else {
+                state.proxy_status = Status::Disconnected;
+                state.network_migration_state = NetworkMigrationState::Idle;
+                state.summary.network_migration_state = None;
             }
             state.summary.proxy_status = state.summary.proxy.as_ref().map(|_| state.proxy_status);
-            state.summary.status = state.proxy_status;
+
+            // Project AI lane state independently (zero dependency on Network lane).
+            state.summary.ai_migration_candidate = state.summary.cc.as_ref().and_then(|bound| {
+                has_ai_lane.then(|| {
+                    compute_ai_migration_candidate(
+                        bound,
+                        state.bound_cc_instance.as_ref(),
+                        state.cc_service.current_observation(),
+                        state
+                            .cc_service
+                            .current_observation()
+                            .map_or(0, |_| state.cc_service.published_ticket()),
+                        state.cc_service.published_ticket(),
+                    )
+                })?
+            });
+            let ai_cleanup_incomplete =
+                has_cc_cap && has_ai_lane && ai_gate.is_cleanup_incomplete();
+            let effective_cc_ok =
+                has_cc_cap && has_ai_lane && bound_cc_ok && ai_gate.allows_traffic();
+            if has_cc_cap {
+                state.cc_status = if effective_cc_ok {
+                    Status::Connected
+                } else {
+                    Status::Unavailable
+                };
+                if ai_migration_active {
+                    state.summary.ai_migration_state = Some(AiMigrationState::Switching);
+                } else if ai_cleanup_incomplete {
+                    state.ai_migration_state = AiMigrationState::CleanupIncomplete;
+                    state.summary.ai_migration_state = Some(AiMigrationState::CleanupIncomplete);
+                } else {
+                    state.ai_migration_state = if effective_cc_ok {
+                        AiMigrationState::Idle
+                    } else {
+                        AiMigrationState::Paused
+                    };
+                    state.summary.ai_migration_state = Some(state.ai_migration_state);
+                }
+            } else {
+                state.cc_status = Status::Disconnected;
+                state.ai_migration_state = AiMigrationState::Idle;
+                state.summary.ai_migration_state = None;
+            }
+            state.summary.cc_status = state.summary.cc.as_ref().map(|_| state.cc_status);
+
+            state.summary.status = match (state.summary.proxy_status, state.summary.cc_status) {
+                (Some(Status::Connected), Some(Status::Connected))
+                | (Some(Status::Connected), None)
+                | (None, Some(Status::Connected))
+                | (None, None) => Status::Connected,
+                (Some(Status::Connected), Some(_)) | (Some(_), Some(Status::Connected)) => {
+                    Status::Connected
+                }
+                _ => Status::Unavailable,
+            };
         }
     }
 }
@@ -1672,7 +1880,7 @@ fn sync_changed_profile(task: ProfileSyncTask) {
         finish_profile_sync(task, settings::ProfileSyncState::LocalChanged);
         return;
     }
-    {
+    let write_permit = {
         let Ok(mut state) = store().lock() else {
             return;
         };
@@ -1689,6 +1897,17 @@ fn sync_changed_profile(task: ProfileSyncTask) {
             task.finish(&mut state, None);
             return;
         }
+        match acquire_active_write_permit_locked(&state, session_ops::SessionOpKind::ProfileSync) {
+            Ok(permit) => permit,
+            Err(_) => {
+                task.finish(&mut state, None);
+                return;
+            }
+        }
+    };
+    if write_permit.check_active().is_err() {
+        finish_profile_sync(task, settings::ProfileSyncState::RemoteUnavailable);
+        return;
     }
     // apply already performs atomic replacement, readback and route/session/
     // profile validation remotely. Use that receipt instead of a third SSH trip.
@@ -1714,17 +1933,24 @@ fn sync_changed_profile(task: ProfileSyncTask) {
         return;
     }
     if let Some(applied_hash) = applied["appliedHash"].as_str() {
-        if let Ok(rec_journal) = recovery::RecoveryJournal::open_default() {
+        let journal_ok = recovery::RecoveryJournal::open_default().and_then(|rec_journal| {
             let rec_resource_id = format!("ai-config:{}", tool.as_str());
-            let _ = rec_journal.mark_applied_with_backup(
+            rec_journal.mark_applied_with_backup(
                 &snapshot.0,
                 recovery::TargetPlatformKind::Linux,
                 &rec_resource_id,
                 &format!("managedRoute:{applied_hash}"),
                 applied["backupHash"].as_str().map(ToOwned::to_owned),
                 recovery_now_secs(),
-            );
+            )
+        });
+        if journal_ok.is_err() {
+            finish_profile_sync(task, settings::ProfileSyncState::Conflict);
+            return;
         }
+    }
+    if write_permit.is_cancelled() {
+        return;
     }
     if profile.stamp_changed().unwrap_or(true) {
         finish_profile_sync(task, settings::ProfileSyncState::LocalChanged);
@@ -1813,6 +2039,7 @@ fn observe_user_proxy_setting(snapshot: &mut Summary) {
 
 fn exposed_state_summary_in_memory(state: &Store) -> Summary {
     let mut snapshot = exposed_summary(&state.summary);
+    snapshot.vscode_network_policy = state.vscode_network_policy;
     #[cfg(windows)]
     if let Some(session) = state.windows_session.as_ref() {
         snapshot.target_platform = Some(TargetPlatform::Windows);
@@ -2053,34 +2280,46 @@ fn record_inactive_tool_route(state: &mut Store, tool: tool_adapter::RemoteToolI
 
 fn configure_discovered_tools(target_id: &str, fingerprint: &str, generation: u64, ticket: u64) {
     for adapter in tool_adapter::adapters() {
-        let Ok(mut state) = lock() else { return };
-        refresh(&mut state);
-        if !discovery_context_current(&state, target_id, fingerprint, generation, ticket)
-            || state.tool_discovery_fingerprint.as_deref() != Some(fingerprint)
-        {
-            return;
-        }
-        // Serialize with manual transactions; never replace their pending preview.
-        if state.pending.is_some()
-            || state.extension_pending.is_some()
-            || state.profile_syncing.is_some()
-        {
-            return;
-        }
         let tool = adapter.id();
-        if !automatic_tool_setup_allowed(&state, tool) {
-            if tool == tool_adapter::RemoteToolId::Codex {
-                state.summary.codex_state = RuntimeState::Ready;
-            } else {
-                state.summary.claude_state = RuntimeState::Ready;
+        let should_run = {
+            let Ok(mut state) = lock() else { return };
+            refresh(&mut state);
+            if state.recovery_in_flight
+                || !discovery_context_current(&state, target_id, fingerprint, generation, ticket)
+                || state.tool_discovery_fingerprint.as_deref() != Some(fingerprint)
+            {
+                return;
             }
+            // Serialize with manual transactions; never replace their pending preview.
+            if state.pending.is_some()
+                || state.extension_pending.is_some()
+                || state.profile_syncing.is_some()
+            {
+                return;
+            }
+            if !automatic_tool_setup_allowed(&state, tool) {
+                if tool == tool_adapter::RemoteToolId::Codex {
+                    state.summary.codex_state = RuntimeState::Ready;
+                } else {
+                    state.summary.claude_state = RuntimeState::Ready;
+                }
+                false
+            } else {
+                true
+            }
+        };
+        if !should_run {
             continue;
         }
         let started = Instant::now();
-        // The AI capability is the user's opt-in. Reuse the exact manual
-        // preview/apply/read-back/rollback transaction, including plugin fallback.
-        let result = config_preview_locked(&mut state, *adapter)
-            .and_then(|preview| config_apply_locked(&mut state, preview.id));
+        // The AI capability is the user's opt-in. Reuse the exact lock-free
+        // preview/apply/read-back/rollback transaction outside the Store mutex.
+        let result =
+            config_preview_live(*adapter).and_then(|preview| config_apply_live(preview.id));
+        let Ok(mut state) = lock() else { return };
+        if !discovery_context_current(&state, target_id, fingerprint, generation, ticket) {
+            return;
+        }
         let route_inactive = result
             .as_ref()
             .err()
@@ -2144,8 +2383,19 @@ pub(super) fn discover_tools_for_generation(
         .find(|target| target.id == target_id && target.available)
         .ok_or("targetUnsupported")?;
     let fingerprint = ssh::fingerprint(&target.id)?;
-    let (generation, ticket, connected) = {
-        let mut state = lock()?;
+    let (generation, ticket, connected, cached_snapshot) = {
+        let state = lock()?;
+        // DF-CLOSE-06 / R-11: Never execute Linux bash helper scripts against an active Windows target.
+        if (state.has_windows_session()
+            || state.summary.target_platform == Some(TargetPlatform::Windows))
+            && state
+                .summary
+                .target
+                .as_ref()
+                .is_some_and(|target| target.id == target_id)
+        {
+            return Err("remoteUnsupported".into());
+        }
         let connected = state.child.is_some()
             && state
                 .summary
@@ -2160,31 +2410,103 @@ pub(super) fn discover_tools_for_generation(
         if connected && state.target_fingerprint.as_deref() != Some(&fingerprint) {
             return Err("sshConfigChanged".into());
         }
-        if connected {
-            state.tool_discovery_ticket = state.tool_discovery_ticket.wrapping_add(1);
-            state.tool_discovery_fingerprint = Some(fingerprint.clone());
-            state.summary.tool_installations = tool_adapter::unknown_installations();
-            for tool in &mut state.summary.tool_installations {
-                tool.state = tool_adapter::RemoteToolInstallState::Checking;
-                tool.extension_state = tool_adapter::RemoteToolInstallState::Checking;
-            }
-        }
+        let cached = state
+            .last_tool_discovery_cache
+            .as_ref()
+            .filter(|(id, fp, gen, at, _)| {
+                id == &target_id
+                    && fp == &fingerprint
+                    && *gen == state.connection_generation
+                    && at.elapsed() <= Duration::from_secs(15)
+            })
+            .map(|(_, _, _, _, snap)| snap.clone());
         (
             state.connection_generation,
             state.tool_discovery_ticket,
             connected,
+            cached,
         )
     };
+    // DF-CLOSE-07 / R-12: Deduplicate, rate-limit, and cancel background tool
+    // discovery storms so rapid focus/open-VS-Code/disconnect sequences never
+    // saturate a low-resource VPS with parallel SSH + Node.js scans.
+    let sched_priority = if expected_generation.is_some() {
+        task_scheduler::TaskPriority::Low
+    } else {
+        task_scheduler::TaskPriority::Normal
+    };
+    let sched_throttle = if expected_generation.is_some() {
+        Some(Duration::from_secs(10))
+    } else {
+        Some(Duration::from_secs(2))
+    };
+    let mut sched_guard = match store().scheduler.try_acquire(
+        format!("tool-discover:{target_id}"),
+        sched_priority,
+        connected.then_some(generation),
+        sched_throttle,
+        &store().ops,
+    ) {
+        Ok(guard) => guard,
+        Err(task_scheduler::ScheduleSkipReason::FrozenOrStopping) => {
+            return Err("operationCancelled".into());
+        }
+        Err(
+            task_scheduler::ScheduleSkipReason::DuplicateInFlight
+            | task_scheduler::ScheduleSkipReason::RateLimited
+            | task_scheduler::ScheduleSkipReason::BackgroundSaturated,
+        ) => {
+            if let Some(cached) = cached_snapshot {
+                return Ok(cached);
+            }
+            return Err("bridgeBusy".into());
+        }
+    };
+    let ticket = if connected {
+        let mut state = lock()?;
+        if state.connection_generation != generation
+            || state.child.is_none()
+            || store().ops.is_generation_frozen(generation)
+        {
+            return Err("operationCancelled".into());
+        }
+        state.tool_discovery_ticket = state.tool_discovery_ticket.wrapping_add(1);
+        state.tool_discovery_fingerprint = Some(fingerprint.clone());
+        state.summary.tool_installations = tool_adapter::unknown_installations();
+        for tool in &mut state.summary.tool_installations {
+            tool.state = tool_adapter::RemoteToolInstallState::Checking;
+            tool.extension_state = tool_adapter::RemoteToolInstallState::Checking;
+        }
+        state.tool_discovery_ticket
+    } else {
+        ticket
+    };
     let started = Instant::now();
-    let result = ssh::remote(&target_id, json!({"operation":"tool-discover"}))
-        .and_then(tool_discovery::parse)
-        .map(|mut snapshot| {
+    let cli_started = Instant::now();
+    let cli_result = ssh::remote(&target_id, json!({"operation":"tool-discover"}))
+        .and_then(tool_discovery::parse);
+    let cli_timing = timing("remoteTools.cliDiscover", cli_started, cli_result.is_ok());
+    let mut ext_timing: Option<PhaseTiming> = None;
+    let result = cli_result.map(|mut snapshot| {
+        if !(connected && store().ops.is_generation_frozen(generation)) {
+            let ext_started = Instant::now();
             // Reuse the read-only Remote SSH extension detector, not configuration status.
-            if let Ok(inspection) = extension::discover(&target_id) {
+            let ext_res = extension::discover(&target_id);
+            ext_timing = Some(timing(
+                "remoteTools.extensionInspect",
+                ext_started,
+                ext_res.is_ok(),
+            ));
+            if let Ok(inspection) = ext_res {
                 tool_discovery::project_extensions(&mut snapshot.tools, &inspection);
             }
-            snapshot
-        });
+        }
+        snapshot
+    });
+    if result.is_ok() {
+        sched_guard.mark_completed();
+    }
+    drop(sched_guard);
     if ssh::fingerprint(&target_id).ok().as_ref() != Some(&fingerprint) {
         return Err("sshConfigChanged".into());
     }
@@ -2193,8 +2515,19 @@ pub(super) fn discover_tools_for_generation(
         if !discovery_context_current(&state, &target_id, &fingerprint, generation, ticket) {
             return Err("stateUnavailable".into());
         }
+        state.summary.timings.push(cli_timing);
+        if let Some(ext_entry) = ext_timing {
+            state.summary.timings.push(ext_entry);
+        }
         match &result {
             Ok(snapshot) => {
+                state.last_tool_discovery_cache = Some((
+                    target_id.clone(),
+                    fingerprint.clone(),
+                    generation,
+                    Instant::now(),
+                    snapshot.clone(),
+                ));
                 state.summary.tool_installations = snapshot.tools.clone();
                 state.summary.install_capabilities = snapshot.capabilities.clone();
                 for tool in &snapshot.tools {
@@ -2448,6 +2781,17 @@ fn check_remote_network_for_generation(
     let started = Instant::now();
     let (generation, ticket) = {
         let mut state = lock()?;
+        // DF-CLOSE-06 / R-11: Never execute Linux bash helper scripts against an active Windows target.
+        if (state.has_windows_session()
+            || state.summary.target_platform == Some(TargetPlatform::Windows))
+            && state
+                .summary
+                .target
+                .as_ref()
+                .is_some_and(|target| target.id == target_id)
+        {
+            return Err("remoteUnsupported".into());
+        }
         if expected_generation.is_some_and(|expected| {
             state.connection_generation != expected || state.child.is_none()
         }) {
@@ -2836,9 +3180,10 @@ fn apply_post_connect_environment(
     if ssh::fingerprint(target_id)? != fingerprint {
         return Err("sshConfigChanged".into());
     }
-    {
+    let write_permit = {
         let mut state = lock()?;
         if is_stopping()
+            || state.recovery_in_flight
             || state.connection_generation != generation
             || state.child.is_none()
             || state
@@ -2854,9 +3199,22 @@ fn apply_post_connect_environment(
         {
             return Err("bridgeUnavailable".into());
         }
+        let permit = acquire_active_write_permit_locked(
+            &state,
+            session_ops::SessionOpKind::SessionEnvApply,
+        )?;
         state.environment_write = Some(session_id.into());
-    }
+        permit
+    };
 
+    if write_permit.check_active().is_err() {
+        if let Ok(mut state) = lock() {
+            if state.environment_write.as_deref() == Some(session_id) {
+                state.environment_write = None;
+            }
+        }
+        return Err("operationCancelled".into());
+    }
     let result = apply_session_environment(target_id, summary, Some(session_id));
     let retired = {
         let mut state = lock()?;
@@ -2917,6 +3275,7 @@ fn prepare_post_connect(summary: &mut Summary) {
         .target
         .as_ref()
         .is_some_and(|target| target.can_open_vscode)
+        && should_apply_vscode_network(summary.vscode_network_policy, summary.proxy.as_ref())
     {
         RuntimeState::Preparing
     } else {
@@ -3017,12 +3376,15 @@ fn start_post_connect(generation: u64) {
                 std::thread::spawn(move || {
                     let started = Instant::now();
                     let result = match (vscode_session.as_deref(), fingerprint.as_deref()) {
-                        (Some(session_id), Some(fingerprint)) => refresh_owned_vscode_network(
-                            &target_id,
-                            session_id,
-                            fingerprint,
-                            proxy.as_ref(),
-                        ),
+                        (Some(session_id), Some(fingerprint)) => {
+                            refresh_owned_vscode_network_for_generation(
+                                &target_id,
+                                session_id,
+                                fingerprint,
+                                proxy.as_ref(),
+                                generation,
+                            )
+                        }
                         _ => Err("relayUnavailable".into()),
                     };
                     let _ = sender.send(PostConnectResult::Vscode(
@@ -3401,11 +3763,20 @@ pub(super) fn mark_interactive_connecting(id: &str) -> BridgeResult<()> {
     if is_stopping() {
         return Err("bridgeUnavailable".into());
     }
+    if state.recovery_in_flight {
+        return Err("restoreInProgress".into());
+    }
     if state.has_active_transport() || state.connect_cancel.is_some() {
         return Err("alreadyConnected".into());
     }
     reconnect::cancel(&mut state);
     require_drained_relays(&mut state)?;
+    if store()
+        .ops
+        .is_generation_frozen(state.connection_generation)
+    {
+        state.connection_generation = state.connection_generation.wrapping_add(1);
+    }
     state.interactive_connect = Some(id.into());
     state.disabled_tools.clear();
     state.pending = None;
@@ -3617,6 +3988,9 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         if is_stopping() {
             return Err("bridgeUnavailable".into());
         }
+        if state.recovery_in_flight {
+            return Err("restoreInProgress".into());
+        }
         if state.has_active_transport()
             || state.connect_cancel.is_some()
             || state.interactive_connect.is_some()
@@ -3625,6 +3999,12 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
         }
         reconnect::cancel(&mut state);
         require_drained_relays(&mut state)?;
+        if store()
+            .ops
+            .is_generation_frozen(state.connection_generation)
+        {
+            state.connection_generation = state.connection_generation.wrapping_add(1);
+        }
         state.disabled_tools.clear();
         state.pending = None;
         state.extension_pending = None;
@@ -3749,6 +4129,17 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
                     next.codex_state = RuntimeState::Ready;
                     next.claude_state = RuntimeState::Ready;
                     next.skills_state = RuntimeState::Ready;
+                    // DF-CLOSE-06: Explicitly mark Linux remote CLI/extension automation unsupported
+                    // on Windows targets so callers never mistake Windows targets for Linux helpers.
+                    next.tool_installations = tool_adapter::unknown_installations()
+                        .into_iter()
+                        .map(|mut tool| {
+                            tool.state = tool_adapter::RemoteToolInstallState::Unsupported;
+                            tool.extension_state =
+                                tool_adapter::RemoteToolInstallState::Unsupported;
+                            tool
+                        })
+                        .collect();
                     next.timings
                         .push(timing("coreBridge.total", connect_started, true));
                     let fp = staged.target_fingerprint().to_owned();
@@ -3996,30 +4387,48 @@ pub fn connect(request: Request, confirmed: bool) -> BridgeResult<Summary> {
     result
 }
 pub fn disconnect(confirmed: bool) -> BridgeResult<Summary> {
-    let (summary, _cleanup_err) = disconnect_inner(confirmed, false)?;
-    Ok(summary)
+    let deadline = Instant::now() + authenticated_relay::SHUTDOWN_BUDGET;
+    let outcome = disconnect_inner_at(confirmed, false, deadline, true)?;
+    Ok(outcome.summary)
+}
+
+struct DisconnectCleanupOutcome {
+    summary: Summary,
+    data_plane_error: Option<String>,
+    cleanup_warnings: Vec<String>,
+    uncertain_inflight_ops: Vec<String>,
+    disconnect_generation: u64,
+    target_fingerprint: Option<String>,
 }
 
 /// Core data-plane shutdown shared by plain `disconnect` and 5-stage
-/// `disconnect_with_mode` (DF-B R07 / F18 / F19):
-/// - `retain_control_for_recovery == false`: full teardown including clearing
-///   `credential_cache` and `verified_platforms`.
-/// - `retain_control_for_recovery == true` (Stage 2 `Cutoff`): immediately
-///   stops Network/AI relays, tunnels, tokens, and managed session processes,
-///   surfaces fatal cleanup errors so `RestoreEngine` never falsely claims
-///   `data_plane_closed = true`, while keeping bounded SSH control alive until
-///   Stage 5 `CloseControl`.
-fn disconnect_inner(
+/// `disconnect_with_mode` (DF-CLOSE-01 / R-06):
+/// - Freezes the departing generation in `store().ops` BEFORE cutting off the
+///   data plane and waits boundedly within the shared absolute `deadline` for
+///   in-flight remote writes to drain.
+/// - `restore_vscode_session_only == false` (Stage 2 `Cutoff` of
+///   `disconnect_with_mode`): NEVER runs unconditional VS Code restore before
+///   the user's selected plan executes in Stage 3 (`RecoverUser`).
+/// - `restore_vscode_session_only == true` (plain/emergency `disconnect`):
+///   restores ONLY VS Code network ownership created by this session.
+/// - NEVER drops `remove_session_environment` errors, VS Code restore errors,
+///   or cleanup thread join panics; NEVER wipes a newer session's credentials
+///   or platform cache if `connection_generation` already advanced.
+fn disconnect_inner_at(
     confirmed: bool,
     retain_control_for_recovery: bool,
-) -> BridgeResult<(Summary, Option<String>)> {
+    deadline: Instant,
+    restore_vscode_session_only: bool,
+) -> BridgeResult<DisconnectCleanupOutcome> {
     if !confirmed {
         return Err("confirmationRequired".into());
     }
     // Phase 1 (under Store lock, <1ms, ZERO blocking I/O):
-    // Immediately invalidate generation, revoke relays, detach live transport
-    // handles, and mark Store disconnected so UI summary polling never freezes.
+    // Freeze the departing generation, advance connection_generation, revoke
+    // relays, detach live transport handles, and mark Store disconnected so UI
+    // summary polling never freezes.
     struct DisconnectDetached {
+        old_generation: u64,
         disconnect_generation: u64,
         child: Option<Box<dyn ssh::ManagedSsh>>,
         additional_tunnels: Vec<Box<dyn ssh::ManagedSsh>>,
@@ -4027,14 +4436,19 @@ fn disconnect_inner(
         windows_session: Option<target_os::windows_bridge::transport::WindowsSessionOwner>,
         teardown_state: Store,
         target_id: Option<String>,
+        target_fingerprint: Option<String>,
         session_id: Option<String>,
+        vscode_session_id: Option<String>,
         environment_write: Option<String>,
     }
 
     let mut detached = {
         let mut state = lock()?;
-        // Invalidate in-flight recovery before revoking credentials or cleanup.
-        state.connection_generation = state.connection_generation.wrapping_add(1);
+        let old_generation = state.connection_generation;
+        // Freeze the departing generation so zero new writes can start for it
+        // and every in-flight write permit sees cancellation immediately.
+        store().ops.freeze_generation(old_generation);
+        state.connection_generation = old_generation.wrapping_add(1);
         let disconnect_generation = state.connection_generation;
         if let Some(retry) = state.reconnect.as_mut() {
             retry.cancel_in_flight();
@@ -4054,9 +4468,15 @@ fn disconnect_inner(
             .target
             .as_ref()
             .map(|target| target.id.clone());
+        let target_fingerprint = state.target_fingerprint.clone();
         let session_id = state
             .proxy_relay
             .as_ref()
+            .map(|relay| relay.session_id().to_owned());
+        let vscode_session_id = state
+            .ai_relay
+            .as_ref()
+            .or(state.proxy_relay.as_ref())
             .map(|relay| relay.session_id().to_owned());
         let environment_write = state.environment_write.take();
         // Revoke both relays immediately under lock so zero traffic passes while
@@ -4117,6 +4537,7 @@ fn disconnect_inner(
         state.summary.diagnostics.server_direct.reset();
         state.summary.diagnostics.server_internet = None;
         DisconnectDetached {
+            old_generation,
             disconnect_generation,
             child,
             additional_tunnels,
@@ -4124,15 +4545,27 @@ fn disconnect_inner(
             windows_session,
             teardown_state,
             target_id,
+            target_fingerprint,
             session_id,
+            vscode_session_id,
             environment_write,
         }
     };
 
-    // Phase 2 (OUTSIDE Store lock):
-    // Kill reverse-forward SSH tunnels first so remote VS Code / Claude TCP
-    // sockets receive EOF immediately instead of holding relays for the full 5s
-    // shutdown budget, then drain relays and run remote cleanup concurrently.
+    // Phase 2 (OUTSIDE Store lock, strictly under shared absolute `deadline`):
+    // 2a. Wait boundedly for any in-flight write permits of `old_generation` to drain.
+    let freeze_wait_deadline = deadline.min(Instant::now() + Duration::from_millis(1500));
+    let undrained_ops = store()
+        .ops
+        .wait_for_generation_drain(detached.old_generation, freeze_wait_deadline);
+    let uncertain_inflight_ops: Vec<String> = undrained_ops
+        .into_iter()
+        .map(|op| op.as_str().to_owned())
+        .collect();
+
+    // 2b. Kill reverse-forward SSH tunnels first so remote VS Code / Claude TCP
+    // sockets receive EOF immediately instead of holding relays for the full
+    // shutdown budget, then drain relays and run bounded session cleanup.
     drop(detached.child);
     drop(detached.additional_tunnels);
 
@@ -4141,7 +4574,7 @@ fn disconnect_inner(
     {
         let (report, leftover_relay) = session.close(
             target_os::windows_bridge::safety::runtime::local::End::Cancelled,
-            Instant::now() + target_os::windows_bridge::transport::NORMAL_CLOSE_BUDGET,
+            deadline,
         );
         if let Some(relay) = leftover_relay {
             detached.teardown_state.retiring_relays.push(relay);
@@ -4160,39 +4593,71 @@ fn disconnect_inner(
     let windows_cleanup_error: Option<String> = None;
 
     // Revoke and drain both local capabilities before any potentially slow SSH cleanup.
-    let relay_cleanup = close_bridge_relays(
-        &mut detached.teardown_state,
-        Instant::now() + authenticated_relay::SHUTDOWN_BUDGET,
-    );
-    let vscode_restore_error = std::thread::scope(|scope| {
+    let relay_cleanup = close_bridge_relays(&mut detached.teardown_state, deadline);
+
+    let mut cleanup_warnings = Vec::new();
+    for op in &uncertain_inflight_ops {
+        cleanup_warnings.push(format!("inflightWriteUncertain:{op}"));
+    }
+
+    let (env_cleanup_error, vscode_restore_error) = std::thread::scope(|scope| {
         let env_job = match (
             detached.target_id.as_deref(),
             detached.session_id.as_deref(),
         ) {
             (Some(tid), Some(sid)) if detached.environment_write.as_deref() != Some(sid) => {
-                Some(scope.spawn(move || {
-                    let _ = remove_session_environment(tid, sid);
-                }))
+                Some(scope.spawn(move || remove_session_environment(tid, sid)))
             }
             _ => None,
         };
-        let vscode_restore_error = restore_vscode_network(&mut detached.teardown_state).err();
-        if let Some(job) = env_job {
-            let _ = job.join();
-        }
-        vscode_restore_error
+        let vscode_restore_error = if restore_vscode_session_only {
+            match (
+                detached.target_id.as_deref(),
+                detached.vscode_session_id.as_deref(),
+            ) {
+                (Some(tid), Some(sid)) => vscode_network::restore_for_session(tid, sid).err(),
+                (Some(tid), None) => vscode_network::restore(tid).err(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let env_cleanup_error = match env_job {
+            Some(job) => match job.join() {
+                Ok(Ok(())) => None,
+                Ok(Err(code)) => Some(code),
+                Err(_) => Some("cleanupThreadPanicked".to_owned()),
+            },
+            None => None,
+        };
+        (env_cleanup_error, vscode_restore_error)
     });
 
+    if let Some(ref err) = env_cleanup_error {
+        cleanup_warnings.push(format!("envCleanup:{err}"));
+    }
+    if let Some(ref err) = vscode_restore_error {
+        cleanup_warnings.push(format!("vscodeCleanup:{err}"));
+    }
+
     // Phase 3 (brief Store lock): commit cleanup outcome & retiring relays.
+    // NEVER overwrite or clear credentials/probes/platforms of a newer session!
     let mut state = lock()?;
     state
         .retiring_relays
         .extend(detached.teardown_state.retiring_relays);
-    let fatal_cleanup_err =
+    let data_plane_error =
         windows_cleanup_error.or_else(|| relay_cleanup.relay_error().map(String::from));
-    let combined_error = fatal_cleanup_err.clone().or(vscode_restore_error);
+    let combined_error = data_plane_error
+        .clone()
+        .or(vscode_restore_error)
+        .or(env_cleanup_error)
+        .or_else(|| {
+            (!uncertain_inflight_ops.is_empty()).then(|| "inflightWriteUncertain".to_owned())
+        });
     let cleanup_error = combined_error.as_deref().map(ErrorCategory::from_code);
-    if state.connection_generation == detached.disconnect_generation {
+    let same_generation = state.connection_generation == detached.disconnect_generation;
+    if same_generation {
         #[cfg(windows)]
         if let Some(view) = windows_view {
             state.summary.windows_bridge = Some(view);
@@ -4211,22 +4676,56 @@ fn disconnect_inner(
         None,
     );
     if !retain_control_for_recovery {
-        credential_cache::clear();
-        ssh::cancel_probes(None, None);
-        ssh::clear_verified_platforms();
+        if same_generation {
+            credential_cache::clear();
+            ssh::cancel_probes(None, None);
+            ssh::clear_verified_platforms();
+        } else if let Some(ref old_fp) = detached.target_fingerprint {
+            // A new session already connected: NEVER wipe the new session's
+            // credentials or probes; only evict the old fingerprint if unused.
+            if state.target_fingerprint.as_deref() != Some(old_fp.as_str()) {
+                credential_cache::clear_if_matches(old_fp);
+            }
+        }
     }
-    Ok((exposed_state_summary(&state), fatal_cleanup_err))
+    let summary = exposed_state_summary(&state);
+    Ok(DisconnectCleanupOutcome {
+        summary,
+        data_plane_error,
+        cleanup_warnings,
+        uncertain_inflight_ops,
+        disconnect_generation: detached.disconnect_generation,
+        target_fingerprint: detached.target_fingerprint,
+    })
 }
 
 struct RecoveryControlTeardownGuard {
     clear_control: bool,
+    disconnect_generation: Option<u64>,
+    target_fingerprint: Option<String>,
 }
 impl Drop for RecoveryControlTeardownGuard {
     fn drop(&mut self) {
-        if self.clear_control {
+        if !self.clear_control {
+            return;
+        }
+        let Ok(state) = lock() else {
+            if let Some(ref fp) = self.target_fingerprint {
+                credential_cache::clear_if_matches(fp);
+            }
+            return;
+        };
+        let same_generation = self
+            .disconnect_generation
+            .is_none_or(|g| state.connection_generation == g && !state.has_active_transport());
+        if same_generation {
             credential_cache::clear();
             ssh::cancel_probes(None, None);
             ssh::clear_verified_platforms();
+        } else if let Some(ref old_fp) = self.target_fingerprint {
+            if state.target_fingerprint.as_deref() != Some(old_fp.as_str()) {
+                credential_cache::clear_if_matches(old_fp);
+            }
         }
     }
 }
@@ -4249,6 +4748,148 @@ fn recovery_now_secs() -> u64 {
 const OBSERVATION_REUSE_WINDOW_SECS: u64 = 15;
 const MAX_CACHED_RESTORE_PLANS: usize = 8;
 
+#[cfg(windows)]
+fn build_windows_target_finalize_dispatcher(
+    device_id: &str,
+    target_fingerprint: &str,
+    generation: u64,
+    now: u64,
+) -> Option<Box<dyn recovery::adapter::TargetFinalizeDispatcher>> {
+    let target = ssh::target(device_id).ok()?;
+    let host = target.host?;
+    let account = target.user?;
+    let port = target.port.unwrap_or(22);
+    target_os::windows_bridge::build_target_finalize_dispatcher(
+        &host,
+        &account,
+        port,
+        target_fingerprint,
+        generation,
+        now,
+    )
+}
+
+#[cfg(not(windows))]
+fn build_windows_target_finalize_dispatcher(
+    _device_id: &str,
+    _target_fingerprint: &str,
+    _generation: u64,
+    _now: u64,
+) -> Option<Box<dyn recovery::adapter::TargetFinalizeDispatcher>> {
+    None
+}
+
+/// Resolves real authorization status for a historical (non-currently-connected)
+/// device (DF-CLOSE-03 / R-05). NEVER blindly grants `auth_active = true` via
+/// `!is_current`:
+/// - `Windows`: requires a valid, unexpired, unrevoked owner enrollment +
+///   verified client auth key (fails closed to `false` otherwise).
+/// - `Linux`: user-space SSH targets do not use Windows owner authority; remote
+///   operations remain bounded by `reachable` and live SSH auth.
+/// - `MacOsReserved` / `Unknown`: fails closed (`false`).
+fn resolve_historical_authorization_active(
+    device_id: &str,
+    platform: recovery::TargetPlatformKind,
+    now: u64,
+) -> bool {
+    match platform {
+        recovery::TargetPlatformKind::Windows => {
+            #[cfg(windows)]
+            {
+                build_windows_target_finalize_dispatcher(device_id, "", 0, now).is_some()
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (device_id, now);
+                false
+            }
+        }
+        recovery::TargetPlatformKind::Linux => true,
+        recovery::TargetPlatformKind::MacOsReserved | recovery::TargetPlatformKind::Unknown => {
+            false
+        }
+    }
+}
+
+/// Incrementally updates the whole-session observation cache owned by `Store`
+/// after a verified write readback so subsequent preview/restore opens need
+/// zero redundant SSH probes (DF-CLOSE-04 / R-08).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_verified_session_observation(
+    device_id: &str,
+    host_fingerprint: &str,
+    account: &str,
+    platform: recovery::TargetPlatformKind,
+    generation: u64,
+    journal_revision: u64,
+    resource_id: &str,
+    written_value: Option<String>,
+    privileged: bool,
+    now: u64,
+) {
+    if let Ok(mut state) = lock() {
+        let auth_active = state.windows_authorization_active();
+        state.session_observations.record_verified_write(
+            device_id,
+            host_fingerprint,
+            account,
+            platform,
+            generation,
+            journal_revision,
+            resource_id,
+            written_value,
+            privileged,
+            auth_active,
+            now,
+        );
+    }
+}
+
+/// Resolves the profile's default partial-retain resource IDs in a single pass
+/// when the UI opens the dialog with `use_default_retain = true` (DF-CLOSE-04 / R-08).
+fn resolve_effective_preview_mode(
+    profile: &recovery::model::DeviceRecoveryProfile,
+    requested: &recovery::ExitRestoreMode,
+    use_default_retain: bool,
+) -> recovery::ExitRestoreMode {
+    if !use_default_retain {
+        return requested.clone();
+    }
+    match requested {
+        recovery::ExitRestoreMode::PartialRestore {
+            retain_resource_ids,
+        } if retain_resource_ids.is_empty() => {
+            let mut ids: Vec<String> = profile
+                .records
+                .iter()
+                .filter(|r| {
+                    r.state != recovery::model::ResourceState::Restored
+                        && r.retainable
+                        && r.can_auto_restore()
+                        && recovery::platform_policy::is_kind_applicable_for_execution(
+                            profile.platform,
+                            r.kind,
+                        )
+                        && (r.platform == recovery::TargetPlatformKind::Unknown
+                            || r.platform == profile.platform)
+                        && if profile.default_retain_kinds.is_empty() {
+                            r.kind.default_partial_retain_for(profile.platform)
+                        } else {
+                            profile.default_retain_kinds.contains(&r.kind)
+                        }
+                })
+                .map(|r| r.resource_id.clone())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            recovery::ExitRestoreMode::PartialRestore {
+                retain_resource_ids: ids,
+            }
+        }
+        _ => requested.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_authoritative_preview(
     device_id: String,
@@ -4259,60 +4900,113 @@ fn build_authoritative_preview(
     target_reachable: bool,
     authorization_active: bool,
     mode: &recovery::ExitRestoreMode,
+    use_default_retain: bool,
 ) -> BridgeResult<recovery::RestorePreview> {
     let now = recovery_now_secs();
     let journal = recovery::RecoveryJournal::open_default()?;
     let profile = journal.load_profile(&device_id, requested_platform, now)?;
+    let effective_mode = resolve_effective_preview_mode(&profile, mode, use_default_retain);
     let record_set_digest = recovery::compute_change_set_digest(&device_id, &profile.records);
 
-    // Reuse fresh (< 15s) observation snapshot for the exact same (device, platform,
-    // generation, journal_revision, record_set_digest, is_live_session) when user only
-    // toggles mode or retain checkboxes inside the dialog, avoiding redundant slow SSH reads.
-    let (cached_observations, target_display_name, target_address) = {
+    let (
+        cached_observations,
+        cached_observed_at,
+        target_display_name,
+        target_address,
+        account_hint,
+    ) = {
         let state = lock()?;
-        let obs = state
-            .active_restore_plans
-            .values()
-            .filter(|plan| {
-                plan.device_id == device_id
-                    && plan.platform == profile.platform
-                    && plan.generation == generation
-                    && plan.journal_revision == profile.revision
-                    && plan.record_set_digest == record_set_digest
-                    && plan.is_live_session == is_live_session
-                    && now.saturating_sub(plan.observed_at) <= OBSERVATION_REUSE_WINDOW_SECS
-            })
-            .max_by_key(|plan| plan.observed_at)
-            .map(|plan| plan.observations.clone());
+        let account = state
+            .summary
+            .target
+            .as_ref()
+            .filter(|t| t.id == device_id)
+            .and_then(|t| t.user.clone())
+            .unwrap_or_default();
+        // 1. Check whole-session `SessionObservationCache` first (strictly keyed
+        //    by device + host_fingerprint + account + platform + generation +
+        //    resource_id + journal_revision; preserves TRUE observed_at!).
+        let from_session_cache = state.session_observations.lookup_profile_snapshot(
+            &device_id,
+            &target_fingerprint,
+            &account,
+            profile.platform,
+            generation,
+            profile.revision,
+            &profile.records,
+            authorization_active,
+            now,
+        );
+        // 2. Fallback to short-lived observation snapshot from active_restore_plans
+        //    within OBSERVATION_REUSE_WINDOW_SECS (for unverified/offline snapshots).
+        let found = from_session_cache.or_else(|| {
+            state
+                .active_restore_plans
+                .values()
+                .filter(|plan| {
+                    plan.device_id == device_id
+                        && plan.host_fingerprint == target_fingerprint
+                        && plan.platform == profile.platform
+                        && plan.generation == generation
+                        && plan.journal_revision == profile.revision
+                        && plan.record_set_digest == record_set_digest
+                        && plan.is_live_session == is_live_session
+                        && plan.authorization_active == authorization_active
+                        && now.saturating_sub(plan.observed_at) <= OBSERVATION_REUSE_WINDOW_SECS
+                })
+                .max_by_key(|plan| plan.observed_at)
+                .map(|plan| (plan.observations.clone(), plan.observed_at))
+        });
+        let (obs, obs_at) = match found {
+            Some((o, t)) => (Some(o), Some(t)),
+            None => (None, None),
+        };
         let (display_name, address) = state
             .summary
             .target
             .as_ref()
             .filter(|t| t.id == device_id)
             .map(|t| (Some(t.display_name.clone()), t.host.clone()))
-            .unwrap_or_else(|| {
-                ssh::target(&device_id)
-                    .ok()
-                    .map(|t| (Some(t.display_name), t.host))
-                    .unwrap_or((None, None))
-            });
-        (obs, display_name, address)
+            .unwrap_or((None, None));
+        (obs, obs_at, display_name, address, account)
     };
+    let (target_display_name, target_address, account) =
+        if target_display_name.is_some() || target_address.is_some() {
+            (target_display_name, target_address, account_hint)
+        } else {
+            ssh::target(&device_id)
+                .ok()
+                .map(|t| {
+                    (
+                        Some(t.display_name),
+                        t.host,
+                        t.user.unwrap_or(account_hint.clone()),
+                    )
+                })
+                .unwrap_or((None, None, account_hint))
+        };
 
+    let mut fresh_live_observations = false;
     let (mut preview, observations) = if let Some(obs) = cached_observations {
-        let mut cached_adapter = recovery::CachedObservationAdapter::new(obs, now);
-        recovery::RestoreEngine::build_live_preview(
+        let true_observed_at = cached_observed_at.unwrap_or(now);
+        let mut cached_adapter = recovery::CachedObservationAdapter::new(obs, true_observed_at);
+        let (mut cached_preview, cached_obs) = recovery::RestoreEngine::build_live_preview(
             &profile,
             generation,
-            mode,
+            &effective_mode,
             is_live_session,
             now,
             &mut cached_adapter,
-        )
+        );
+        // DF-CLOSE-04 invariant: NEVER overwrite true observation timestamp with `now`
+        // when recomputing from cached observations!
+        cached_preview.observed_at = true_observed_at;
+        (cached_preview, cached_obs)
     } else {
+        fresh_live_observations = true;
         let ctx = recovery::RecoveryTargetContext {
             target_id: device_id.clone(),
-            target_fingerprint,
+            target_fingerprint: target_fingerprint.clone(),
             platform: profile.platform,
             reachable: target_reachable,
             authorization_active,
@@ -4320,16 +5014,24 @@ fn build_authoritative_preview(
             authorized_keys_path: None,
         };
         let mut live_adapter = recovery::LiveRecoveryAdapter::with_context(ctx, now);
+        if profile.platform == recovery::TargetPlatformKind::Windows && authorization_active {
+            if let Some(dispatcher) = build_windows_target_finalize_dispatcher(
+                &device_id,
+                &target_fingerprint,
+                generation,
+                now,
+            ) {
+                live_adapter = live_adapter.with_target_dispatcher(dispatcher);
+            }
+        }
         let (mut fresh_preview, fresh_observations) = recovery::RestoreEngine::build_live_preview(
             &profile,
             generation,
-            mode,
+            &effective_mode,
             is_live_session,
             now,
             &mut live_adapter,
         );
-        // Stamp observation & TTL at completion so slow SSH inspections never
-        // expire the 15s observation reuse cache before the next mode/checkbox read.
         let finished_at = recovery_now_secs().max(now);
         fresh_preview.observed_at = finished_at;
         fresh_preview.expires_at =
@@ -4342,6 +5044,18 @@ fn build_authoritative_preview(
     let cache_now = recovery_now_secs().max(now);
     {
         let mut state = lock()?;
+        if fresh_live_observations {
+            state.session_observations.record_live_batch(
+                &device_id,
+                &target_fingerprint,
+                &account,
+                profile.platform,
+                generation,
+                profile.revision,
+                &observations,
+                cache_now,
+            );
+        }
         state
             .active_restore_plans
             .retain(|_, plan| plan.expires_at > cache_now);
@@ -4362,13 +5076,16 @@ fn build_authoritative_preview(
             recovery::CachedRestorePlan {
                 plan_id: preview.plan_id.clone(),
                 device_id: preview.device_id.clone(),
+                host_fingerprint: target_fingerprint,
                 platform: preview.platform,
                 generation: preview.generation,
                 journal_revision: preview.journal_revision,
                 is_live_session,
-                mode: mode.clone(),
+                authorization_active,
+                mode: effective_mode,
                 plan_digest: preview.change_set_digest.clone(),
                 record_set_digest,
+                preview_risks: preview.risks.clone(),
                 observed_at: preview.observed_at,
                 expires_at: preview.expires_at,
                 observations,
@@ -4381,6 +5098,7 @@ fn build_authoritative_preview(
 
 pub fn disconnect_preview(
     mode: recovery::ExitRestoreMode,
+    use_default_retain: bool,
 ) -> BridgeResult<recovery::RestorePreview> {
     let (device_id, target_fingerprint, platform, generation, reachable, auth_active) = {
         let state = lock()?;
@@ -4411,6 +5129,7 @@ pub fn disconnect_preview(
         reachable,
         auth_active,
         &mode,
+        use_default_retain,
     )
 }
 
@@ -4418,8 +5137,10 @@ pub fn restore_retained_preview(
     device_id: String,
     platform: Option<recovery::TargetPlatformKind>,
     mode: recovery::ExitRestoreMode,
+    use_default_retain: bool,
 ) -> BridgeResult<recovery::RestorePreview> {
-    let (live_match, target_fingerprint, resolved_platform, generation, reachable, auth_active) = {
+    let now = recovery_now_secs();
+    let (live_match, current_fp, resolved_platform, generation, reachable, current_auth) = {
         let state = lock()?;
         let is_current = state
             .summary
@@ -4432,11 +5153,10 @@ pub fn restore_retained_preview(
             platform.unwrap_or(recovery::TargetPlatformKind::Unknown)
         };
         let fp = if is_current {
-            state.target_fingerprint.clone().unwrap_or_default()
+            state.target_fingerprint.clone()
         } else {
-            ssh::fingerprint(&device_id).unwrap_or_default()
+            None
         };
-        let auth_active = !is_current || state.windows_authorization_active();
         (
             is_current,
             fp,
@@ -4447,12 +5167,22 @@ pub fn restore_retained_preview(
                 0
             },
             is_current && state.reachable,
-            auth_active,
+            state.windows_authorization_active(),
         )
     };
-    let now = recovery_now_secs();
+    // Perform ssh::fingerprint and journal/enrollment reads strictly OUTSIDE Store lock.
+    let target_fingerprint = match current_fp {
+        Some(fp) => fp,
+        None => ssh::fingerprint(&device_id).unwrap_or_default(),
+    };
     let journal = recovery::RecoveryJournal::open_default()?;
     let profile = journal.load_profile(&device_id, resolved_platform, now)?;
+    // DF-CLOSE-03 / R-05: NEVER auto-grant authorization for disconnected historical devices!
+    let auth_active = if live_match {
+        current_auth
+    } else {
+        resolve_historical_authorization_active(&device_id, profile.platform, now)
+    };
     let effective_gen = if live_match {
         generation
     } else {
@@ -4467,6 +5197,7 @@ pub fn restore_retained_preview(
         reachable,
         auth_active,
         &mode,
+        use_default_retain,
     )
 }
 
@@ -4505,27 +5236,41 @@ pub fn disconnect_with_mode(
         let platform = state.resolved_target_platform();
         let reachable = state.reachable;
         let auth_active = state.windows_authorization_active();
-        let verified_record_digest = if let Some(plan_id) = request.plan_id.as_deref() {
-            let plan = state
-                .active_restore_plans
-                .remove(plan_id)
-                .ok_or("restorePreviewStale")?;
-            if plan.plan_id != plan_id
-                || plan.device_id != device_id
-                || plan.platform != platform
-                || !plan.is_live_session
-                || plan.generation != request.generation
-                || plan.plan_digest != request.change_set_digest
-                || plan.mode != request.mode
-                || now > plan.expires_at
-            {
-                return Err("restorePreviewStale".into());
-            }
-            Some(plan.record_set_digest)
-        } else {
-            None
-        };
+        // DF-CLOSE-03 / R-05: Production execution MUST present a non-empty,
+        // unexpired, single-use authoritative preview `plan_id` bound to the
+        // exact device, host fingerprint, platform, generation, mode, digest,
+        // and authorization state. `plan_id: None` is strictly rejected.
+        let plan_id = request
+            .plan_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or("restorePreviewStale")?;
+        let plan = state
+            .active_restore_plans
+            .remove(plan_id)
+            .ok_or("restorePreviewStale")?;
+        if plan.plan_id != plan_id
+            || plan.device_id != device_id
+            || (!plan.host_fingerprint.is_empty() && plan.host_fingerprint != fp)
+            || plan.platform != platform
+            || !plan.is_live_session
+            || plan.generation != request.generation
+            || plan.plan_digest != request.change_set_digest
+            || plan.mode != request.mode
+            || plan.authorization_active != auth_active
+            || now > plan.expires_at
+        {
+            return Err("restorePreviewStale".into());
+        }
+        let _preview_risks = plan.preview_risks;
+        let verified_record_digest = Some(plan.record_set_digest);
+        let current_gen = state.connection_generation;
         state.recovery_in_flight = true;
+        state
+            .session_observations
+            .invalidate_generation(current_gen);
+        store().ops.freeze_generation(current_gen);
         (
             device_id,
             fp,
@@ -4537,15 +5282,29 @@ pub fn disconnect_with_mode(
         )
     };
     let _guard = RecoveryFlightGuard;
-    // Stage 5 (`CloseControl`): guaranteed control teardown AFTER Stages 3–4 finish!
-    let _control_teardown = RecoveryControlTeardownGuard {
+    // Stage 5 (`CloseControl`): guaranteed control teardown AFTER Stages 3–4 finish,
+    // strictly scoped to this departing generation so a newer session is never wiped.
+    let mut control_teardown = RecoveryControlTeardownGuard {
         clear_control: true,
+        disconnect_generation: None,
+        target_fingerprint: Some(target_fingerprint.clone()),
     };
+
+    // Shared absolute 5s budget across Freeze drain + Stage 2 Cutoff.
+    let shared_cutoff_deadline = Instant::now() + authenticated_relay::SHUTDOWN_BUDGET;
+    let freeze_wait_deadline =
+        shared_cutoff_deadline.min(Instant::now() + Duration::from_millis(1500));
+    let mut pre_cutoff_uncertain: Vec<String> = store()
+        .ops
+        .wait_for_generation_drain(generation, freeze_wait_deadline)
+        .into_iter()
+        .map(|op| op.as_str().to_owned())
+        .collect();
 
     let journal = recovery::RecoveryJournal::open_default()?;
     let ctx = recovery::RecoveryTargetContext {
         target_id: device_id.clone(),
-        target_fingerprint,
+        target_fingerprint: target_fingerprint.clone(),
         platform,
         reachable,
         authorization_active: auth_active,
@@ -4553,9 +5312,21 @@ pub fn disconnect_with_mode(
         authorized_keys_path: None,
     };
     let mut adapter = recovery::LiveRecoveryAdapter::with_context(ctx, now);
+    if platform == recovery::TargetPlatformKind::Windows && auth_active {
+        if let Some(dispatcher) = build_windows_target_finalize_dispatcher(
+            &device_id,
+            &target_fingerprint,
+            generation,
+            now,
+        ) {
+            adapter = adapter.with_target_dispatcher(dispatcher);
+        }
+    }
     let mut disconnected_summary: Option<Summary> = None;
+    let mut cutoff_warnings: Vec<String> = Vec::new();
+    let mut cutoff_uncertain: Vec<String> = Vec::new();
 
-    let report = recovery::RestoreEngine::execute_fallible(
+    let mut report = recovery::RestoreEngine::execute_fallible(
         &journal,
         &device_id,
         platform,
@@ -4567,16 +5338,39 @@ pub fn disconnect_with_mode(
         now,
         || {
             // Stage 2 (`Cutoff`): stop data plane immediately, keep bounded SSH control
-            // for Stage 3 user recovery, and propagate fatal cleanup errors honestly (F18/F19).
-            let (summary, fatal_cleanup_err) = disconnect_inner(true, true)?;
-            disconnected_summary = Some(summary);
-            if let Some(err) = fatal_cleanup_err {
+            // for Stage 3 user recovery, defer VS Code restore to unified RestoreEngine
+            // Stage 3 according to plan & ownership, and propagate fatal cleanup errors
+            // honestly (DF-CLOSE-01 / R-06).
+            let outcome = disconnect_inner_at(true, true, shared_cutoff_deadline, false)?;
+            disconnected_summary = Some(outcome.summary);
+            control_teardown.disconnect_generation = Some(outcome.disconnect_generation);
+            if let Some(fp) = outcome.target_fingerprint {
+                control_teardown.target_fingerprint = Some(fp);
+            }
+            cutoff_warnings.extend(outcome.cleanup_warnings);
+            cutoff_uncertain.extend(outcome.uncertain_inflight_ops);
+            if let Some(err) = outcome.data_plane_error {
                 return Err(err);
             }
             Ok(())
         },
         &mut adapter,
     )?;
+
+    for op in pre_cutoff_uncertain.drain(..) {
+        if !cutoff_uncertain.contains(&op) {
+            cutoff_uncertain.push(op.clone());
+        }
+        let warn = format!("inflightWriteUncertain:{op}");
+        if !cutoff_warnings.contains(&warn) {
+            cutoff_warnings.push(warn);
+        }
+    }
+    if !cutoff_warnings.is_empty() || !cutoff_uncertain.is_empty() {
+        report.cleanup_incomplete = true;
+        report.cleanup_warnings = cutoff_warnings;
+        report.uncertain_inflight_ops = cutoff_uncertain;
+    }
 
     let summary = match disconnected_summary {
         Some(summary) => summary,
@@ -4615,72 +5409,230 @@ pub fn save_restore_preference(
     Ok(profile.to_summary())
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateEndpointProbeInput {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateEndpointProbeResult {
+    pub host: String,
+    pub port: u16,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+fn parse_safe_probe_unicast_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains('/') {
+        return None;
+    }
+    let ip: std::net::IpAddr = trimmed.parse().ok()?;
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] >= 224
+            {
+                None
+            } else {
+                Some(ip)
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() || is_link_local {
+                None
+            } else {
+                Some(ip)
+            }
+        }
+    }
+}
+
+/// Explicit user-consented bounded TCP reachability probe for ONLY the concrete
+/// candidate IP/port entries imported from a Windows discovery report (max 8
+/// endpoints, 1.5s connect timeout per address, NEVER subnet scanning and NEVER
+/// substituting for SSH host-key verification) (DF-CLOSE-05 / R-10).
+pub fn probe_candidate_endpoints(
+    candidates: Vec<CandidateEndpointProbeInput>,
+) -> BridgeResult<Vec<CandidateEndpointProbeResult>> {
+    const MAX_CANDIDATES: usize = 8;
+    const PER_TARGET_TIMEOUT: Duration = Duration::from_millis(1500);
+    if candidates.is_empty() || candidates.len() > MAX_CANDIDATES {
+        return Err("invalidRequest".into());
+    }
+    let mut handles = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let host = candidate.host.trim().to_owned();
+        let port = candidate.port;
+        if port == 0 {
+            handles.push(std::thread::spawn(move || CandidateEndpointProbeResult {
+                host,
+                port,
+                reachable: false,
+                latency_ms: None,
+                error: Some("invalidPort".into()),
+            }));
+            continue;
+        }
+        let Some(ip) = parse_safe_probe_unicast_ip(&host) else {
+            handles.push(std::thread::spawn(move || CandidateEndpointProbeResult {
+                host,
+                port,
+                reachable: false,
+                latency_ms: None,
+                error: Some("invalidHost".into()),
+            }));
+            continue;
+        };
+        handles.push(std::thread::spawn(move || {
+            let addr = std::net::SocketAddr::new(ip, port);
+            let started = Instant::now();
+            match std::net::TcpStream::connect_timeout(&addr, PER_TARGET_TIMEOUT) {
+                Ok(_stream) => CandidateEndpointProbeResult {
+                    host,
+                    port,
+                    reachable: true,
+                    latency_ms: Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                    error: None,
+                },
+                Err(err) => CandidateEndpointProbeResult {
+                    host,
+                    port,
+                    reachable: false,
+                    latency_ms: None,
+                    error: Some(match err.kind() {
+                        std::io::ErrorKind::TimedOut => "sshTimeout".into(),
+                        std::io::ErrorKind::ConnectionRefused => "sshConnectionRefused".into(),
+                        _ => "sshHostUnreachable".into(),
+                    }),
+                },
+            }
+        }));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        results.push(handle.join().map_err(|_| "processFailed")?);
+    }
+    Ok(results)
+}
+
 pub fn restore_retained_settings(
     request: recovery::RestoreRetainedRequest,
 ) -> BridgeResult<recovery::RestoreReport> {
     let _update_guard = crate::desktop::updates::bridge_operation()?;
     let now = recovery_now_secs();
-    // F24: Historical device recovery NEVER disconnects or touches another active device!
+    // Resolve historical fingerprint OUTSIDE Store lock so subprocess I/O never holds Store.
+    let pre_fp = ssh::fingerprint(&request.device_id).unwrap_or_default();
+    // DF-CLOSE-01 / F24 + DF-CLOSE-03 / R-05:
+    // - Historical device recovery uses a PER-DEVICE recovery mutex (never blocks another active session).
+    // - Production execution REQUIRES a non-empty, unexpired, single-use `plan_id`.
+    // - Historical authorization is NEVER auto-granted via `!is_current`.
     let (
+        is_current_target,
         target_fingerprint,
         reachable,
-        auth_active,
+        current_auth,
         expected_plan_platform,
+        plan_auth_active,
         verified_record_digest,
+        _historical_guard,
+        _active_flight_guard,
     ) = {
         let mut state = lock()?;
-        if state.recovery_in_flight {
-            return Err("restoreInProgress".into());
-        }
         let is_current = state.summary.target.as_ref().is_some_and(|t| {
             t.id == request.device_id && state.summary.status == Status::Connected
         });
+        if is_current && state.recovery_in_flight {
+            return Err("restoreInProgress".into());
+        }
+        let historical_guard = store()
+            .ops
+            .try_acquire_device_recovery(&request.device_id)?;
         let fp = if is_current {
-            state.target_fingerprint.clone().unwrap_or_default()
+            state
+                .target_fingerprint
+                .clone()
+                .unwrap_or_else(|| pre_fp.clone())
         } else {
-            ssh::fingerprint(&request.device_id).unwrap_or_default()
+            pre_fp.clone()
         };
         let reachable = is_current && state.reachable;
-        let auth_active = !is_current || state.windows_authorization_active();
-        let (expected_plan_platform, verified_record_digest) =
-            if let Some(plan_id) = request.plan_id.as_deref() {
-                let plan = state
-                    .active_restore_plans
-                    .remove(plan_id)
-                    .ok_or("restorePreviewStale")?;
-                if plan.plan_id != plan_id
-                    || plan.device_id != request.device_id
-                    || plan.is_live_session
-                    || plan.journal_revision != request.expected_revision
-                    || plan.plan_digest != request.change_set_digest
-                    || plan.mode != request.mode
-                    || now > plan.expires_at
-                {
-                    return Err("restorePreviewStale".into());
-                }
-                (plan.platform, Some(plan.record_set_digest))
-            } else {
-                (recovery::TargetPlatformKind::Unknown, None)
-            };
-        state.recovery_in_flight = true;
+        let current_auth = state.windows_authorization_active();
+        let plan_id = request
+            .plan_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or("restorePreviewStale")?;
+        let plan = state
+            .active_restore_plans
+            .remove(plan_id)
+            .ok_or("restorePreviewStale")?;
+        if plan.plan_id != plan_id
+            || plan.device_id != request.device_id
+            || (!plan.host_fingerprint.is_empty() && !fp.is_empty() && plan.host_fingerprint != fp)
+            || plan.is_live_session
+            || plan.journal_revision != request.expected_revision
+            || plan.plan_digest != request.change_set_digest
+            || plan.mode != request.mode
+            || now > plan.expires_at
+        {
+            return Err("restorePreviewStale".into());
+        }
+        let _preview_risks = plan.preview_risks;
+        state
+            .session_observations
+            .invalidate_device(&request.device_id);
+        let active_flight_guard = if is_current {
+            state.recovery_in_flight = true;
+            Some(RecoveryFlightGuard)
+        } else {
+            None
+        };
         (
+            is_current,
             fp,
             reachable,
-            auth_active,
-            expected_plan_platform,
-            verified_record_digest,
+            current_auth,
+            plan.platform,
+            plan.authorization_active,
+            Some(plan.record_set_digest),
+            historical_guard,
+            active_flight_guard,
         )
     };
-    let _guard = RecoveryFlightGuard;
 
     let journal = recovery::RecoveryJournal::open_default()?;
     let profile = journal.load_profile(&request.device_id, expected_plan_platform, now)?;
     if profile.revision != request.expected_revision {
         return Err("restorePreviewStale".into());
     }
+    let auth_active = if is_current_target {
+        current_auth
+    } else {
+        resolve_historical_authorization_active(&request.device_id, profile.platform, now)
+    };
+    if plan_auth_active != auth_active {
+        return Err(if !auth_active {
+            "authorizationRevoked".into()
+        } else {
+            "restorePreviewStale".into()
+        });
+    }
     let ctx = recovery::RecoveryTargetContext {
         target_id: request.device_id.clone(),
-        target_fingerprint,
+        target_fingerprint: target_fingerprint.clone(),
         platform: profile.platform,
         reachable,
         authorization_active: auth_active,
@@ -4688,6 +5640,16 @@ pub fn restore_retained_settings(
         authorized_keys_path: None,
     };
     let mut adapter = recovery::LiveRecoveryAdapter::with_context(ctx, now);
+    if profile.platform == recovery::TargetPlatformKind::Windows && auth_active {
+        if let Some(dispatcher) = build_windows_target_finalize_dispatcher(
+            &request.device_id,
+            &target_fingerprint,
+            profile.revision,
+            now,
+        ) {
+            adapter = adapter.with_target_dispatcher(dispatcher);
+        }
+    }
     recovery::RestoreEngine::execute_fallible(
         &journal,
         &request.device_id,
@@ -4793,14 +5755,22 @@ fn begin_shutdown(deadline: Option<Instant>) -> Option<std::sync::mpsc::Receiver
     if STOPPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return None;
     }
-    // Cancel active read-only probes immediately so bounded shutdown does not
-    // wait on a 25-second SSH probe before retiring sessions and relays.
+    // Immediately freeze all session write permits and cancel active read-only
+    // probes so bounded shutdown never stacks sequential waits on a 25s SSH call.
+    store().ops.freeze_all();
     ssh::cancel_probes(None, None);
 
     let (finished, completion) = std::sync::mpsc::channel();
     let relay_deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(200));
     std::thread::spawn(move || {
-        let drained = deadline.is_none_or(crate::desktop::updates::wait_for_bridge_operations);
+        let ops_drain_deadline = if deadline.is_some() {
+            relay_deadline.min(Instant::now() + Duration::from_millis(600))
+        } else {
+            relay_deadline.min(Instant::now() + Duration::from_millis(50))
+        };
+        let undrained_ops = store().ops.wait_for_all_drain(ops_drain_deadline);
+        let drained = deadline.is_none_or(crate::desktop::updates::wait_for_bridge_operations)
+            && undrained_ops.is_empty();
         let mut retired = store().retire_for_shutdown();
         #[cfg(windows)]
         let windows_incomplete = if let Some(mut session) = retired.windows_session.take() {
@@ -5012,7 +5982,7 @@ fn connected_terminal_context() -> BridgeResult<(String, String)> {
     let (target_id, target_fingerprint) = {
         let mut state = lock()?;
         refresh(&mut state);
-        if state.child.is_none() {
+        if !state.has_active_transport() {
             return Err("bridgeUnavailable".into());
         }
         let target_id = state
@@ -5031,34 +6001,65 @@ fn connected_terminal_context() -> BridgeResult<(String, String)> {
 }
 fn proxy_terminal_context() -> BridgeResult<(String, String, String)> {
     let (target_id, fingerprint) = connected_terminal_context()?;
-    let mut state = lock()?;
-    refresh(&mut state);
-    if !capability_ready(state.child.is_some(), state.summary.proxy_status)
-        || state
-            .summary
-            .target
+    let (session_id, needs_env_prepare, generation, summary_snapshot, env_permit) = {
+        let mut state = lock()?;
+        refresh(&mut state);
+        if state.recovery_in_flight || is_stopping() {
+            return Err("restoreInProgress".into());
+        }
+        if !capability_ready(state.child.is_some(), state.summary.proxy_status)
+            || state
+                .summary
+                .target
+                .as_ref()
+                .map(|target| target.id.as_str())
+                != Some(target_id.as_str())
+            || state.target_fingerprint.as_deref() != Some(fingerprint.as_str())
+        {
+            return Err("bridgeUnavailable".into());
+        }
+        state.summary.proxy.as_ref().ok_or("proxyUnavailable")?;
+        let session_id = state
+            .proxy_relay
             .as_ref()
-            .map(|target| target.id.as_str())
-            != Some(target_id.as_str())
-        || state.target_fingerprint.as_deref() != Some(fingerprint.as_str())
-    {
-        return Err("bridgeUnavailable".into());
-    }
-    state.summary.proxy.as_ref().ok_or("proxyUnavailable")?;
-    let session_id = state
-        .proxy_relay
-        .as_ref()
-        .map(|relay| relay.session_id().to_owned())
-        .ok_or("relayUnavailable")?;
-    // The core bridge is shown before optional background setup completes.
-    // Never hand a terminal a source command for an unprepared env.sh.
-    if state.summary.session_environment_state != RuntimeState::Ready {
-        let result = apply_session_environment(&target_id, &state.summary, Some(&session_id));
-        state.summary.session_environment_state = if result.is_ok() {
-            RuntimeState::Ready
+            .map(|relay| relay.session_id().to_owned())
+            .ok_or("relayUnavailable")?;
+        let needs_env_prepare = state.summary.session_environment_state != RuntimeState::Ready;
+        let permit = if needs_env_prepare {
+            Some(acquire_active_write_permit_locked(
+                &state,
+                session_ops::SessionOpKind::SessionEnvApply,
+            )?)
         } else {
-            RuntimeState::Warning
+            None
         };
+        (
+            session_id,
+            needs_env_prepare,
+            state.connection_generation,
+            state.summary.clone(),
+            permit,
+        )
+    };
+    // The core bridge is shown before optional background setup completes.
+    // Never hand a terminal a source command for an unprepared env.sh, and
+    // NEVER hold the global Store lock across SSH I/O.
+    if needs_env_prepare {
+        if let Some(permit) = env_permit.as_ref() {
+            permit.check_active()?;
+        }
+        let result = apply_session_environment(&target_id, &summary_snapshot, Some(&session_id));
+        if let Ok(mut state) = lock() {
+            if state.connection_generation == generation
+                && env_permit.as_ref().is_none_or(|p| !p.is_cancelled())
+            {
+                state.summary.session_environment_state = if result.is_ok() {
+                    RuntimeState::Ready
+                } else {
+                    RuntimeState::Warning
+                };
+            }
+        }
         result?;
     }
     Ok((target_id, session_id, fingerprint))
@@ -5068,36 +6069,87 @@ pub fn launch_proxy_terminal() -> BridgeResult<()> {
     ssh::launch_managed_terminal(&target_id, &session_id, &fingerprint)
 }
 
-fn restore_vscode_network(state: &mut Store) -> BridgeResult<()> {
-    if let Some(target) = &state.summary.target {
-        vscode_network::restore(&target.id)?;
+/// Updates the explicit host-side VS Code Remote Server network policy
+/// (`followActiveProxy`, `directServerNetwork`, `preserveExisting`) without
+/// mutating frozen Linux helper payloads (DF-CLOSE-07 / R-12).
+pub fn set_vscode_network_policy(policy: VscodeNetworkPolicy) -> BridgeResult<Summary> {
+    let restore_target = {
+        let mut state = lock()?;
+        state.vscode_network_policy = policy;
+        state.summary.vscode_network_policy = policy;
+        if state.child.is_some()
+            && !should_apply_vscode_network(policy, state.summary.proxy.as_ref())
+        {
+            state.summary.target.as_ref().map(|t| t.id.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(target_id) = restore_target {
+        if vscode_network::is_managed(&target_id).unwrap_or(false) {
+            let _ = vscode_network::restore(&target_id);
+        }
     }
-    Ok(())
+    let state = lock()?;
+    Ok(exposed_state_summary(&state))
 }
 
-fn refresh_owned_vscode_network(
+fn refresh_owned_vscode_network_for_generation(
     target_id: &str,
     session_id: &str,
     fingerprint: &str,
     proxy: Option<&Endpoint>,
+    generation: u64,
 ) -> BridgeResult<()> {
     if !vscode_network::is_managed(target_id)? {
         return Ok(());
     }
-    vscode_network::apply(target_id, session_id, fingerprint, proxy)
+    let (policy, permit) = {
+        let state = lock()?;
+        if is_stopping()
+            || state.recovery_in_flight
+            || state.connection_generation != generation
+            || state.child.is_none()
+            || state.target_fingerprint.as_deref() != Some(fingerprint)
+        {
+            return Ok(());
+        }
+        (
+            state.vscode_network_policy,
+            acquire_active_write_permit_locked(
+                &state,
+                session_ops::SessionOpKind::VscodeNetworkApply,
+            )?,
+        )
+    };
+    // DF-CLOSE-07 / R-12: In AI-only mode (`proxy.is_none()`) or when user chose
+    // `DirectServerNetwork` / `PreserveExisting`, NEVER send `network-apply` over
+    // `Machine/settings.json`; cleanly restore any prior RouteSpan-owned entry!
+    if !should_apply_vscode_network(policy, proxy) {
+        permit.check_active()?;
+        return vscode_network::restore(target_id);
+    }
+    vscode_network::apply_fenced(target_id, session_id, fingerprint, proxy, &permit)
 }
 
 pub(super) fn refresh_vscode_network_if_needed_for_generation(generation: u64) -> BridgeResult<()> {
-    let (target_id, fingerprint, session_id, proxy, bootstrap_pending) = {
+    let (target_id, fingerprint, session_id, proxy, policy, bootstrap_pending, permit) = {
         let state = lock()?;
-        if is_stopping() || state.connection_generation != generation || state.child.is_none() {
+        if is_stopping()
+            || state.recovery_in_flight
+            || state.connection_generation != generation
+            || state.child.is_none()
+        {
             return Ok(());
         }
         let Some(target) = state.summary.target.as_ref() else {
             return Ok(());
         };
-        if !target.can_open_vscode || (state.summary.proxy.is_none() && state.summary.cc.is_none())
-        {
+        if !target.can_open_vscode {
+            return Ok(());
+        }
+        let policy = state.vscode_network_policy;
+        if !should_apply_vscode_network(policy, state.summary.proxy.as_ref()) {
             return Ok(());
         }
         let Some(fingerprint) = state.target_fingerprint.clone() else {
@@ -5111,13 +6163,34 @@ pub(super) fn refresh_vscode_network_if_needed_for_generation(generation: u64) -
         else {
             return Ok(());
         };
+        let Ok(permit) = acquire_active_write_permit_locked(
+            &state,
+            session_ops::SessionOpKind::VscodeNetworkApply,
+        ) else {
+            return Ok(());
+        };
         (
             target.id.clone(),
             fingerprint,
             session_id,
             state.summary.proxy.clone(),
+            policy,
             state.vscode_bootstrap_pending,
+            permit,
         )
+    };
+    if !should_apply_vscode_network(policy, proxy.as_ref()) {
+        return Ok(());
+    }
+    permit.check_active()?;
+    let Ok(mut _sched_guard) = store().scheduler.try_acquire(
+        format!("vscode-refresh:{target_id}"),
+        task_scheduler::TaskPriority::Low,
+        Some(generation),
+        Some(Duration::from_secs(5)),
+        &store().ops,
+    ) else {
+        return Ok(());
     };
     if !bootstrap_pending && !vscode_network::is_managed(&target_id)? {
         return Ok(());
@@ -5125,13 +6198,30 @@ pub(super) fn refresh_vscode_network_if_needed_for_generation(generation: u64) -
     if ssh::fingerprint(&target_id)? != fingerprint {
         return Err("sshConfigChanged".into());
     }
-    let result = vscode_network::apply(&target_id, &session_id, &fingerprint, proxy.as_ref());
+    let write_started = Instant::now();
+    let result = vscode_network::apply_fenced(
+        &target_id,
+        &session_id,
+        &fingerprint,
+        proxy.as_ref(),
+        &permit,
+    );
+    let write_timing = timing("vscode.configWrite", write_started, result.is_ok());
+    if result.is_ok() {
+        _sched_guard.mark_completed();
+    }
     if let Ok(mut state) = lock() {
-        if state.connection_generation == generation && state.child.is_some() {
+        if !permit.is_cancelled()
+            && state.connection_generation == generation
+            && state.child.is_some()
+        {
+            state.summary.timings.push(write_timing);
             match &result {
                 Ok(()) => {
                     state.vscode_bootstrap_pending = false;
-                    state.summary.vscode_state = RuntimeState::Ready;
+                    // Honest IDE state: config is written, but IDE Remote-SSH / PTY
+                    // readiness is only confirmed inside VS Code itself.
+                    state.summary.vscode_state = RuntimeState::Launched;
                 }
                 Err(code)
                     if matches!(
@@ -5139,6 +6229,7 @@ pub(super) fn refresh_vscode_network_if_needed_for_generation(generation: u64) -
                         "vscodeServerMissing" | "remoteNodeMissing" | "remoteNodeUnsupported"
                     ) =>
                 {
+                    state.vscode_bootstrap_pending = true;
                     state.summary.vscode_state = RuntimeState::Warning;
                 }
                 Err(_) => {
@@ -5152,11 +6243,24 @@ pub(super) fn refresh_vscode_network_if_needed_for_generation(generation: u64) -
 
 /// Configure only the connected remote VS Code Server, never local user settings.
 /// The user invokes this through Open in VS Code; credentials stay out of IPC.
+///
+/// DF-CLOSE-07 / R-12 invariants:
+/// - Never blocks first native `code --new-window --remote...` launch behind
+///   remote extension scanning or slow SSH `extension-helper.cjs` writes.
+/// - In AI-only mode (`proxy.is_none()`) or when policy is `DirectServerNetwork`
+///   / `PreserveExisting`, NEVER triggers remote `network-apply` over existing
+///   `http.proxy` / `terminal.integrated.env.linux`.
+/// - Records separate phase timings (`vscode.sshCheck`, `vscode.ideLaunch`,
+///   `vscode.configWrite`) and sets honest `RuntimeState::Launched` / `Preparing`
+///   (never prematurely asserting IDE PTY/terminal `Ready` upon local spawn).
 pub fn open_vscode(target: String) -> BridgeResult<Option<String>> {
-    let (generation, expected_fingerprint, has_capabilities, session_id, proxy) = {
+    let (generation, expected_fingerprint, should_prepare, session_id, proxy, write_permit) = {
         let mut state = lock()?;
         refresh(&mut state);
-        if state.child.is_none()
+        if state.recovery_in_flight || is_stopping() {
+            return Err("restoreInProgress".into());
+        }
+        if !state.has_active_transport()
             || state.summary.target.as_ref().map(|item| item.id.as_str()) != Some(target.as_str())
         {
             return Err("bridgeUnavailable".into());
@@ -5170,65 +6274,186 @@ pub fn open_vscode(target: String) -> BridgeResult<Option<String>> {
             return Err("vscodeConfigMismatch".into());
         }
         let expected_fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
-        let has_capabilities = state.summary.proxy.is_some() || state.summary.cc.is_some();
-        let session_id = if has_capabilities {
-            Some(
-                state
-                    .ai_relay
-                    .as_ref()
-                    .or(state.proxy_relay.as_ref())
-                    .ok_or("bridgeUnavailable")?
-                    .session_id()
-                    .to_owned(),
-            )
+        let is_linux = state.child.is_some();
+        let should_prepare = is_linux
+            && should_apply_vscode_network(
+                state.vscode_network_policy,
+                state.summary.proxy.as_ref(),
+            );
+        let (session_id, write_permit) = if should_prepare {
+            let sid = state
+                .ai_relay
+                .as_ref()
+                .or(state.proxy_relay.as_ref())
+                .ok_or("bridgeUnavailable")?
+                .session_id()
+                .to_owned();
+            let permit = acquire_active_write_permit_locked(
+                &state,
+                session_ops::SessionOpKind::VscodeNetworkApply,
+            )?;
+            (Some(sid), Some(permit))
         } else {
-            None
+            (None, None)
         };
         (
             state.connection_generation,
             expected_fingerprint,
-            has_capabilities,
+            should_prepare,
             session_id,
             state.summary.proxy.clone(),
+            write_permit,
         )
     };
+
+    let ssh_check_started = Instant::now();
     let fingerprint = ssh::fingerprint(&target)?;
-    if expected_fingerprint != fingerprint {
+    let ssh_check_ok = expected_fingerprint == fingerprint;
+    let ssh_check_timing = timing("vscode.sshCheck", ssh_check_started, ssh_check_ok);
+    if !ssh_check_ok {
         return Err("sshConfigChanged".into());
     }
-    if !has_capabilities {
-        return vscode::open(target).map(|_| None);
-    }
-    let session_id = session_id.ok_or("bridgeUnavailable")?;
-    // Apply the remote VS Code network isolation before the window starts,
-    // strictly outside the global Store mutex so UI polling and Disconnect stay responsive.
-    let result = open_vscode_with_setup(
+
+    let already_applied = should_prepare
+        && session_id.as_deref().is_some_and(|sid| {
+            vscode_network::is_managed_by_session(&target, sid).unwrap_or(false)
+        });
+    let needs_background_prepare = should_prepare && !already_applied;
+
+    let launch_started = Instant::now();
+    let preflight_ok = write_permit
+        .as_ref()
+        .map(session_ops::SessionWritePermit::check_active)
+        .transpose();
+    let launch_result = open_vscode_non_blocking(
+        || preflight_ok.map(|_| ()),
         || vscode::open(target.clone()),
-        || vscode_network::apply(&target, &session_id, &fingerprint, proxy.as_ref()),
+        || {
+            if !needs_background_prepare {
+                return;
+            }
+            let Some(sid) = session_id else {
+                return;
+            };
+            let Some(permit) = write_permit else {
+                return;
+            };
+            let bg_target = target.clone();
+            let bg_fp = fingerprint.clone();
+            let bg_proxy = proxy.clone();
+            std::thread::spawn(move || {
+                if permit.check_active().is_err() {
+                    return;
+                }
+                let Ok(mut sched_guard) = store().scheduler.try_acquire(
+                    format!("vscode-config:{bg_target}"),
+                    task_scheduler::TaskPriority::Normal,
+                    Some(generation),
+                    None,
+                    &store().ops,
+                ) else {
+                    return;
+                };
+                let write_started = Instant::now();
+                let res = vscode_network::apply_fenced(
+                    &bg_target,
+                    &sid,
+                    &bg_fp,
+                    bg_proxy.as_ref(),
+                    &permit,
+                );
+                let write_timing = timing("vscode.configWrite", write_started, res.is_ok());
+                if res.is_ok() {
+                    sched_guard.mark_completed();
+                }
+                drop(sched_guard);
+                if let Ok(mut state) = lock() {
+                    if !permit.is_cancelled()
+                        && state.connection_generation == generation
+                        && state.child.is_some()
+                    {
+                        state.summary.timings.push(write_timing);
+                        state.events.push(
+                            EventComponent::Vscode,
+                            EventAction::VscodeSetup,
+                            if res.is_ok() {
+                                EventOutcome::Success
+                            } else {
+                                EventOutcome::Warning
+                            },
+                            res.as_ref()
+                                .err()
+                                .map(|code| ErrorCategory::from_code(code)),
+                            Some(elapsed_ms(write_started)),
+                        );
+                        match &res {
+                            Ok(()) => {
+                                state.vscode_bootstrap_pending = false;
+                                state.summary.vscode_state = RuntimeState::Launched;
+                            }
+                            Err(code)
+                                if matches!(
+                                    code.as_str(),
+                                    "vscodeServerMissing"
+                                        | "remoteNodeMissing"
+                                        | "remoteNodeUnsupported"
+                                ) =>
+                            {
+                                state.vscode_bootstrap_pending = true;
+                                state.summary.vscode_state = RuntimeState::Warning;
+                            }
+                            Err(_) => {
+                                state.summary.vscode_state = RuntimeState::Warning;
+                            }
+                        }
+                    }
+                }
+            });
+        },
     );
+    let launch_timing = timing("vscode.ideLaunch", launch_started, launch_result.is_ok());
+
     if let Ok(mut state) = lock() {
-        if state.connection_generation == generation && state.child.is_some() {
-            match &result {
-                Ok(None) => {
-                    state.vscode_bootstrap_pending = false;
-                    state.summary.vscode_state = RuntimeState::Ready;
-                }
-                Ok(Some(code))
-                    if matches!(
-                        code.as_str(),
-                        "vscodeServerMissing" | "remoteNodeMissing" | "remoteNodeUnsupported"
-                    ) =>
-                {
-                    state.vscode_bootstrap_pending = true;
-                    state.summary.vscode_state = RuntimeState::Warning;
-                }
-                _ => {}
+        if state.connection_generation == generation && state.has_active_transport() {
+            state.summary.timings.push(ssh_check_timing);
+            state.summary.timings.push(launch_timing);
+            if launch_result.is_ok() {
+                state.summary.vscode_state = if needs_background_prepare {
+                    RuntimeState::Preparing
+                } else {
+                    RuntimeState::Launched
+                };
+                state.events.push(
+                    EventComponent::Vscode,
+                    EventAction::VscodeSetup,
+                    EventOutcome::Success,
+                    None,
+                    Some(elapsed_ms(launch_started)),
+                );
             }
         }
     }
-    result
+
+    launch_result.map(|()| None)
 }
 
+/// Non-blocking VS Code launch coordinator (DF-CLOSE-07 / R-12):
+/// 1. Runs fast local security/config preflight (fail-closed before spawning IDE).
+/// 2. Launches native `code --new-window --remote...` immediately without waiting
+///    for remote SSH / extension-helper round-trips.
+/// 3. Schedules any required remote config application asynchronously after launch.
+fn open_vscode_non_blocking(
+    preflight: impl FnOnce() -> BridgeResult<()>,
+    launch: impl FnOnce() -> BridgeResult<()>,
+    schedule_configure: impl FnOnce(),
+) -> BridgeResult<()> {
+    preflight()?;
+    launch()?;
+    schedule_configure();
+    Ok(())
+}
+
+#[allow(dead_code)]
 fn open_vscode_with_setup(
     launch: impl FnOnce() -> BridgeResult<()>,
     configure: impl FnOnce() -> BridgeResult<()>,
@@ -5460,6 +6685,215 @@ mod vscode_launch_tests {
             "relay should drain promptly once SSH tunnel closes"
         );
     }
+
+    #[test]
+    fn df_close_05_probe_candidate_endpoints_bounds_and_rejects_unsafe_targets() {
+        // Empty and >8 candidate batches must be rejected to prevent subnet scanning.
+        assert_eq!(
+            probe_candidate_endpoints(vec![]).unwrap_err(),
+            "invalidRequest"
+        );
+        let too_many: Vec<CandidateEndpointProbeInput> = (1..=9)
+            .map(|i| CandidateEndpointProbeInput {
+                host: format!("192.0.2.{i}"),
+                port: 22,
+            })
+            .collect();
+        assert_eq!(
+            probe_candidate_endpoints(too_many).unwrap_err(),
+            "invalidRequest"
+        );
+
+        // Loopback, link-local, unspecified, multicast, CIDR, wildcard, hostname, and port 0 are rejected locally without network calls.
+        assert!(parse_safe_probe_unicast_ip("127.0.0.1").is_none());
+        assert!(parse_safe_probe_unicast_ip("::1").is_none());
+        assert!(parse_safe_probe_unicast_ip("169.254.1.2").is_none());
+        assert!(parse_safe_probe_unicast_ip("fe80::1").is_none());
+        assert!(parse_safe_probe_unicast_ip("0.0.0.0").is_none());
+        assert!(parse_safe_probe_unicast_ip("224.0.0.1").is_none());
+        assert!(parse_safe_probe_unicast_ip("192.168.1.0/24").is_none());
+        assert!(parse_safe_probe_unicast_ip("192.168.1.*").is_none());
+        assert!(parse_safe_probe_unicast_ip("example.com").is_none());
+        assert!(parse_safe_probe_unicast_ip("192.168.1.25").is_some());
+        assert!(parse_safe_probe_unicast_ip("10.0.0.8").is_some());
+        assert!(parse_safe_probe_unicast_ip("fd00::42").is_some());
+
+        let rejected = probe_candidate_endpoints(vec![
+            CandidateEndpointProbeInput {
+                host: "127.0.0.1".into(),
+                port: 22,
+            },
+            CandidateEndpointProbeInput {
+                host: "192.168.1.0/24".into(),
+                port: 22,
+            },
+            CandidateEndpointProbeInput {
+                host: "192.168.1.25".into(),
+                port: 0,
+            },
+        ])
+        .expect("probe returns per-item validation errors");
+        assert_eq!(rejected.len(), 3);
+        assert!(!rejected[0].reachable);
+        assert_eq!(rejected[0].error.as_deref(), Some("invalidHost"));
+        assert!(!rejected[1].reachable);
+        assert_eq!(rejected[1].error.as_deref(), Some("invalidHost"));
+        assert!(!rejected[2].reachable);
+        assert_eq!(rejected[2].error.as_deref(), Some("invalidPort"));
+    }
+
+    #[test]
+    fn df_close_07_ai_only_and_explicit_network_policies_never_touch_general_vscode_proxy() {
+        let ep = Endpoint {
+            local: ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: 7897,
+                protocol: ProxyProtocol::Http,
+            },
+            remote_port: 17897,
+        };
+        // AI-only (`proxy = None`) MUST NEVER apply general http.proxy / terminal proxy overrides.
+        assert!(!should_apply_vscode_network(
+            VscodeNetworkPolicy::FollowActiveProxy,
+            None
+        ));
+        // DirectServerNetwork & PreserveExisting MUST NEVER overwrite existing user proxy settings even with active proxy.
+        assert!(!should_apply_vscode_network(
+            VscodeNetworkPolicy::DirectServerNetwork,
+            Some(&ep)
+        ));
+        assert!(!should_apply_vscode_network(
+            VscodeNetworkPolicy::PreserveExisting,
+            Some(&ep)
+        ));
+        // Only FollowActiveProxy + active General Proxy triggers managed VS Code proxy isolation.
+        assert!(should_apply_vscode_network(
+            VscodeNetworkPolicy::FollowActiveProxy,
+            Some(&ep)
+        ));
+    }
+
+    #[test]
+    fn df_close_07_high_latency_remote_setup_never_blocks_vscode_launch_and_unsafe_preflight_fails_closed(
+    ) {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        // 1. High-latency remote SSH setup (500ms) runs in background; launch returns immediately (<100ms).
+        let bg_done = Arc::new(AtomicBool::new(false));
+        let bg_done_clone = Arc::clone(&bg_done);
+        let launched = Arc::new(AtomicBool::new(false));
+        let launched_clone = Arc::clone(&launched);
+        let started = Instant::now();
+        let bg_handle = std::cell::RefCell::new(None);
+        open_vscode_non_blocking(
+            || Ok(()),
+            || {
+                launched_clone.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                let handle = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(450));
+                    bg_done_clone.store(true, Ordering::SeqCst);
+                });
+                *bg_handle.borrow_mut() = Some(handle);
+            },
+        )
+        .expect("non-blocking launch succeeds immediately");
+        assert!(launched.load(Ordering::SeqCst));
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "VS Code launch must NOT block behind remote SSH setup (elapsed {:?})",
+            started.elapsed()
+        );
+        assert!(
+            !bg_done.load(Ordering::SeqCst),
+            "background setup should still be running asynchronously"
+        );
+        bg_handle.into_inner().unwrap().join().unwrap();
+        assert!(bg_done.load(Ordering::SeqCst));
+
+        // 2. Unsafe preflight (fingerprint change / cancelled permit) blocks launch fail-closed.
+        let opened = std::cell::Cell::new(false);
+        let scheduled = std::cell::Cell::new(false);
+        assert_eq!(
+            open_vscode_non_blocking(
+                || Err("sshConfigChanged".into()),
+                || {
+                    opened.set(true);
+                    Ok(())
+                },
+                || scheduled.set(true),
+            )
+            .unwrap_err(),
+            "sshConfigChanged"
+        );
+        assert!(!opened.get());
+        assert!(!scheduled.get());
+    }
+
+    #[test]
+    fn df_close_07_background_discovery_storm_coalesces_throttles_and_cancels_on_freeze() {
+        let ops = session_ops::SessionOperationRegistry::default();
+        let scheduler = task_scheduler::TaskScheduler::default();
+
+        // First discovery acquires slot; concurrent duplicate is skipped (single-flight).
+        let mut g1 = scheduler
+            .try_acquire(
+                "tool-discover:vps-01",
+                task_scheduler::TaskPriority::Low,
+                Some(42),
+                Some(Duration::from_secs(10)),
+                &ops,
+            )
+            .expect("first discovery acquires");
+        assert_eq!(
+            scheduler
+                .try_acquire(
+                    "tool-discover:vps-01",
+                    task_scheduler::TaskPriority::Low,
+                    Some(42),
+                    Some(Duration::from_secs(10)),
+                    &ops,
+                )
+                .err(),
+            Some(task_scheduler::ScheduleSkipReason::DuplicateInFlight)
+        );
+        g1.mark_completed();
+        drop(g1);
+
+        // Immediately repeating within 10s window is throttled cleanly.
+        assert_eq!(
+            scheduler
+                .try_acquire(
+                    "tool-discover:vps-01",
+                    task_scheduler::TaskPriority::Low,
+                    Some(42),
+                    Some(Duration::from_secs(10)),
+                    &ops,
+                )
+                .err(),
+            Some(task_scheduler::ScheduleSkipReason::RateLimited)
+        );
+
+        // Freezing generation (disconnect/cancel) cancels immediately before SSH.
+        ops.freeze_generation(42);
+        assert_eq!(
+            scheduler
+                .try_acquire(
+                    "tool-discover:vps-01",
+                    task_scheduler::TaskPriority::Low,
+                    Some(42),
+                    None,
+                    &ops,
+                )
+                .err(),
+            Some(task_scheduler::ScheduleSkipReason::FrozenOrStopping)
+        );
+    }
 }
 fn capability_ready(ssh_running: bool, status: Option<Status>) -> bool {
     ssh_running && status == Some(Status::Connected)
@@ -5479,9 +6913,7 @@ pub fn launch_manual_terminal() -> BridgeResult<()> {
 pub fn config_preview(tool: String) -> BridgeResult<ConfigPreview> {
     let _operation = crate::desktop::updates::bridge_operation()?;
     let adapter = tool_adapter::by_name(&tool)?;
-    let mut state = lock()?;
-    refresh(&mut state);
-    config_preview_locked(&mut state, adapter)
+    config_preview_live(adapter)
 }
 
 pub fn config_apply(id: String, confirmed: bool) -> BridgeResult<()> {
@@ -5489,9 +6921,7 @@ pub fn config_apply(id: String, confirmed: bool) -> BridgeResult<()> {
         return Err("confirmationRequired".into());
     }
     let _operation = crate::desktop::updates::bridge_operation()?;
-    let mut state = lock()?;
-    refresh(&mut state);
-    config_apply_locked(&mut state, id)
+    config_apply_live(id)
 }
 
 pub fn verify_tool(tool: String) -> BridgeResult<ToolVerificationResult> {

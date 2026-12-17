@@ -1,6 +1,97 @@
 //! Change one lane without replacing the other lane's SSH transport or AI session.
+use super::session_ops::{SessionOpKind, SessionWritePermit};
 use super::ssh::ManagedSsh;
 use super::*;
+
+struct CapabilityFlightGuard;
+impl Drop for CapabilityFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = lock() {
+            state.capability_in_flight = false;
+        }
+    }
+}
+
+struct LinuxCapabilitySnapshot {
+    generation: u64,
+    fingerprint: String,
+    summary: Summary,
+    reserved_summary: Summary,
+    paused_proxy: Option<Endpoint>,
+    paused_cc: Option<Endpoint>,
+    paused_tools: Vec<tool_adapter::RemoteToolId>,
+    bound_proxy_client_identity: Option<String>,
+    last_request: Option<Request>,
+    capability_vscode_managed: bool,
+    vscode_network_policy: VscodeNetworkPolicy,
+    proxy_session_id: Option<String>,
+    ai_session_id: Option<String>,
+    ai_token: Option<zeroize::Zeroizing<String>>,
+    ai_cleanup_incomplete: bool,
+    ai_route_for_proxy: Option<authenticated_relay::AiRoute>,
+    cc_obs_for_port: Option<(
+        authenticated_relay::AiRouteMetadata,
+        Option<cc_service::CcBoundInstance>,
+    )>,
+}
+
+type AddedProxyLane = (
+    Endpoint,
+    Option<String>,
+    authenticated_relay::AuthenticatedRelay,
+    Box<dyn ManagedSsh>,
+);
+
+type AddedCcLane = (
+    Endpoint,
+    Option<cc_service::CcBoundInstance>,
+    authenticated_relay::AuthenticatedRelay,
+    Box<dyn ManagedSsh>,
+);
+
+enum LinuxCapabilityDelta {
+    DisableProxy {
+        vscode_managed: bool,
+    },
+    DisableCc {
+        restored_tools: Vec<tool_adapter::RemoteToolId>,
+        vscode_managed: bool,
+    },
+    EnableProxy {
+        added_lane: Option<AddedProxyLane>,
+        vscode_managed: bool,
+    },
+    EnableCc {
+        added_lane: Option<AddedCcLane>,
+        applied_tools: Vec<(tool_adapter::RemoteToolId, LocalToolProfile)>,
+        inactive_tools: Vec<tool_adapter::RemoteToolId>,
+        vscode_managed: bool,
+    },
+}
+
+#[cfg(windows)]
+enum WindowsPhase2Work {
+    DisableLane {
+        permit: SessionWritePermit,
+        generation: u64,
+        detached: Box<target_os::windows_bridge::transport::DetachedWindowsLane>,
+    },
+    EnableProxy {
+        permit: SessionWritePermit,
+        generation: u64,
+        ctx: Box<target_os::windows_bridge::transport::WindowsLaneAttachContext>,
+        remote_port: u16,
+    },
+    EnableCc {
+        permit: SessionWritePermit,
+        generation: u64,
+        ctx: Box<target_os::windows_bridge::transport::WindowsLaneAttachContext>,
+        remote_port: u16,
+        local_cc_port: u16,
+        metadata: authenticated_relay::AiRouteMetadata,
+        bound_cc: Option<cc_service::CcBoundInstance>,
+    },
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +135,10 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     // operation lock, and only when adding an AI lane for the first time.
     let needs_cc = {
         let state = lock()?;
-        change.enabled && change.capability == Capability::Cc && state.ai_relay.is_none()
+        change.enabled
+            && change.capability == Capability::Cc
+            && state.ai_relay.is_none()
+            && !state.has_windows_ai_lane()
     };
     let cc_port = if needs_cc {
         let detected = discover_cc(change.cc_local_port)?;
@@ -62,72 +156,283 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
         // or resuming the general-proxy lane.
         active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
     }
-    let mut state = lock()?;
-    refresh(&mut state);
-    if !state.has_active_transport()
-        || state
-            .summary
-            .target
-            .as_ref()
-            .map(|target| target.id.as_str())
-            != Some(change.target_id.as_str())
-    {
-        return Err("bridgeUnavailable".into());
-    }
-    if state.summary.post_connect_status == PostConnectStatus::Preparing
-        || state.profile_syncing.is_some()
-        || state.pending.is_some()
-        || state.extension_pending.is_some()
-        || state.migration_in_flight.is_some()
-        || state.ai_migration_in_flight.is_some()
-    {
-        return Err("bridgeBusy".into());
-    }
-    let fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
-    if ssh::fingerprint(&change.target_id)? != fingerprint {
-        return Err("sshConfigChanged".into());
-    }
-    if enabled(&state, change.capability) == change.enabled {
-        return Ok(exposed_state_summary(&state));
-    }
     let started = Instant::now();
     let component = match change.capability {
-        Capability::Proxy => {
-            state.summary.diagnostics.general_proxy_egress.reset();
-            EventComponent::GeneralProxy
-        }
-        Capability::Cc => {
-            state.summary.diagnostics.ai_route_verification.reset();
-            EventComponent::AiRoute
-        }
+        Capability::Proxy => EventComponent::GeneralProxy,
+        Capability::Cc => EventComponent::AiRoute,
     };
     let action = if change.enabled {
         EventAction::Enable
     } else {
         EventAction::Disable
     };
-    let is_windows_session = state.has_windows_session();
-    let result = if is_windows_session {
+
+    // Phase 1 (brief Store lock, ZERO SSH I/O): validate active session,
+    // acquire SessionWritePermit + single-flight slot, and stage either a
+    // Windows lock-free lane transition or a Linux lock-free capability delta.
+    enum Phase1Plan {
+        AlreadySatisfied(Box<Summary>),
         #[cfg(windows)]
-        {
-            set_windows_capability(&mut state, &change)
-        }
+        Windows(Box<WindowsPhase2Work>),
         #[cfg(not(windows))]
-        {
-            Err("bridgeUnavailable".into())
+        WindowsUnsupported(BridgeResult<Summary>),
+        Linux {
+            permit: SessionWritePermit,
+            snapshot: Box<LinuxCapabilitySnapshot>,
+        },
+    }
+
+    let phase1 = {
+        let mut state = lock()?;
+        refresh(&mut state);
+        if state.recovery_in_flight || is_stopping() {
+            return Err("restoreInProgress".into());
         }
-    } else if change.enabled {
-        enable(&mut state, &change, cc_port, &fingerprint)
-    } else {
-        disable(
-            &mut state,
-            change.capability,
-            &change.target_id,
-            &fingerprint,
-        )
+        if !state.has_active_transport()
+            || state
+                .summary
+                .target
+                .as_ref()
+                .map(|target| target.id.as_str())
+                != Some(change.target_id.as_str())
+        {
+            return Err("bridgeUnavailable".into());
+        }
+        if state.capability_in_flight
+            || state.summary.post_connect_status == PostConnectStatus::Preparing
+            || state.profile_syncing.is_some()
+            || state.pending.is_some()
+            || state.extension_pending.is_some()
+            || state.migration_in_flight.is_some()
+            || state.ai_migration_in_flight.is_some()
+        {
+            return Err("bridgeBusy".into());
+        }
+        if enabled(&state, change.capability) == change.enabled {
+            Phase1Plan::AlreadySatisfied(Box::new(exposed_state_summary(&state)))
+        } else {
+            let fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+            let permit =
+                acquire_active_write_permit_locked(&state, SessionOpKind::CapabilityChange)?;
+            match change.capability {
+                Capability::Proxy => state.summary.diagnostics.general_proxy_egress.reset(),
+                Capability::Cc => state.summary.diagnostics.ai_route_verification.reset(),
+            }
+            if state.has_windows_session() {
+                #[cfg(windows)]
+                {
+                    let generation = state.connection_generation;
+                    let cc_obs_for_port = state
+                        .cc_service
+                        .current_observation()
+                        .filter(|obs| obs.local_port == cc_port && obs.is_authorized_for_ai())
+                        .and_then(|obs| {
+                            let rev = state.cc_service.published_ticket();
+                            let meta = authenticated_relay::AiRouteMetadata {
+                                instance_id: obs.instance_id.clone(),
+                                install_identity: obs.install_identity.clone(),
+                                cc_service_revision: rev,
+                                policy: ai_policy::AiRoutePolicy {
+                                    contract_id: obs.contract_id?,
+                                    tool_scope: ai_policy::AiToolScope::all(),
+                                },
+                            };
+                            let bound = obs.to_bound_instance(rev, rev);
+                            Some((meta, bound))
+                        });
+                    let paused_proxy_port = state.paused_proxy.as_ref().map(|e| e.remote_port);
+                    let paused_cc_port = state.paused_cc.as_ref().map(|e| e.remote_port);
+                    let owner = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
+                    if !owner.is_active() {
+                        return Err("bridgeUnavailable".into());
+                    }
+                    let work = match (change.capability, change.enabled) {
+                        (Capability::Proxy, false) => {
+                            let detached = owner.take_network_lane().ok_or("bridgeUnavailable")?;
+                            let view = owner.view();
+                            state.paused_proxy = state.summary.proxy.take();
+                            state.summary.proxy_status = None;
+                            state.proxy_status = Status::Disconnected;
+                            state.summary.route_generation = None;
+                            state.summary.network_migration_state = None;
+                            state.summary.network_migration_candidate = None;
+                            state.summary.windows_bridge = Some(view);
+                            WindowsPhase2Work::DisableLane {
+                                permit,
+                                generation,
+                                detached: Box::new(detached),
+                            }
+                        }
+                        (Capability::Cc, false) => {
+                            let detached = owner.take_ai_lane().ok_or("ccUnavailable")?;
+                            let view = owner.view();
+                            state.paused_cc = state.summary.cc.take();
+                            state.summary.cc_status = None;
+                            state.cc_status = Status::Disconnected;
+                            state.bound_cc_instance = None;
+                            state.summary.ai_route_generation = None;
+                            state.ai_migration_state = AiMigrationState::Idle;
+                            state.summary.ai_migration_state = None;
+                            state.summary.ai_migration_candidate = None;
+                            state.summary.windows_bridge = Some(view);
+                            WindowsPhase2Work::DisableLane {
+                                permit,
+                                generation,
+                                detached: Box::new(detached),
+                            }
+                        }
+                        (Capability::Proxy, true) => {
+                            let ctx = owner.prepare_lane_attach_context()?;
+                            let avoid = owner.ai_remote_port();
+                            let remote_port =
+                                ctx.choose_available_port(paused_proxy_port, avoid)?;
+                            WindowsPhase2Work::EnableProxy {
+                                permit,
+                                generation,
+                                ctx: Box::new(ctx),
+                                remote_port,
+                            }
+                        }
+                        (Capability::Cc, true) => {
+                            let ctx = owner.prepare_lane_attach_context()?;
+                            if !ctx.allows_ai() {
+                                return Err("windowsAiUnsupported".into());
+                            }
+                            let (metadata, bound_cc) = cc_obs_for_port.ok_or("ccUnavailable")?;
+                            let avoid = owner.remote_port();
+                            let remote_port = ctx.choose_available_port(
+                                paused_cc_port.or(Some(DEFAULT_CC_REMOTE_PORT)),
+                                avoid,
+                            )?;
+                            WindowsPhase2Work::EnableCc {
+                                permit,
+                                generation,
+                                ctx: Box::new(ctx),
+                                remote_port,
+                                local_cc_port: cc_port,
+                                metadata,
+                                bound_cc,
+                            }
+                        }
+                    };
+                    state.capability_in_flight = true;
+                    Phase1Plan::Windows(Box::new(work))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = permit;
+                    Phase1Plan::WindowsUnsupported(Err("bridgeUnavailable".into()))
+                }
+            } else {
+                let reserved_summary = transport_summary(&state);
+                let ai_route_for_proxy = state
+                    .ai_relay
+                    .as_ref()
+                    .zip(reserved_summary.cc.as_ref())
+                    .map(|(relay, ep)| relay.ai_route(ep.remote_port));
+                let cc_obs_for_port = state
+                    .cc_service
+                    .current_observation()
+                    .filter(|obs| obs.local_port == cc_port && obs.is_authorized_for_ai())
+                    .and_then(|obs| {
+                        let rev = state.cc_service.published_ticket();
+                        let meta = authenticated_relay::AiRouteMetadata {
+                            instance_id: obs.instance_id.clone(),
+                            install_identity: obs.install_identity.clone(),
+                            cc_service_revision: rev,
+                            policy: ai_policy::AiRoutePolicy {
+                                contract_id: obs.contract_id?,
+                                tool_scope: ai_policy::AiToolScope::all(),
+                            },
+                        };
+                        let bound = obs.to_bound_instance(rev, rev);
+                        Some((meta, bound))
+                    });
+                let snapshot = LinuxCapabilitySnapshot {
+                    generation: state.connection_generation,
+                    fingerprint,
+                    summary: state.summary.clone(),
+                    reserved_summary,
+                    paused_proxy: state.paused_proxy.clone(),
+                    paused_cc: state.paused_cc.clone(),
+                    paused_tools: state.paused_tools.clone(),
+                    bound_proxy_client_identity: state.bound_proxy_client_identity.clone(),
+                    last_request: state.last_request.clone(),
+                    capability_vscode_managed: state.capability_vscode_managed,
+                    vscode_network_policy: state.vscode_network_policy,
+                    proxy_session_id: state
+                        .proxy_relay
+                        .as_ref()
+                        .map(|r| r.session_id().to_owned()),
+                    ai_session_id: state.ai_relay.as_ref().map(|r| r.session_id().to_owned()),
+                    ai_token: state.ai_relay.as_ref().map(|r| r.token()),
+                    ai_cleanup_incomplete: state
+                        .ai_relay
+                        .as_ref()
+                        .is_some_and(|r| r.gate_state().is_cleanup_incomplete()),
+                    ai_route_for_proxy,
+                    cc_obs_for_port,
+                };
+                state.capability_in_flight = true;
+                Phase1Plan::Linux {
+                    permit,
+                    snapshot: Box::new(snapshot),
+                }
+            }
+        }
     };
-    record_result(&mut state, component, action, &result, started);
-    result?;
+
+    let (permit, snapshot) = match phase1 {
+        Phase1Plan::AlreadySatisfied(summary) => return Ok(*summary),
+        #[cfg(not(windows))]
+        Phase1Plan::WindowsUnsupported(result) => return result,
+        #[cfg(windows)]
+        Phase1Plan::Windows(work) => {
+            let _flight_guard = CapabilityFlightGuard;
+            return finish_windows_capability_unlocked(*work, &change, component, action, started);
+        }
+        Phase1Plan::Linux { permit, snapshot } => (permit, snapshot),
+    };
+    let _flight_guard = CapabilityFlightGuard;
+
+    // Phase 2 (OUTSIDE Store lock, fenced by SessionWritePermit):
+    // Execute SSH fingerprint recheck, tunnel/env/tool/VS Code I/O cleanly.
+    let fingerprint = snapshot.fingerprint.clone();
+    let generation = snapshot.generation;
+    let delta_result: BridgeResult<LinuxCapabilityDelta> = (|| {
+        permit.check_active()?;
+        if ssh::fingerprint(&change.target_id)? != fingerprint {
+            return Err("sshConfigChanged".into());
+        }
+        if change.enabled {
+            enable_linux_unlocked(&snapshot, &change, cc_port, &permit)
+        } else {
+            disable_linux_unlocked(&snapshot, change.capability, &change.target_id, &permit)
+        }
+    })();
+
+    // Phase 3 (brief Store lock): commit delta only if generation & permit still active.
+    let mut state = lock()?;
+    if permit.is_cancelled() || state.connection_generation != generation || state.child.is_none() {
+        drop(delta_result);
+        return Err("operationCancelled".into());
+    }
+    let commit_result: BridgeResult<()> = match delta_result {
+        Ok(delta) => {
+            apply_linux_delta(&mut state, &change, delta);
+            Ok(())
+        }
+        Err(code) => {
+            if code == "capabilityPartialFailure" {
+                state.summary.vscode_state = RuntimeState::Warning;
+                state.summary.session_environment_state = RuntimeState::Warning;
+            }
+            Err(code)
+        }
+    };
+    record_result(&mut state, component, action, &commit_result, started);
+    commit_result?;
+
     let proxy_port = state
         .summary
         .proxy
@@ -150,9 +455,6 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
     state.extension_pending = None;
     sync_tool_states(&mut state.summary);
     refresh(&mut state);
-    if is_windows_session {
-        return Ok(exposed_state_summary(&state));
-    }
     let auto_proxy_test = change.enabled && change.capability == Capability::Proxy;
     let auto_setup = change.enabled && change.capability == Capability::Cc;
     if auto_setup {
@@ -187,216 +489,362 @@ pub fn set_capability(change: CapabilityChange, confirmed: bool) -> BridgeResult
 }
 
 #[cfg(windows)]
-fn set_windows_capability(state: &mut Store, change: &CapabilityChange) -> BridgeResult<()> {
-    let owner = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
-    if !owner.is_active() {
-        return Err("bridgeUnavailable".into());
+fn finish_windows_capability_unlocked(
+    work: WindowsPhase2Work,
+    change: &CapabilityChange,
+    component: EventComponent,
+    action: EventAction,
+    started: Instant,
+) -> BridgeResult<Summary> {
+    use target_os::windows_bridge::transport::{
+        stage_additional_windows_ai_lane, stage_additional_windows_network_lane,
+        WindowsAiPlanInput, NORMAL_CLOSE_BUDGET,
+    };
+
+    enum WindowsCommit {
+        Disabled {
+            cleanup_ok: bool,
+            leftover: Option<authenticated_relay::AuthenticatedRelay>,
+        },
+        EnabledProxy {
+            staged: target_os::windows_bridge::transport::StagedNetworkLane,
+        },
+        EnabledCc {
+            staged: target_os::windows_bridge::transport::StagedAiLane,
+            local_endpoint: ProxyEndpoint,
+            bound_cc: Option<cc_service::CcBoundInstance>,
+        },
     }
-    match (change.capability, change.enabled) {
-        (Capability::Proxy, false) => {
-            if !owner.has_network_lane() {
-                return Err("bridgeUnavailable".into());
+
+    let (permit, generation, phase2): (SessionWritePermit, u64, BridgeResult<WindowsCommit>) =
+        match work {
+            WindowsPhase2Work::DisableLane {
+                permit,
+                generation,
+                detached,
+            } => {
+                // Phase 2 outside Store lock: stop the owned SSH forward process,
+                // close the lane relay, and retire frozen resources.
+                let (cleanup_ok, leftover) =
+                    detached.close_until(Instant::now() + NORMAL_CLOSE_BUDGET);
+                (
+                    permit,
+                    generation,
+                    Ok(WindowsCommit::Disabled {
+                        cleanup_ok,
+                        leftover,
+                    }),
+                )
             }
-            owner.set_relay_enabled(false);
-            let view = owner.view();
-            state.paused_proxy = state.summary.proxy.take();
-            state.summary.proxy_status = None;
-            state.proxy_status = Status::Disconnected;
-            state.summary.windows_bridge = Some(view);
-            Ok(())
+            WindowsPhase2Work::EnableProxy {
+                permit,
+                generation,
+                ctx,
+                remote_port,
+            } => {
+                let res = (|| {
+                    permit.check_active()?;
+                    let staged = stage_additional_windows_network_lane(
+                        &ctx,
+                        remote_port,
+                        change.expected_revision,
+                        None,
+                    )?;
+                    Ok(WindowsCommit::EnabledProxy { staged })
+                })();
+                (permit, generation, res)
+            }
+            WindowsPhase2Work::EnableCc {
+                permit,
+                generation,
+                ctx,
+                remote_port,
+                local_cc_port,
+                metadata,
+                bound_cc,
+            } => {
+                let local_endpoint = ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: local_cc_port,
+                    protocol: ProxyProtocol::Http,
+                };
+                let res = (|| {
+                    permit.check_active()?;
+                    if !listening(&local_endpoint) {
+                        return Err("ccUnavailable".into());
+                    }
+                    let staged = stage_additional_windows_ai_lane(
+                        &ctx,
+                        WindowsAiPlanInput {
+                            remote_ai_port: remote_port,
+                            local_cc_upstream: local_endpoint.clone(),
+                            metadata,
+                        },
+                        None,
+                    )?;
+                    Ok(WindowsCommit::EnabledCc {
+                        staged,
+                        local_endpoint,
+                        bound_cc,
+                    })
+                })();
+                (permit, generation, res)
+            }
+        };
+
+    // Phase 3 (brief Store lock): commit only if generation & permit still active.
+    let mut state = lock()?;
+    if permit.is_cancelled()
+        || state.connection_generation != generation
+        || !state.has_windows_session()
+    {
+        if let Ok(commit) = phase2 {
+            match commit {
+                WindowsCommit::EnabledProxy { staged, .. } => {
+                    staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+                }
+                WindowsCommit::EnabledCc { staged, .. } => {
+                    staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+                }
+                WindowsCommit::Disabled {
+                    leftover: Some(relay),
+                    ..
+                } => {
+                    state.retiring_relays.push(relay);
+                }
+                WindowsCommit::Disabled { leftover: None, .. } => {}
+            }
         }
-        (Capability::Proxy, true) => {
-            if !owner.has_network_lane() {
-                // Adding an unverified network lane without SSH -R + listener + receipt is forbidden.
-                return Err("reconnectRequired".into());
+        return Err("operationCancelled".into());
+    }
+
+    let commit_res: BridgeResult<()> = match phase2 {
+        Ok(WindowsCommit::Disabled {
+            cleanup_ok,
+            leftover,
+            ..
+        }) => {
+            if let Some(relay) = leftover {
+                state.retiring_relays.push(relay);
             }
-            let endpoint = state.paused_proxy.clone().ok_or("relayUnavailable")?;
-            if !listening(&endpoint.local) {
-                return Err("proxyUnavailable".into());
+            if !cleanup_ok {
+                state.summary.error = Some("relayCleanupFailed".into());
+                Err("relayCleanupFailed".into())
+            } else {
+                Ok(())
             }
-            if Some(change.expected_revision) != state.summary.active_proxy_revision {
-                return Err("activeChanged".into());
-            }
-            let bound_identity = state.bound_proxy_client_identity.clone();
-            verify_bound_proxy_context(
-                change.expected_revision,
-                Some(&endpoint.local),
-                bound_identity.as_deref(),
-            )?;
+        }
+        Ok(WindowsCommit::EnabledProxy { staged, .. }) => {
+            let ep = Endpoint {
+                local: staged.bound_proxy_endpoint().clone(),
+                remote_port: staged.remote_port(),
+            };
+            let rev = staged.bound_proxy_revision();
+            let bound_id = staged.bound_proxy_client_identity().map(str::to_owned);
             let owner = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
-            owner.ensure_migration_authorized()?;
-            owner.set_relay_enabled(true);
+            owner.attach_staged_network_lane(staged)?;
             let view = owner.view();
-            state.summary.proxy = state.paused_proxy.take();
+            let route_gen = owner.current_route_generation();
+            state.paused_proxy = None;
+            state.summary.proxy = Some(ep);
             state.summary.proxy_status = Some(Status::Connected);
+            state.summary.active_proxy_revision = Some(rev);
+            state.summary.route_generation = Some(route_gen);
+            state.summary.network_migration_state = Some(NetworkMigrationState::Idle);
+            state.summary.network_migration_candidate = None;
+            state.network_migration_state = NetworkMigrationState::Idle;
+            state.bound_proxy_client_identity = bound_id;
             state.proxy_status = Status::Connected;
             state.summary.windows_bridge = Some(view);
             Ok(())
         }
-        (Capability::Cc, false) => {
-            if !owner.has_ai_lane() {
-                return Err("ccUnavailable".into());
-            }
-            owner.set_ai_lane_enabled(false)?;
+        Ok(WindowsCommit::EnabledCc {
+            staged,
+            local_endpoint,
+            bound_cc,
+            ..
+        }) => {
+            let remote_port = staged.remote_port();
+            let owner = state.windows_session.as_mut().ok_or("bridgeUnavailable")?;
+            owner.attach_staged_ai_lane(staged)?;
             let view = owner.view();
-            state.paused_cc = state.summary.cc.take();
-            state.summary.cc_status = None;
-            state.cc_status = Status::Disconnected;
+            let ai_gen = owner.ai_route_generation();
+            state.paused_cc = None;
+            state.bound_cc_instance = bound_cc;
+            state.summary.cc = Some(Endpoint {
+                local: local_endpoint,
+                remote_port,
+            });
+            state.summary.cc_status = Some(Status::Connected);
+            state.summary.ai_route_generation = ai_gen;
+            state.cc_status = Status::Connected;
             state.ai_migration_state = AiMigrationState::Idle;
-            state.summary.ai_migration_state = None;
+            state.summary.ai_migration_state = Some(AiMigrationState::Idle);
             state.summary.ai_migration_candidate = None;
             state.summary.windows_bridge = Some(view);
             Ok(())
         }
-        (Capability::Cc, true) => {
-            if !owner.has_ai_lane() {
-                // Never fabricate a verified remote AI forward without full SSH -R + listener + receipt.
-                return Err("reconnectRequired".into());
-            }
-            let endpoint = state.paused_cc.clone().ok_or("relayUnavailable")?;
-            if !listening(&endpoint.local) {
-                return Err("ccUnavailable".into());
-            }
-            owner.ensure_migration_authorized()?;
-            owner.set_ai_lane_enabled(true)?;
-            let view = owner.view();
-            state.summary.cc = state.paused_cc.take();
-            state.summary.cc_status = Some(Status::Connected);
-            state.cc_status = Status::Connected;
-            state.ai_migration_state = AiMigrationState::Idle;
-            state.summary.ai_migration_state = Some(AiMigrationState::Idle);
-            state.summary.windows_bridge = Some(view);
-            Ok(())
+        Err(code) => Err(code),
+    };
+
+    record_result(&mut state, component, action, &commit_res, started);
+    commit_res?;
+
+    let proxy_port = state.summary.proxy.as_ref().map(|e| e.remote_port);
+    let cc_port = state.summary.cc.as_ref().map(|e| e.remote_port);
+    let revision = state.summary.active_proxy_revision;
+    if let Some(request) = state.last_request.as_mut() {
+        request.proxy_port = proxy_port;
+        request.cc_port = cc_port;
+        if let Some(revision) = revision {
+            request.expected_revision = revision;
         }
     }
+    state.pending = None;
+    state.extension_pending = None;
+    sync_tool_states(&mut state.summary);
+    refresh(&mut state);
+    Ok(exposed_state_summary(&state))
 }
 
-fn network_setup(
-    state: &mut Store,
-    proxy: Option<Endpoint>,
-    ai_enabled: bool,
+fn network_setup_unlocked(
+    target_id: &str,
+    previously_managed: bool,
+    session_id: Option<&str>,
+    proxy: Option<&Endpoint>,
+    policy: VscodeNetworkPolicy,
     fingerprint: &str,
-) -> BridgeResult<()> {
-    let target = state.summary.target.as_ref().ok_or("invalidTarget")?;
-    let managed = state.capability_vscode_managed || vscode_network::is_managed(&target.id)?;
-    if proxy.is_none() && !ai_enabled {
-        vscode_network::restore(&target.id)?;
+    permit: &SessionWritePermit,
+) -> BridgeResult<bool> {
+    let managed = previously_managed || vscode_network::is_managed(target_id)?;
+    // DF-CLOSE-07 / R-12: AI-only (`proxy.is_none()`) and `DirectServerNetwork` /
+    // `PreserveExisting` NEVER write general http/terminal proxy overrides into
+    // `Machine/settings.json`; restore any RouteSpan-owned entry cleanly instead.
+    if !should_apply_vscode_network(policy, proxy) {
+        if managed {
+            permit.check_active()?;
+            vscode_network::restore(target_id)?;
+        }
         // Restoration removes the persistent ownership record. Remember
-        // ownership for this live bridge so resuming can reapply its setup.
-        state.capability_vscode_managed = managed;
-        return Ok(());
+        // ownership for this live bridge so resuming Proxy can reapply its setup.
+        return Ok(managed);
     }
     if !managed {
-        return Ok(());
+        return Ok(false);
     }
-    let session = state
-        .ai_relay
-        .as_ref()
-        .or(state.proxy_relay.as_ref())
-        .ok_or("relayUnavailable")?
-        .session_id();
-    vscode_network::apply(&target.id, session, fingerprint, proxy.as_ref())?;
-    state.capability_vscode_managed = true;
-    Ok(())
+    let session = session_id.ok_or("relayUnavailable")?;
+    vscode_network::apply_fenced(target_id, session, fingerprint, proxy, permit)?;
+    Ok(true)
 }
 
-fn remove_environment(state: &Store, target_id: &str) -> BridgeResult<()> {
-    if let Some(relay) = state.proxy_relay.as_ref() {
+fn remove_environment_unlocked(session_id: Option<&str>, target_id: &str) -> BridgeResult<()> {
+    if let Some(session) = session_id {
         ssh::remote(
             target_id,
-            json!({"operation":"session-env-remove", "sessionId":relay.session_id()}),
+            json!({"operation":"session-env-remove", "sessionId": session}),
         )?;
     }
     Ok(())
 }
 
-fn disable(
-    state: &mut Store,
+fn disable_linux_unlocked(
+    snapshot: &LinuxCapabilitySnapshot,
     capability: Capability,
     target_id: &str,
-    fingerprint: &str,
-) -> BridgeResult<()> {
+    permit: &SessionWritePermit,
+) -> BridgeResult<LinuxCapabilityDelta> {
+    let vscode_session = snapshot
+        .ai_session_id
+        .as_deref()
+        .or(snapshot.proxy_session_id.as_deref());
     match capability {
         Capability::Proxy => {
-            let ai_enabled = state.summary.cc.is_some();
-            network_setup(state, None, ai_enabled, fingerprint)?;
-            if let Err(error) = remove_environment(state, target_id) {
-                state.summary.session_environment_state = RuntimeState::Warning;
-                let original = state.summary.proxy.clone();
-                if network_setup(state, original, ai_enabled, fingerprint).is_err() {
-                    state.summary.vscode_state = RuntimeState::Warning;
+            let vscode_managed = network_setup_unlocked(
+                target_id,
+                snapshot.capability_vscode_managed,
+                vscode_session,
+                None,
+                snapshot.vscode_network_policy,
+                &snapshot.fingerprint,
+                permit,
+            )?;
+            permit.check_active()?;
+            if let Err(error) =
+                remove_environment_unlocked(snapshot.proxy_session_id.as_deref(), target_id)
+            {
+                if network_setup_unlocked(
+                    target_id,
+                    vscode_managed,
+                    vscode_session,
+                    snapshot.summary.proxy.as_ref(),
+                    snapshot.vscode_network_policy,
+                    &snapshot.fingerprint,
+                    permit,
+                )
+                .is_err()
+                {
                     return Err("capabilityPartialFailure".into());
                 }
                 return Err(error);
             }
-            state
-                .proxy_relay
-                .as_ref()
-                .ok_or("relayUnavailable")?
-                .set_enabled(false);
-            state.paused_proxy = state.summary.proxy.take();
-            state.summary.proxy_status = None;
-            state.proxy_status = Status::Disconnected;
-            state.summary.session_environment_state = RuntimeState::Ready;
+            Ok(LinuxCapabilityDelta::DisableProxy { vscode_managed })
         }
         Capability::Cc => {
             // Preflight every owned tool before restoring the first file.
             // Each file keeps its existing hash-checked restore transaction.
             let mut plans = Vec::new();
             for adapter in tool_adapter::adapters() {
-                if adapter.configured(&state.summary) {
+                if adapter.configured(&snapshot.summary) {
                     let plan = restore_plan(target_id, adapter.id())?;
                     plans.push((adapter.id(), plan));
                 }
             }
-            let proxy = state.summary.proxy.clone();
-            network_setup(state, proxy, false, fingerprint)?;
+            let vscode_managed = network_setup_unlocked(
+                target_id,
+                snapshot.capability_vscode_managed,
+                vscode_session,
+                snapshot.summary.proxy.as_ref(),
+                snapshot.vscode_network_policy,
+                &snapshot.fingerprint,
+                permit,
+            )?;
+            let mut restored_tools = Vec::new();
             for (tool, plan) in plans {
+                permit.check_active()?;
                 if let Err(error) = ssh::remote(target_id, plan) {
-                    sync_tool_states(&mut state.summary);
-                    let proxy = state.summary.proxy.clone();
-                    let recovered = network_setup(state, proxy, true, fingerprint).is_ok();
-                    return Err(if state.paused_tools.is_empty() && recovered {
+                    let recovered = network_setup_unlocked(
+                        target_id,
+                        vscode_managed,
+                        vscode_session,
+                        snapshot.summary.proxy.as_ref(),
+                        snapshot.vscode_network_policy,
+                        &snapshot.fingerprint,
+                        permit,
+                    )
+                    .is_ok();
+                    return Err(if restored_tools.is_empty() && recovered {
                         error
                     } else {
                         "capabilityPartialFailure".into()
                     });
                 }
-                if !state.paused_tools.contains(&tool) {
-                    state.paused_tools.push(tool);
-                }
+                restored_tools.push(tool);
                 if let Ok(rec_journal) = recovery::RecoveryJournal::open_default() {
-                    let rec_platform = state.resolved_target_platform();
                     let rec_resource_id = format!("ai-config:{}", tool.as_str());
                     let _ = rec_journal.mark_restored(
                         target_id,
-                        rec_platform,
+                        recovery::TargetPlatformKind::Linux,
                         &rec_resource_id,
                         recovery_now_secs(),
                     );
                 }
-                tool_adapter::by_id(tool).restore(&mut state.summary);
-                clear_cached_profile(state, tool);
             }
-            state
-                .ai_relay
-                .as_ref()
-                .ok_or("relayUnavailable")?
-                .set_enabled(false);
-            state.paused_cc = state.summary.cc.take();
-            state.summary.cc_status = None;
-            state.cc_status = Status::Disconnected;
-            state.ai_migration_state = AiMigrationState::Idle;
-            state.summary.ai_migration_state = None;
-            state.summary.ai_migration_candidate = None;
-            state.summary.codex_profile_state = settings::ProfileSyncState::NotStarted;
-            state.summary.claude_profile_state = settings::ProfileSyncState::NotStarted;
-            state.summary.codex_state = RuntimeState::Ready;
-            state.summary.claude_state = RuntimeState::Ready;
+            Ok(LinuxCapabilityDelta::DisableCc {
+                restored_tools,
+                vscode_managed,
+            })
         }
     }
-    state.summary.vscode_state = RuntimeState::Ready;
-    Ok(())
 }
 
 fn restore_plan(
@@ -413,71 +861,108 @@ fn restore_plan(
         "repairPermissions":preview["permissionHardening"].as_bool().ok_or("remoteFailed")?}))
 }
 
-fn enable(
-    state: &mut Store,
+fn enable_linux_unlocked(
+    snapshot: &LinuxCapabilitySnapshot,
     change: &CapabilityChange,
     cc_port: u16,
-    fingerprint: &str,
-) -> BridgeResult<()> {
+    permit: &SessionWritePermit,
+) -> BridgeResult<LinuxCapabilityDelta> {
     let retained = match change.capability {
-        Capability::Proxy => state.paused_proxy.clone(),
-        Capability::Cc => state.paused_cc.clone(),
+        Capability::Proxy => snapshot.paused_proxy.clone(),
+        Capability::Cc => snapshot.paused_cc.clone(),
     };
-    if retained.is_none() {
-        add_lane(state, change, cc_port, fingerprint)?;
-    }
-    let endpoint = match change.capability {
-        Capability::Proxy => state.paused_proxy.clone(),
-        Capability::Cc => state.paused_cc.clone(),
-    }
-    .ok_or("relayUnavailable")?;
-    if !listening(&endpoint.local) {
-        return Err(match change.capability {
-            Capability::Proxy => "proxyUnavailable",
-            Capability::Cc => "ccUnavailable",
-        }
-        .into());
-    }
     if change.capability == Capability::Proxy {
-        if Some(change.expected_revision) != state.summary.active_proxy_revision {
-            return Err("activeChanged".into());
-        }
-        verify_bound_proxy_context(
-            change.expected_revision,
-            Some(&endpoint.local),
-            state.bound_proxy_client_identity.as_deref(),
-        )?;
-        let mut next = state.summary.clone();
-        next.proxy = Some(endpoint.clone());
-        let session_id = state
-            .proxy_relay
-            .as_ref()
-            .ok_or("relayUnavailable")?
-            .session_id();
-        apply_session_environment(&change.target_id, &next, Some(session_id))?;
-        let ai_enabled = state.summary.cc.is_some();
-        if let Err(error) = network_setup(state, Some(endpoint.clone()), ai_enabled, fingerprint) {
-            if remove_environment(state, &change.target_id).is_err() {
-                state.summary.session_environment_state = RuntimeState::Warning;
-                return Err("capabilityPartialFailure".into());
+        let (added_lane, endpoint, bound_identity, proxy_session_id) = match retained {
+            Some(ep) => (
+                None,
+                ep,
+                snapshot.bound_proxy_client_identity.clone(),
+                snapshot
+                    .proxy_session_id
+                    .clone()
+                    .ok_or("relayUnavailable")?,
+            ),
+            None => {
+                let (ep, bound_id, relay, tunnel) =
+                    add_proxy_lane_unlocked(snapshot, change, permit)?;
+                let sid = relay.session_id().to_owned();
+                (
+                    Some((ep.clone(), bound_id.clone(), relay, tunnel)),
+                    ep,
+                    bound_id,
+                    sid,
+                )
             }
-            return Err(error);
+        };
+        if !listening(&endpoint.local) {
+            return Err("proxyUnavailable".into());
         }
-        state
-            .proxy_relay
-            .as_ref()
-            .ok_or("relayUnavailable")?
-            .set_enabled(true);
-        state.summary.proxy = state.paused_proxy.take();
-        state.summary.proxy_status = Some(Status::Connected);
-        state.summary.session_environment_state = RuntimeState::Ready;
+        if added_lane.is_none() {
+            if Some(change.expected_revision) != snapshot.summary.active_proxy_revision {
+                return Err("activeChanged".into());
+            }
+            verify_bound_proxy_context(
+                change.expected_revision,
+                Some(&endpoint.local),
+                bound_identity.as_deref(),
+            )?;
+        }
+        let mut next = snapshot.summary.clone();
+        next.proxy = Some(endpoint.clone());
+        permit.check_active()?;
+        apply_session_environment(&change.target_id, &next, Some(&proxy_session_id))?;
+        let vscode_session = snapshot
+            .ai_session_id
+            .as_deref()
+            .or(Some(proxy_session_id.as_str()));
+        let vscode_managed = match network_setup_unlocked(
+            &change.target_id,
+            snapshot.capability_vscode_managed,
+            vscode_session,
+            Some(&endpoint),
+            snapshot.vscode_network_policy,
+            &snapshot.fingerprint,
+            permit,
+        ) {
+            Ok(managed) => managed,
+            Err(error) => {
+                if remove_environment_unlocked(Some(&proxy_session_id), &change.target_id).is_err()
+                {
+                    return Err("capabilityPartialFailure".into());
+                }
+                return Err(error);
+            }
+        };
+        Ok(LinuxCapabilityDelta::EnableProxy {
+            added_lane,
+            vscode_managed,
+        })
     } else {
-        let ai_relay = state.ai_relay.as_ref().ok_or("relayUnavailable")?;
-        if ai_relay.gate_state().is_cleanup_incomplete() {
-            return Err("relayCleanupPending".into());
+        let (added_lane, endpoint, ai_session_id, token) = match retained {
+            Some(ep) => {
+                if snapshot.ai_cleanup_incomplete {
+                    return Err("relayCleanupPending".into());
+                }
+                (
+                    None,
+                    ep,
+                    snapshot.ai_session_id.clone().ok_or("relayUnavailable")?,
+                    snapshot.ai_token.clone().ok_or("relayUnavailable")?,
+                )
+            }
+            None => {
+                let (ep, bound_cc, relay, tunnel) =
+                    add_cc_lane_unlocked(snapshot, change, cc_port, permit)?;
+                let sid = relay.session_id().to_owned();
+                let tok = relay.token();
+                (Some((ep.clone(), bound_cc, relay, tunnel)), ep, sid, tok)
+            }
+        };
+        if !listening(&endpoint.local) {
+            return Err("ccUnavailable".into());
         }
         // Inspect every local profile before writing any remote tool file.
-        let profiles = state
+        let profiles = snapshot
             .paused_tools
             .iter()
             .copied()
@@ -492,17 +977,23 @@ fn enable(
                     })
             })
             .collect::<BridgeResult<Vec<_>>>()?;
-        let proxy = state.summary.proxy.clone();
-        network_setup(state, proxy, true, fingerprint)?;
-        let token = state.ai_relay.as_ref().ok_or("relayUnavailable")?.token();
-        // Previously enabled tools are reapplied through their original
-        // preview/apply/verify flow, with fresh local profiles and no IPC token.
-        let mut applied = Vec::new();
+        let vscode_managed = network_setup_unlocked(
+            &change.target_id,
+            snapshot.capability_vscode_managed,
+            Some(ai_session_id.as_str()),
+            snapshot.summary.proxy.as_ref(),
+            snapshot.vscode_network_policy,
+            &snapshot.fingerprint,
+            permit,
+        )?;
+        let mut applied_tools = Vec::new();
+        let mut inactive_tools = Vec::new();
         for (tool, profile) in profiles {
             if !profile.routes_to(endpoint.local.port) {
-                record_inactive_tool_route(state, tool);
+                inactive_tools.push(tool);
                 continue;
             }
+            permit.check_active()?;
             let mut attempted_write = false;
             match apply_tool(
                 &change.target_id,
@@ -512,12 +1003,10 @@ fn enable(
                 &profile,
                 &mut attempted_write,
             ) {
-                Ok(()) => applied.push((tool, profile)),
+                Ok(()) => applied_tools.push((tool, profile)),
                 Err(error) => {
-                    // Keep the route gate closed. Restore any completed tool
-                    // transaction; never claim success after partial writes.
                     let mut cleanup_ok = true;
-                    for attempted in applied
+                    for attempted in applied_tools
                         .iter()
                         .map(|(tool, _)| *tool)
                         .chain(attempted_write.then_some(tool))
@@ -526,11 +1015,16 @@ fn enable(
                             .and_then(|plan| ssh::remote(&change.target_id, plan))
                             .is_ok();
                     }
-                    let proxy = state.summary.proxy.clone();
-                    cleanup_ok &= network_setup(state, proxy, false, fingerprint).is_ok();
-                    if !cleanup_ok {
-                        state.summary.vscode_state = RuntimeState::Warning;
-                    }
+                    cleanup_ok &= network_setup_unlocked(
+                        &change.target_id,
+                        vscode_managed,
+                        Some(ai_session_id.as_str()),
+                        snapshot.summary.proxy.as_ref(),
+                        snapshot.vscode_network_policy,
+                        &snapshot.fingerprint,
+                        permit,
+                    )
+                    .is_ok();
                     return Err(if cleanup_ok {
                         error
                     } else {
@@ -539,27 +1033,121 @@ fn enable(
                 }
             }
         }
-        for (tool, profile) in applied {
-            tool_adapter::by_id(tool).apply(&mut state.summary);
-            set_cached_profile(state, Some(profile));
-            if tool == tool_adapter::RemoteToolId::Codex {
-                state.summary.codex_profile_state = settings::ProfileSyncState::RestartRequired;
-            } else {
-                state.summary.claude_profile_state = settings::ProfileSyncState::RestartRequired;
-            }
-        }
-        let ai_relay = state.ai_relay.as_ref().ok_or("relayUnavailable")?;
-        ai_relay.set_enabled(true);
-        state.summary.ai_route_generation = Some(ai_relay.route_generation());
-        state.ai_migration_state = AiMigrationState::Idle;
-        state.summary.ai_migration_state = Some(AiMigrationState::Idle);
-        state.summary.ai_migration_candidate = None;
-        state.summary.cc = state.paused_cc.take();
-        state.summary.cc_status = Some(Status::Connected);
-        state.paused_tools.clear();
+        Ok(LinuxCapabilityDelta::EnableCc {
+            added_lane,
+            applied_tools,
+            inactive_tools,
+            vscode_managed,
+        })
     }
-    state.summary.vscode_state = RuntimeState::Ready;
-    Ok(())
+}
+
+fn apply_linux_delta(state: &mut Store, change: &CapabilityChange, delta: LinuxCapabilityDelta) {
+    match delta {
+        LinuxCapabilityDelta::DisableProxy { vscode_managed } => {
+            state.capability_vscode_managed = vscode_managed;
+            if let Some(relay) = state.proxy_relay.as_ref() {
+                relay.set_enabled(false);
+            }
+            state.paused_proxy = state.summary.proxy.take();
+            state.summary.proxy_status = None;
+            state.proxy_status = Status::Disconnected;
+            state.summary.session_environment_state = RuntimeState::Ready;
+            state.summary.vscode_state = RuntimeState::Ready;
+        }
+        LinuxCapabilityDelta::DisableCc {
+            restored_tools,
+            vscode_managed,
+        } => {
+            state.capability_vscode_managed = vscode_managed;
+            for tool in restored_tools {
+                if !state.paused_tools.contains(&tool) {
+                    state.paused_tools.push(tool);
+                }
+                tool_adapter::by_id(tool).restore(&mut state.summary);
+                clear_cached_profile(state, tool);
+            }
+            if let Some(relay) = state.ai_relay.as_ref() {
+                relay.set_enabled(false);
+            }
+            state.paused_cc = state.summary.cc.take();
+            state.summary.cc_status = None;
+            state.cc_status = Status::Disconnected;
+            state.ai_migration_state = AiMigrationState::Idle;
+            state.summary.ai_migration_state = None;
+            state.summary.ai_migration_candidate = None;
+            state.summary.codex_profile_state = settings::ProfileSyncState::NotStarted;
+            state.summary.claude_profile_state = settings::ProfileSyncState::NotStarted;
+            state.summary.codex_state = RuntimeState::Ready;
+            state.summary.claude_state = RuntimeState::Ready;
+            state.summary.vscode_state = RuntimeState::Ready;
+        }
+        LinuxCapabilityDelta::EnableProxy {
+            added_lane,
+            vscode_managed,
+        } => {
+            state.capability_vscode_managed = vscode_managed;
+            if let Some((endpoint, bound_id, relay, tunnel)) = added_lane {
+                state.paused_proxy = Some(endpoint);
+                state.bound_proxy_client_identity = bound_id;
+                state.proxy_relay = Some(relay);
+                state.summary.active_proxy_revision = Some(change.expected_revision);
+                state.additional_tunnels.push(tunnel);
+            }
+            if let Some(relay) = state.proxy_relay.as_ref() {
+                relay.set_enabled(true);
+            }
+            state.summary.proxy = state.paused_proxy.take();
+            state.summary.proxy_status = Some(Status::Connected);
+            state.proxy_status = Status::Connected;
+            state.summary.session_environment_state = RuntimeState::Ready;
+            state.summary.vscode_state = RuntimeState::Ready;
+        }
+        LinuxCapabilityDelta::EnableCc {
+            added_lane,
+            applied_tools,
+            inactive_tools,
+            vscode_managed,
+        } => {
+            state.capability_vscode_managed = vscode_managed;
+            if let Some((endpoint, bound_cc, relay, tunnel)) = added_lane {
+                let remote_port = endpoint.remote_port;
+                if let Some(proxy) = state.proxy_relay.as_ref() {
+                    proxy.set_ai_route(Some(relay.ai_route(remote_port)));
+                }
+                state.bound_cc_instance = bound_cc;
+                state.summary.ai_route_generation = Some(relay.route_generation());
+                state.paused_cc = Some(endpoint);
+                state.ai_relay = Some(relay);
+                state.additional_tunnels.push(tunnel);
+            }
+            for tool in inactive_tools {
+                record_inactive_tool_route(state, tool);
+            }
+            for (tool, profile) in applied_tools {
+                tool_adapter::by_id(tool).apply(&mut state.summary);
+                set_cached_profile(state, Some(profile));
+                if tool == tool_adapter::RemoteToolId::Codex {
+                    state.summary.codex_profile_state = settings::ProfileSyncState::RestartRequired;
+                } else {
+                    state.summary.claude_profile_state =
+                        settings::ProfileSyncState::RestartRequired;
+                }
+            }
+            if let Some(ai_relay) = state.ai_relay.as_ref() {
+                ai_relay.set_enabled(true);
+                state.summary.ai_route_generation = Some(ai_relay.route_generation());
+            }
+            state.ai_migration_state = AiMigrationState::Idle;
+            state.summary.ai_migration_state = Some(AiMigrationState::Idle);
+            state.summary.ai_migration_candidate = None;
+            state.summary.cc = state.paused_cc.take();
+            state.summary.cc_status = Some(Status::Connected);
+            state.cc_status = Status::Connected;
+            state.paused_tools.clear();
+            state.summary.vscode_state = RuntimeState::Ready;
+        }
+    }
 }
 
 fn apply_tool(
@@ -595,52 +1183,22 @@ fn apply_tool(
     Ok(())
 }
 
-fn add_lane(
-    state: &mut Store,
+fn allocate_and_verify_lane_tunnel(
+    snapshot: &LinuxCapabilitySnapshot,
     change: &CapabilityChange,
-    cc_port: u16,
-    fingerprint: &str,
-) -> BridgeResult<()> {
-    let mut bound_client_identity = None;
-    let local = match change.capability {
-        Capability::Proxy => {
-            let context = active::verified_snapshot().map_err(|_| "proxyUnavailable")?;
-            if context.revision != change.expected_revision {
-                return Err("activeChanged".into());
-            }
-            let candidate = context.available_candidate().ok_or("proxyUnavailable")?;
-            bound_client_identity = candidate.client_identity.clone();
-            plan::validate_and_normalize_endpoint(&active::endpoint(candidate))
-                .map_err(|_| "proxyUnavailable")?
-        }
-        Capability::Cc => ProxyEndpoint {
-            host: "127.0.0.1".into(),
-            port: cc_port,
-            protocol: ProxyProtocol::Http,
-        },
-    };
-    if !listening(&local) {
-        return Err("relayUnavailable".into());
-    }
-    let reserved = transport_summary(state);
-    let preferred = match change.capability {
-        Capability::Proxy => runtime_expected_port(
-            state.summary.target.as_ref().ok_or("invalidTarget")?,
-            Some(local.protocol),
-        )
-        .unwrap_or(local.port),
-        Capability::Cc => DEFAULT_CC_REMOTE_PORT,
-    };
-    let lane = if change.capability == Capability::Proxy {
-        0
-    } else {
-        1
-    };
+    local: ProxyEndpoint,
+    relay: &authenticated_relay::AuthenticatedRelay,
+    lane: u8,
+    preferred: u16,
+    permit: &SessionWritePermit,
+) -> BridgeResult<(Endpoint, Box<dyn ManagedSsh>)> {
+    let reserved = &snapshot.reserved_summary;
     let remote_port = first_available_port(
         std::iter::once(preferred)
-            .chain((0..24).map(|round| derived_port(fingerprint, round, lane))),
+            .chain((0..24).map(|round| derived_port(&snapshot.fingerprint, round, lane))),
         None,
         |port| {
+            permit.check_active()?;
             if reserved
                 .proxy
                 .as_ref()
@@ -663,51 +1221,14 @@ fn add_lane(
         },
     )?;
     let endpoint = Endpoint { local, remote_port };
-    let ai_route = state
-        .ai_relay
-        .as_ref()
-        .zip(reserved.cc.as_ref())
-        .map(|(relay, endpoint)| relay.ai_route(endpoint.remote_port));
-    let relay = if change.capability == Capability::Proxy {
-        authenticated_relay::AuthenticatedRelay::start_with_ai_route(
-            endpoint.local.clone(),
-            authenticated_relay::RelayMode::General(endpoint.local.protocol),
-            ai_route,
-        )?
-    } else {
-        let ai_meta = state
-            .cc_service
-            .current_observation()
-            .filter(|obs| obs.local_port == endpoint.local.port && obs.is_authorized_for_ai())
-            .and_then(|obs| {
-                Some(authenticated_relay::AiRouteMetadata {
-                    instance_id: obs.instance_id.clone(),
-                    install_identity: obs.install_identity.clone(),
-                    cc_service_revision: state.cc_service.published_ticket(),
-                    policy: ai_policy::AiRoutePolicy {
-                        contract_id: obs.contract_id?,
-                        tool_scope: ai_policy::AiToolScope::all(),
-                    },
-                })
-            });
-        match ai_meta {
-            Some(meta) => authenticated_relay::AuthenticatedRelay::start_ai_with_metadata(
-                endpoint.local.clone(),
-                meta,
-            )?,
-            None => authenticated_relay::AuthenticatedRelay::start(
-                endpoint.local.clone(),
-                authenticated_relay::RelayMode::AiHttp,
-            )?,
-        }
-    };
-    relay.set_enabled(false);
-    let mut request = state.last_request.clone().ok_or("bridgeUnavailable")?;
+    let mut request = snapshot.last_request.clone().ok_or("bridgeUnavailable")?;
     request.proxy_port = (change.capability == Capability::Proxy).then_some(remote_port);
     request.cc_port = (change.capability == Capability::Cc).then_some(remote_port);
+    permit.check_active()?;
     let mut child = ssh::tunnel(&request, &[(remote_port, "127.0.0.1".into(), relay.port())])?;
     let mut verified = false;
     for _ in 0..3 {
+        permit.check_active()?;
         std::thread::sleep(Duration::from_millis(300));
         if !matches!(child.is_running(), Ok(true)) {
             return Err("forwardDenied".into());
@@ -727,33 +1248,82 @@ fn add_lane(
     if !verified {
         return Err("forwardDenied".into());
     }
-    if ssh::fingerprint(&change.target_id)? != fingerprint {
+    if ssh::fingerprint(&change.target_id)? != snapshot.fingerprint {
         return Err("sshConfigChanged".into());
     }
-    match change.capability {
-        Capability::Proxy => {
-            state.paused_proxy = Some(endpoint);
-            state.bound_proxy_client_identity = bound_client_identity;
-            state.proxy_relay = Some(relay);
-            state.summary.active_proxy_revision = Some(change.expected_revision);
-        }
-        Capability::Cc => {
-            if let Some(proxy) = state.proxy_relay.as_ref() {
-                proxy.set_ai_route(Some(relay.ai_route(remote_port)));
-            }
-            let rev = state.cc_service.published_ticket();
-            state.bound_cc_instance = state
-                .cc_service
-                .current_observation()
-                .filter(|obs| obs.local_port == endpoint.local.port)
-                .and_then(|obs| obs.to_bound_instance(rev, rev));
-            state.summary.ai_route_generation = Some(relay.route_generation());
-            state.paused_cc = Some(endpoint);
-            state.ai_relay = Some(relay);
-        }
+    Ok((endpoint, Box::new(child)))
+}
+
+fn add_proxy_lane_unlocked(
+    snapshot: &LinuxCapabilitySnapshot,
+    change: &CapabilityChange,
+    permit: &SessionWritePermit,
+) -> BridgeResult<AddedProxyLane> {
+    let context = active::verified_snapshot().map_err(|_| "proxyUnavailable")?;
+    if context.revision != change.expected_revision {
+        return Err("activeChanged".into());
     }
-    state.additional_tunnels.push(Box::new(child));
-    Ok(())
+    let candidate = context.available_candidate().ok_or("proxyUnavailable")?;
+    let bound_client_identity = candidate.client_identity.clone();
+    let local = plan::validate_and_normalize_endpoint(&active::endpoint(candidate))
+        .map_err(|_| "proxyUnavailable")?;
+    if !listening(&local) {
+        return Err("relayUnavailable".into());
+    }
+    let preferred = runtime_expected_port(
+        snapshot.summary.target.as_ref().ok_or("invalidTarget")?,
+        Some(local.protocol),
+    )
+    .unwrap_or(local.port);
+    let relay = authenticated_relay::AuthenticatedRelay::start_with_ai_route(
+        local.clone(),
+        authenticated_relay::RelayMode::General(local.protocol),
+        snapshot.ai_route_for_proxy.clone(),
+    )?;
+    relay.set_enabled(false);
+    let (endpoint, tunnel) =
+        allocate_and_verify_lane_tunnel(snapshot, change, local, &relay, 0, preferred, permit)?;
+    Ok((endpoint, bound_client_identity, relay, tunnel))
+}
+
+fn add_cc_lane_unlocked(
+    snapshot: &LinuxCapabilitySnapshot,
+    change: &CapabilityChange,
+    cc_port: u16,
+    permit: &SessionWritePermit,
+) -> BridgeResult<AddedCcLane> {
+    let local = ProxyEndpoint {
+        host: "127.0.0.1".into(),
+        port: cc_port,
+        protocol: ProxyProtocol::Http,
+    };
+    if !listening(&local) {
+        return Err("relayUnavailable".into());
+    }
+    let (relay, bound_cc) = match snapshot.cc_obs_for_port.clone() {
+        Some((meta, bound)) => (
+            authenticated_relay::AuthenticatedRelay::start_ai_with_metadata(local.clone(), meta)?,
+            bound,
+        ),
+        None => (
+            authenticated_relay::AuthenticatedRelay::start(
+                local.clone(),
+                authenticated_relay::RelayMode::AiHttp,
+            )?,
+            None,
+        ),
+    };
+    relay.set_enabled(false);
+    let (endpoint, tunnel) = allocate_and_verify_lane_tunnel(
+        snapshot,
+        change,
+        local,
+        &relay,
+        1,
+        DEFAULT_CC_REMOTE_PORT,
+        permit,
+    )?;
+    Ok((endpoint, bound_cc, relay, tunnel))
 }
 
 #[cfg(test)]

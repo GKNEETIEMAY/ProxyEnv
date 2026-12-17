@@ -1173,14 +1173,15 @@ test("enabled AI capability configures discovered tools through the existing gua
   const setup=bridge.slice(bridge.indexOf("fn configure_discovered_tools"),bridge.indexOf("pub fn discover_tools"));
   assert.match(setup,/discovery_context_current\(&state, target_id, fingerprint, generation, ticket\)/);
   assert.match(setup,/state\.pending\.is_some\(\)\s*\|\| state\.extension_pending\.is_some\(\)\s*\|\| state\.profile_syncing\.is_some\(\)/);
-  assert.match(setup,/config_preview_locked\(&mut state, \*adapter\)[\s\S]*config_apply_locked\(&mut state, preview\.id\)/);
+  assert.match(setup,/config_preview_live\(\*adapter\)[\s\S]*config_apply_live\(preview\.id\)/);
   assert.doesNotMatch(setup,/tool_verify|verify_tool|operation.*verify|capabilities::apply_tool/);
   assert.match(capabilities,/change\.enabled && change\.capability == Capability::Cc/);
   assert.match(capabilities,/configure_discovered_tools\(&change\.target_id, &fingerprint, generation, ticket\)/);
-  const apply=config.slice(config.indexOf("fn config_apply_locked"),config.indexOf("pub fn config_restore_preview"));
+  const apply=config.slice(config.indexOf("fn config_apply_live"),config.indexOf("pub fn config_restore_preview"));
+  assert.match(apply,/permit\.check_active\(\)\?/);
   assert.match(apply,/let rollback =/);
   assert.match(apply,/profile_verified/);
-  assert.match(apply,/set_cached_profile\(state, Some\(profile\)\)/);
+  assert.match(apply,/set_cached_profile\(&mut state, Some\(profile\)\)/);
   assert.match(config,/state\.disabled_tools\.push\(pending\.preview\.tool\)/);
 });
 

@@ -20,9 +20,10 @@ use super::{
     authenticated_relay::{self, AiRouteMetadata},
     cc_compatibility::CcCompatibilityStatus,
     cc_service::{self, CcBoundInstance, CcDetection, CcDetectionState, CcServiceObservation},
-    elapsed_ms, exposed_state_summary, is_stopping, listening, ssh, store, AiMigrationCandidate,
-    AiMigrationState, BridgeResult, Endpoint, ErrorCategory, EventAction, EventComponent,
-    EventOutcome, StateStore, Status, Summary,
+    elapsed_ms, exposed_state_summary, is_stopping, listening,
+    session_ops::{SessionOpKind, WritePermitBinding},
+    ssh, store, AiMigrationCandidate, AiMigrationState, BridgeResult, Endpoint, ErrorCategory,
+    EventAction, EventComponent, EventOutcome, StateStore, Status, Summary,
 };
 use crate::features::proxy::{ProxyEndpoint, ProxyProtocol};
 use std::time::{Duration, Instant};
@@ -154,8 +155,12 @@ where
         target_fingerprint,
         ai_migration_handle,
         prior_tool_scope,
+        _write_permit,
     ) = {
         let mut state = state_store.lock()?;
+        if state.recovery_in_flight {
+            return Err("restoreInProgress".into());
+        }
         if state.ai_migration_in_flight.is_some() {
             return Err("aiMigrationInProgress".into());
         }
@@ -213,6 +218,22 @@ where
             }
         };
 
+        let account = state
+            .summary
+            .target
+            .as_ref()
+            .and_then(|target| target.user.clone())
+            .unwrap_or_default();
+        let write_permit = state_store
+            .ops
+            .try_acquire_write_permit(WritePermitBinding {
+                device_id: target_id.clone(),
+                account,
+                host_fingerprint: target_fingerprint.clone(),
+                generation: state.connection_generation,
+                kind: SessionOpKind::AiMigration,
+            })?;
+
         state.next_ai_migration_ticket = state.next_ai_migration_ticket.wrapping_add(1);
         let ticket = state.next_ai_migration_ticket;
         state.ai_migration_in_flight = Some(ticket);
@@ -235,6 +256,7 @@ where
             target_fingerprint,
             handle,
             prior_tool_scope,
+            write_permit,
         )
     };
 

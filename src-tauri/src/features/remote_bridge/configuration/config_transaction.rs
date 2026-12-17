@@ -1,8 +1,10 @@
 use super::{
-    base64, base64_bytes, cancel_tool_profile_sync, capability_ready, elapsed_ms, listening, lock,
-    refresh, remote_request, set_cached_profile, settings, ssh, sync_tool_states, tool_adapter,
-    BridgeResult, ConfigPreview, DiagnosticState, ErrorCategory, EventAction, EventComponent,
-    EventOutcome, LocalToolProfile, Pending, PendingConfigRecovery, Store, ToolVerificationResult,
+    acquire_active_write_permit_locked, base64, base64_bytes, cancel_tool_profile_sync,
+    capability_ready, elapsed_ms, is_stopping, listening, lock, refresh, remote_request,
+    session_ops::SessionOpKind, set_cached_profile, settings, ssh, store, sync_tool_states,
+    tool_adapter, BridgeResult, ConfigPreview, DiagnosticState, ErrorCategory, EventAction,
+    EventComponent, EventOutcome, LocalToolProfile, Pending, PendingConfigRecovery, Store,
+    ToolVerificationResult,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -48,79 +50,91 @@ fn clear_pending_recovery(state: &mut Store, target_id: &str, tool: tool_adapter
         .then(|| state.pending_config_recoveries.clone());
 }
 
-pub(super) fn config_preview_locked(
-    state: &mut Store,
+/// Lock-free production config preview: snapshots under brief Store lock, runs
+/// local inspection and remote SSH preview OUTSIDE Store lock, then commits `pending`.
+pub(super) fn config_preview_live(
     adapter: &'static dyn tool_adapter::RemoteToolAdapter,
 ) -> BridgeResult<ConfigPreview> {
-    if state.profile_syncing.is_some() {
-        return Err("configConflict".into());
-    }
-    if state.child.is_none() || state.summary.cc.is_none() {
-        return Err("bridgeUnavailable".into());
-    }
-    if let Some(observation) = state
-        .summary
-        .tool_installations
-        .iter()
-        .find(|item| item.tool == adapter.id())
-    {
-        match observation.state {
-            _ if observation.extension_state == tool_adapter::RemoteToolInstallState::Installed => {
-            }
-            tool_adapter::RemoteToolInstallState::Missing => return Err("cliMissing".into()),
-            tool_adapter::RemoteToolInstallState::Unsupported => {
-                return Err("cliUnsupported".into())
-            }
-            tool_adapter::RemoteToolInstallState::Broken => return Err("cliUnsupported".into()),
-            tool_adapter::RemoteToolInstallState::Checking => return Err("stateUnavailable".into()),
-            _ => {}
+    let (
+        generation,
+        target_id,
+        expected_fingerprint,
+        local_cc,
+        port,
+        session_token,
+        ai_route_generation,
+    ) = {
+        let mut state = lock()?;
+        refresh(&mut state);
+        if state.recovery_in_flight || is_stopping() {
+            return Err("restoreInProgress".into());
         }
-    }
+        if state.profile_syncing.is_some() {
+            return Err("configConflict".into());
+        }
+        if state.child.is_none() || state.summary.cc.is_none() {
+            return Err("bridgeUnavailable".into());
+        }
+        if let Some(observation) = state
+            .summary
+            .tool_installations
+            .iter()
+            .find(|item| item.tool == adapter.id())
+        {
+            match observation.state {
+                _ if observation.extension_state
+                    == tool_adapter::RemoteToolInstallState::Installed => {}
+                tool_adapter::RemoteToolInstallState::Missing => return Err("cliMissing".into()),
+                tool_adapter::RemoteToolInstallState::Unsupported => {
+                    return Err("cliUnsupported".into())
+                }
+                tool_adapter::RemoteToolInstallState::Broken => return Err("cliUnsupported".into()),
+                tool_adapter::RemoteToolInstallState::Checking => {
+                    return Err("stateUnavailable".into())
+                }
+                _ => {}
+            }
+        }
+        let cc = state.summary.cc.clone().ok_or("ccUnavailable")?;
+        let target_id = state
+            .summary
+            .target
+            .as_ref()
+            .map(|target| target.id.clone())
+            .ok_or("invalidTarget")?;
+        let expected_fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+        let port = tool_adapter::VerifiedRemoteAiEndpoint::new(cc.remote_port)?.remote_port();
+        let ai_relay = state.ai_relay.as_ref().ok_or("ccUnavailable")?;
+        (
+            state.connection_generation,
+            target_id,
+            expected_fingerprint,
+            cc.local,
+            port,
+            ai_relay.token(),
+            ai_relay.route_generation(),
+        )
+    };
+
     let local_profile = Some(LocalToolProfile::inspect(adapter.id()).map_err(
         |_| match adapter.id() {
             tool_adapter::RemoteToolId::Codex => "localCodexProfileInvalid",
             tool_adapter::RemoteToolId::Claude => "localClaudeProfileInvalid",
         },
     )?);
-    let local_port = state.summary.cc.as_ref().ok_or("ccUnavailable")?.local.port;
     if !local_profile
         .as_ref()
-        .is_some_and(|profile| profile.routes_to(local_port))
+        .is_some_and(|profile| profile.routes_to(local_cc.port))
     {
         return Err("localRouteInactive".into());
     }
-    let target_id = state
-        .summary
-        .target
-        .as_ref()
-        .map(|target| target.id.clone())
-        .ok_or("invalidTarget")?;
     let target_fingerprint = ssh::fingerprint(&target_id)?;
-    if state.target_fingerprint.as_ref() != Some(&target_fingerprint) {
+    if target_fingerprint != expected_fingerprint {
         return Err("sshConfigChanged".into());
     }
-    if state
-        .summary
-        .cc
-        .as_ref()
-        .is_none_or(|e| !listening(&e.local))
-    {
+    if !listening(&local_cc) {
         return Err("ccUnavailable".into());
     }
-    let port = tool_adapter::VerifiedRemoteAiEndpoint::new(
-        state
-            .summary
-            .cc
-            .as_ref()
-            .ok_or("ccUnavailable")?
-            .remote_port,
-    )?
-    .remote_port();
-    let session_token = state
-        .ai_relay
-        .as_ref()
-        .map(|relay| relay.token())
-        .ok_or("ccUnavailable")?;
     let value = ssh::remote(
         &target_id,
         remote_request(
@@ -131,15 +145,7 @@ pub(super) fn config_preview_locked(
             Some(session_token.as_str()),
         ),
     )?;
-    if adapter.id() == tool_adapter::RemoteToolId::Codex
-        && value["remoteChanged"].as_bool() == Some(true)
-    {
-        state.summary.codex_profile_state = settings::ProfileSyncState::RemoteChanged;
-    } else if adapter.id() == tool_adapter::RemoteToolId::Claude
-        && value["remoteChanged"].as_bool() == Some(true)
-    {
-        state.summary.claude_profile_state = settings::ProfileSyncState::RemoteChanged;
-    }
+    let remote_changed = value["remoteChanged"].as_bool() == Some(true);
     let hash = value["expectedHash"]
         .as_str()
         .ok_or("remoteFailed")?
@@ -186,11 +192,23 @@ pub(super) fn config_preview_locked(
         route_update: previous_port.is_some_and(|previous| previous != u64::from(port)),
         permission_hardening,
     };
-    let ai_route_generation = state
-        .ai_relay
-        .as_ref()
-        .map(|relay| relay.route_generation())
-        .unwrap_or(0);
+
+    let mut state = lock()?;
+    if is_stopping()
+        || state.recovery_in_flight
+        || state.connection_generation != generation
+        || state.child.is_none()
+        || state.target_fingerprint.as_deref() != Some(target_fingerprint.as_str())
+    {
+        return Err("bridgeUnavailable".into());
+    }
+    if remote_changed {
+        if adapter.id() == tool_adapter::RemoteToolId::Codex {
+            state.summary.codex_profile_state = settings::ProfileSyncState::RemoteChanged;
+        } else if adapter.id() == tool_adapter::RemoteToolId::Claude {
+            state.summary.claude_profile_state = settings::ProfileSyncState::RemoteChanged;
+        }
+    }
     state.pending = Some(Pending {
         preview: preview.clone(),
         hash,
@@ -199,65 +217,79 @@ pub(super) fn config_preview_locked(
         backup_hash: None,
         target_fingerprint,
         local_profile,
-        connection_generation: state.connection_generation,
+        connection_generation: generation,
         ai_route_generation,
         session_token_fingerprint: Some(token_fingerprint(session_token.as_str())),
     });
     Ok(preview)
 }
 
-pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult<()> {
-    if state.child.is_none() {
-        return Err("bridgeUnavailable".into());
-    }
-    let pending = state
-        .pending
-        .take()
-        .filter(|p| p.preview.id == id && !p.preview.restore)
-        .ok_or("configConflict")?;
-    if state.connection_generation != pending.connection_generation {
-        return Err("configConflict".into());
-    }
-    if state
-        .summary
-        .cc
-        .as_ref()
-        .map(|endpoint| endpoint.remote_port)
-        != Some(pending.port)
-    {
-        return Err("configConflict".into());
-    }
+/// Lock-free production config apply: validates pending + acquires a fenced
+/// `SessionWritePermit` under brief Store lock, runs journal/SSH/readback
+/// OUTSIDE Store lock, and commits only if the session generation is still active.
+pub(super) fn config_apply_live(id: String) -> BridgeResult<()> {
+    let (pending, permit, local_cc, session_token, rec_platform, rec_account, generation) = {
+        let mut state = lock()?;
+        refresh(&mut state);
+        if state.recovery_in_flight || is_stopping() {
+            return Err("restoreInProgress".into());
+        }
+        if state.child.is_none() {
+            return Err("bridgeUnavailable".into());
+        }
+        let pending = state
+            .pending
+            .take()
+            .filter(|p| p.preview.id == id && !p.preview.restore)
+            .ok_or("configConflict")?;
+        if state.connection_generation != pending.connection_generation {
+            return Err("configConflict".into());
+        }
+        let cc = state.summary.cc.clone().ok_or("ccUnavailable")?;
+        if cc.remote_port != pending.port {
+            return Err("configConflict".into());
+        }
+        let ai_relay = state.ai_relay.as_ref().ok_or("ccUnavailable")?;
+        if ai_relay.route_generation() != pending.ai_route_generation {
+            return Err("configConflict".into());
+        }
+        let session_token = ai_relay.token();
+        if pending.session_token_fingerprint.as_deref()
+            != Some(token_fingerprint(session_token.as_str()).as_str())
+        {
+            return Err("configConflict".into());
+        }
+        let permit = acquire_active_write_permit_locked(&state, SessionOpKind::ConfigApply)?;
+        let rec_platform = state.resolved_target_platform();
+        let rec_account = state
+            .summary
+            .target
+            .as_ref()
+            .and_then(|t| t.user.clone())
+            .unwrap_or_default();
+        let generation = state.connection_generation;
+        (
+            pending,
+            permit,
+            cc.local,
+            session_token,
+            rec_platform,
+            rec_account,
+            generation,
+        )
+    };
+
+    permit.check_active()?;
     if ssh::fingerprint(&pending.target_id)? != pending.target_fingerprint {
         return Err("sshConfigChanged".into());
     }
-    if state
-        .summary
-        .cc
-        .as_ref()
-        .is_none_or(|e| !listening(&e.local))
-    {
+    if !listening(&local_cc) {
         return Err("ccUnavailable".into());
     }
     let adapter = tool_adapter::by_id(pending.preview.tool);
-    let ai_relay = state.ai_relay.as_ref().ok_or("ccUnavailable")?;
-    if ai_relay.route_generation() != pending.ai_route_generation {
-        return Err("configConflict".into());
-    }
-    let session_token = ai_relay.token();
-    if pending.session_token_fingerprint.as_deref()
-        != Some(token_fingerprint(session_token.as_str()).as_str())
-    {
-        return Err("configConflict".into());
-    }
-    // DF-A (R03 / F01 / F02): Persist pre-write snapshot & intent BEFORE any remote mutation.
+
+    // DF-A / DF-CLOSE-02: Persist pre-write snapshot & intent BEFORE any remote mutation.
     let now = super::recovery_now_secs();
-    let rec_platform = state.resolved_target_platform();
-    let rec_account = state
-        .summary
-        .target
-        .as_ref()
-        .and_then(|t| t.user.clone())
-        .unwrap_or_default();
     let rec_resource_id = format!("ai-config:{}", pending.preview.tool.as_str());
     let rec_scope = format!("{}:{}", pending.preview.tool.as_str(), pending.preview.path);
     let rec_before = if pending.preview.existing_config {
@@ -272,7 +304,7 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         &rec_account,
         rec_platform,
         &pending.preview.id,
-        state.connection_generation,
+        generation,
         &rec_resource_id,
         super::recovery::ManagedResourceKind::AiToolConfig,
         &rec_scope,
@@ -286,6 +318,10 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         None,
         now,
     )?;
+
+    // Re-check write fence strictly before dispatching the remote write.
+    permit.check_active()?;
+
     let applied = ssh::remote(
         &pending.target_id,
         json!({
@@ -330,13 +366,17 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
             return Err(if rollback().is_ok() {
                 "writeRolledBack"
             } else {
-                record_pending_recovery(
-                    state,
-                    &pending.target_id,
-                    pending.preview.tool,
-                    &pending.preview.path,
-                    "rollbackFailed",
-                );
+                if let Ok(mut state) = lock() {
+                    if state.connection_generation == generation {
+                        record_pending_recovery(
+                            &mut state,
+                            &pending.target_id,
+                            pending.preview.tool,
+                            &pending.preview.path,
+                            "rollbackFailed",
+                        );
+                    }
+                }
                 "rollbackFailed"
             }
             .into());
@@ -353,30 +393,73 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
         return Err(if rollback().is_ok() {
             "writeRolledBack"
         } else {
-            record_pending_recovery(
-                state,
-                &pending.target_id,
-                pending.preview.tool,
-                &pending.preview.path,
-                "rollbackFailed",
-            );
+            if let Ok(mut state) = lock() {
+                if state.connection_generation == generation {
+                    record_pending_recovery(
+                        &mut state,
+                        &pending.target_id,
+                        pending.preview.tool,
+                        &pending.preview.path,
+                        "rollbackFailed",
+                    );
+                }
+            }
             "rollbackFailed"
         }
         .into());
     }
-    clear_pending_recovery(state, &pending.target_id, pending.preview.tool);
-    let _ = rec_journal.mark_applied_with_backup(
+
+    let applied_marker = format!("managedRoute:{applied_hash}");
+    let applied_now = super::recovery_now_secs();
+    // DF-CLOSE-02 (R-04): Never silently swallow journal persistence failures.
+    let _updated_record = match rec_journal.mark_applied_with_backup(
         &pending.target_id,
         rec_platform,
         &rec_resource_id,
-        &format!("managedRoute:{applied_hash}"),
+        &applied_marker,
         Some(backup_hash.to_owned()),
-        super::recovery_now_secs(),
-    );
+        applied_now,
+    ) {
+        Ok(record) => record,
+        Err(journal_err) => {
+            if let Ok(mut state) = lock() {
+                if state.connection_generation == generation {
+                    record_pending_recovery(
+                        &mut state,
+                        &pending.target_id,
+                        pending.preview.tool,
+                        &pending.preview.path,
+                        "journalPersistFailed",
+                    );
+                }
+            }
+            return Err(journal_err);
+        }
+    };
+    if let Ok(profile) = rec_journal.load_profile(&pending.target_id, rec_platform, applied_now) {
+        super::record_verified_session_observation(
+            &pending.target_id,
+            &permit.binding().host_fingerprint,
+            &permit.binding().account,
+            rec_platform,
+            generation,
+            profile.revision,
+            &rec_resource_id,
+            Some(applied_marker),
+            true,
+            applied_now,
+        );
+    }
+
+    let mut state = lock()?;
+    if permit.is_cancelled() || state.connection_generation != generation || state.child.is_none() {
+        return Err("operationCancelled".into());
+    }
+    clear_pending_recovery(&mut state, &pending.target_id, pending.preview.tool);
     tool_adapter::by_id(pending.preview.tool).apply(&mut state.summary);
     if let Some(profile) = pending.local_profile {
         let tool = pending.preview.tool;
-        set_cached_profile(state, Some(profile));
+        set_cached_profile(&mut state, Some(profile));
         if tool == tool_adapter::RemoteToolId::Codex {
             state.summary.codex_profile_state = settings::ProfileSyncState::Synced;
         } else {
@@ -393,13 +476,74 @@ pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult
     Ok(())
 }
 
-pub fn config_restore_preview(target_id: String, tool: String) -> BridgeResult<ConfigPreview> {
-    let adapter = tool_adapter::by_name(&tool)?;
-    let target_fingerprint = ssh::fingerprint(&target_id)?;
-    let mut state = lock()?;
-    if state.profile_syncing.is_some() {
+#[cfg(test)]
+pub(super) fn config_apply_locked(state: &mut Store, id: String) -> BridgeResult<()> {
+    if state.recovery_in_flight || is_stopping() {
+        return Err("restoreInProgress".into());
+    }
+    if state.child.is_none() {
+        return Err("bridgeUnavailable".into());
+    }
+    let pending = state
+        .pending
+        .take()
+        .filter(|p| p.preview.id == id && !p.preview.restore)
+        .ok_or("configConflict")?;
+    if state.connection_generation != pending.connection_generation {
         return Err("configConflict".into());
     }
+    if state
+        .summary
+        .cc
+        .as_ref()
+        .map(|endpoint| endpoint.remote_port)
+        != Some(pending.port)
+    {
+        return Err("configConflict".into());
+    }
+    if ssh::fingerprint(&pending.target_id)? != pending.target_fingerprint {
+        return Err("sshConfigChanged".into());
+    }
+    if state
+        .summary
+        .cc
+        .as_ref()
+        .is_none_or(|e| !listening(&e.local))
+    {
+        return Err("ccUnavailable".into());
+    }
+    let ai_relay = state.ai_relay.as_ref().ok_or("ccUnavailable")?;
+    if ai_relay.route_generation() != pending.ai_route_generation {
+        return Err("configConflict".into());
+    }
+    let session_token = ai_relay.token();
+    if pending.session_token_fingerprint.as_deref()
+        != Some(token_fingerprint(session_token.as_str()).as_str())
+    {
+        return Err("configConflict".into());
+    }
+    Err("bridgeUnavailable".into())
+}
+
+pub fn config_restore_preview(target_id: String, tool: String) -> BridgeResult<ConfigPreview> {
+    let adapter = tool_adapter::by_name(&tool)?;
+    let (generation, ai_route_generation) = {
+        let state = lock()?;
+        if state.recovery_in_flight || is_stopping() {
+            return Err("restoreInProgress".into());
+        }
+        if state.profile_syncing.is_some() {
+            return Err("configConflict".into());
+        }
+        (
+            state.connection_generation,
+            state
+                .ai_relay
+                .as_ref()
+                .map_or(0, |relay| relay.route_generation()),
+        )
+    };
+    let target_fingerprint = ssh::fingerprint(&target_id)?;
     let value = ssh::remote(
         &target_id,
         json!({"operation":"restore-preview","tool":adapter.id().as_str()}),
@@ -429,19 +573,22 @@ pub fn config_restore_preview(target_id: String, tool: String) -> BridgeResult<C
         version: String::new(),
         launch: String::new(),
     };
+    let expected_hash = value["expectedHash"].as_str().ok_or("remoteFailed")?.into();
+    let backup_hash = Some(value["backupHash"].as_str().ok_or("remoteFailed")?.into());
+    let mut state = lock()?;
+    if state.recovery_in_flight || is_stopping() || state.connection_generation != generation {
+        return Err("restoreInProgress".into());
+    }
     state.pending = Some(Pending {
         preview: preview.clone(),
         target_id,
         port: 25721,
-        hash: value["expectedHash"].as_str().ok_or("remoteFailed")?.into(),
-        backup_hash: Some(value["backupHash"].as_str().ok_or("remoteFailed")?.into()),
+        hash: expected_hash,
+        backup_hash,
         target_fingerprint,
         local_profile: None,
-        connection_generation: state.connection_generation,
-        ai_route_generation: state
-            .ai_relay
-            .as_ref()
-            .map_or(0, |relay| relay.route_generation()),
+        connection_generation: generation,
+        ai_route_generation,
         session_token_fingerprint: None,
     });
     Ok(preview)
@@ -452,14 +599,62 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
         return Err("confirmationRequired".into());
     }
     let _operation = crate::desktop::updates::bridge_operation()?;
-    let mut state = lock()?;
-    let pending = state
-        .pending
-        .take()
-        .filter(|p| p.preview.id == id && p.preview.restore)
-        .ok_or("configConflict")?;
+    let (pending, active_permit, _historical_guard, rec_platform, generation) = {
+        let mut state = lock()?;
+        if is_stopping() {
+            return Err("bridgeUnavailable".into());
+        }
+        let pending = state
+            .pending
+            .take()
+            .filter(|p| p.preview.id == id && p.preview.restore)
+            .ok_or("configConflict")?;
+        let is_active_target = state.has_active_transport()
+            && state.summary.target.as_ref().map(|t| t.id.as_str())
+                == Some(pending.target_id.as_str());
+        let (active_permit, historical_guard) = if is_active_target {
+            if state.recovery_in_flight {
+                return Err("restoreInProgress".into());
+            }
+            (
+                Some(acquire_active_write_permit_locked(
+                    &state,
+                    SessionOpKind::ConfigRestore,
+                )?),
+                None,
+            )
+        } else {
+            (
+                None,
+                Some(
+                    store()
+                        .ops
+                        .try_acquire_device_recovery(&pending.target_id)?,
+                ),
+            )
+        };
+        let rec_platform = if is_active_target {
+            state.resolved_target_platform()
+        } else {
+            super::recovery::TargetPlatformKind::Linux
+        };
+        (
+            pending,
+            active_permit,
+            historical_guard,
+            rec_platform,
+            state.connection_generation,
+        )
+    };
+
+    if let Some(permit) = active_permit.as_ref() {
+        permit.check_active()?;
+    }
     if ssh::fingerprint(&pending.target_id)? != pending.target_fingerprint {
         return Err("sshConfigChanged".into());
+    }
+    if let Some(permit) = active_permit.as_ref() {
+        permit.check_active()?;
     }
     if let Err(code) = ssh::remote(
         &pending.target_id,
@@ -473,27 +668,37 @@ pub fn config_restore(id: String, confirmed: bool) -> BridgeResult<()> {
     ) {
         // Remote unreachable or external edit conflict -> retain CleanupPending
         // recovery record and never claim remote cleanup succeeded (D12).
-        record_pending_recovery(
-            &mut state,
-            &pending.target_id,
-            pending.preview.tool,
-            &pending.preview.path,
-            &code,
-        );
+        if let Ok(mut state) = lock() {
+            if state.connection_generation == generation {
+                record_pending_recovery(
+                    &mut state,
+                    &pending.target_id,
+                    pending.preview.tool,
+                    &pending.preview.path,
+                    &code,
+                );
+            }
+        }
         return Err(code);
     }
+    let rec_journal = super::recovery::RecoveryJournal::open_default()?;
+    let rec_resource_id = format!("ai-config:{}", pending.preview.tool.as_str());
+    rec_journal.mark_restored(
+        &pending.target_id,
+        rec_platform,
+        &rec_resource_id,
+        super::recovery_now_secs(),
+    )?;
+
+    let mut state = lock()?;
     clear_pending_recovery(&mut state, &pending.target_id, pending.preview.tool);
-    if let Ok(rec_journal) = super::recovery::RecoveryJournal::open_default() {
-        let rec_platform = state.resolved_target_platform();
-        let rec_resource_id = format!("ai-config:{}", pending.preview.tool.as_str());
-        let _ = rec_journal.mark_restored(
-            &pending.target_id,
-            rec_platform,
-            &rec_resource_id,
-            super::recovery_now_secs(),
-        );
-    }
-    if state.summary.target.as_ref().map(|target| &target.id) == Some(&pending.target_id) {
+    let permit_still_current = active_permit
+        .as_ref()
+        .is_none_or(|permit| !permit.is_cancelled())
+        && state.connection_generation == generation;
+    if permit_still_current
+        && state.summary.target.as_ref().map(|target| &target.id) == Some(&pending.target_id)
+    {
         cancel_tool_profile_sync(&mut state, pending.preview.tool);
         if !state.disabled_tools.contains(&pending.preview.tool) {
             state.disabled_tools.push(pending.preview.tool);

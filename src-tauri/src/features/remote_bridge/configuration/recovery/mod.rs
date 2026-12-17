@@ -10,6 +10,7 @@ pub mod engine;
 pub mod journal;
 pub mod known_hosts;
 pub mod model;
+pub mod observation_cache;
 pub mod platform_policy;
 pub mod target_finalize;
 
@@ -31,18 +32,22 @@ use std::{collections::HashMap, path::PathBuf};
 
 /// Short-lived authoritative preview plan entry held inside existing
 /// `remote_bridge::Store` so confirmation validates exact plan ID, digest,
-/// identity, generation/revision, and TTL without creating a parallel store.
+/// identity (`host_fingerprint`), authorization state, risks, generation/revision,
+/// and TTL without creating a parallel store (DF-CLOSE-03 / R-05).
 #[derive(Debug, Clone)]
 pub struct CachedRestorePlan {
     pub plan_id: String,
     pub device_id: String,
+    pub host_fingerprint: String,
     pub platform: TargetPlatformKind,
     pub generation: u64,
     pub journal_revision: u64,
     pub is_live_session: bool,
+    pub authorization_active: bool,
     pub mode: ExitRestoreMode,
     pub plan_digest: String,
     pub record_set_digest: String,
+    pub preview_risks: Vec<model::RecoveryRisk>,
     pub observed_at: u64,
     pub expires_at: u64,
     pub observations: HashMap<String, ObservedResource>,

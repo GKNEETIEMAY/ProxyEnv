@@ -654,11 +654,38 @@ pub fn views() -> BridgeResult<Vec<SkillView>> {
 }
 
 pub fn enable(id: String) -> BridgeResult<SkillView> {
-    let (target, fingerprint) = connected_target()?;
-    enable_on_target(id, &target, &fingerprint)
+    let (target, fingerprint, permit) = {
+        let mut state = super::lock()?;
+        super::refresh(&mut state);
+        if state.child.is_none() {
+            return Err("bridgeUnavailable".into());
+        }
+        let target = state
+            .summary
+            .target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .ok_or("bridgeUnavailable")?;
+        let fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+        let permit = super::acquire_active_write_permit_locked(
+            &state,
+            super::session_ops::SessionOpKind::SkillEnable,
+        )?;
+        (target, fingerprint, permit)
+    };
+    permit.check_active()?;
+    enable_on_target(id, &target, &fingerprint, Some(&permit))
 }
 
-fn enable_on_target(id: String, target: &str, fingerprint: &str) -> BridgeResult<SkillView> {
+fn enable_on_target(
+    id: String,
+    target: &str,
+    fingerprint: &str,
+    permit: Option<&super::session_ops::SessionWritePermit>,
+) -> BridgeResult<SkillView> {
+    if let Some(permit) = permit {
+        permit.check_active()?;
+    }
     let skill = by_id(&id)?;
     let binding = ssh::BoundTarget::capture_connected(target, fingerprint)?;
     runtime()
@@ -708,6 +735,9 @@ fn enable_on_target(id: String, target: &str, fingerprint: &str) -> BridgeResult
         None,
         rec_now,
     )?;
+    if let Some(permit) = permit {
+        permit.check_active()?;
+    }
     project(&binding, &skill)?;
     let mut store = load_store()?;
     if !store.enabled.contains(&id) {
@@ -730,13 +760,28 @@ fn enable_on_target(id: String, target: &str, fingerprint: &str) -> BridgeResult
         metadata_stamp(&skill).ok(),
         SkillProjectionState::Synced,
     );
-    let _ = rec_journal.mark_applied(
+    let applied_now = super::recovery_now_secs();
+    let _updated_record = rec_journal.mark_applied(
         target,
         rec_platform,
         &rec_resource_id,
         &rec_written,
-        super::recovery_now_secs(),
-    );
+        applied_now,
+    )?;
+    if let Ok(profile) = rec_journal.load_profile(target, rec_platform, applied_now) {
+        super::record_verified_session_observation(
+            target,
+            fingerprint,
+            &rec_account,
+            rec_platform,
+            rec_gen,
+            profile.revision,
+            &rec_resource_id,
+            Some(rec_written),
+            true,
+            applied_now,
+        );
+    }
     let mut view = skill.view;
     view.enabled = true;
     view.state = SkillProjectionState::Synced;
@@ -744,7 +789,26 @@ fn enable_on_target(id: String, target: &str, fingerprint: &str) -> BridgeResult
 }
 
 pub fn disable(id: String) -> BridgeResult<SkillView> {
-    let (target, fingerprint) = connected_target()?;
+    let (target, fingerprint, permit) = {
+        let mut state = super::lock()?;
+        super::refresh(&mut state);
+        if state.child.is_none() {
+            return Err("bridgeUnavailable".into());
+        }
+        let target = state
+            .summary
+            .target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .ok_or("bridgeUnavailable")?;
+        let fingerprint = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+        let permit = super::acquire_active_write_permit_locked(
+            &state,
+            super::session_ops::SessionOpKind::SkillDisable,
+        )?;
+        (target, fingerprint, permit)
+    };
+    permit.check_active()?;
     remove_projection(id, true, &target, &fingerprint)
 }
 
@@ -981,6 +1045,22 @@ fn monitor_once() -> BridgeResult<()> {
             .map(|skill| skill.view.id)
             .collect::<BTreeSet<_>>();
         for id in missing.into_iter().filter(|id| !current_ids.contains(id)) {
+            let permit = {
+                let state = super::lock()?;
+                if state.child.is_none()
+                    || state.summary.target.as_ref().map(|t| t.id.as_str()) != Some(target.as_str())
+                    || state.target_fingerprint.as_deref() != Some(fingerprint.as_str())
+                {
+                    return Ok(());
+                }
+                super::acquire_active_write_permit_locked(
+                    &state,
+                    super::session_ops::SessionOpKind::SkillDisable,
+                )?
+            };
+            if permit.check_active().is_err() {
+                return Ok(());
+            }
             match remove_projection(id.clone(), false, &target, &fingerprint) {
                 Ok(_) => {}
                 Err(code) => remember(
@@ -1022,7 +1102,20 @@ fn monitor_once() -> BridgeResult<()> {
         if !needs_sync {
             continue;
         }
-        match enable_on_target(id.clone(), &target, &fingerprint) {
+        let permit = {
+            let state = super::lock()?;
+            if state.child.is_none()
+                || state.summary.target.as_ref().map(|t| t.id.as_str()) != Some(target.as_str())
+                || state.target_fingerprint.as_deref() != Some(fingerprint.as_str())
+            {
+                return Ok(());
+            }
+            super::acquire_active_write_permit_locked(
+                &state,
+                super::session_ops::SessionOpKind::SkillEnable,
+            )?
+        };
+        match enable_on_target(id.clone(), &target, &fingerprint, Some(&permit)) {
             Ok(_) => {
                 enabled.insert(id.clone());
                 just_projected.insert(id.clone());
@@ -1081,6 +1174,22 @@ fn monitor_once() -> BridgeResult<()> {
                 continue;
             }
         };
+        let permit = {
+            let state = super::lock()?;
+            if state.child.is_none()
+                || state.summary.target.as_ref().map(|t| t.id.as_str()) != Some(target.as_str())
+                || state.target_fingerprint.as_deref() != Some(fingerprint.as_str())
+            {
+                return Ok(());
+            }
+            super::acquire_active_write_permit_locked(
+                &state,
+                super::session_ops::SessionOpKind::SkillEnable,
+            )?
+        };
+        if permit.check_active().is_err() {
+            return Ok(());
+        }
         let result = ssh::BoundTarget::capture_connected(&target, &fingerprint)
             .and_then(|binding| project(&binding, &skill));
         match result {
