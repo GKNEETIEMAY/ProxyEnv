@@ -31,7 +31,7 @@ export function formatDiagnosticReport(data: DiagnosticReportData, copy: Copy): 
   const variables = data.managedVariables.map(variable => data.os === "windows" ? variableNames[variable] : variableNames[variable].toLowerCase());
   const os = ({ windows: "Windows", macos: "macOS", linux: "Linux" } as Record<string, string>)[data.os] ?? unknown;
   const bridge = data.remoteBridge;
-  const runtime = {pending:copy.rbAdvPending, preparing:copy.rbAdvPreparing, ready:copy.rbAdvReady, warning:copy.rbAdvWarning};
+  const runtime = {pending:copy.rbAdvPending, preparing:copy.rbAdvPreparing, launched:copy.rbAdvLaunched, ready:copy.rbAdvReady, warning:copy.rbAdvWarning};
   const errorCategory = bridgeErrorLabels(copy);
   const proof = {notTested:copy.rbAdvNotVerified, testing:copy.rbCheckChecking, passed:copy.rbAdvVerified, failed:copy.rbAdvFailed};
   const bridgeDetails:string[] = [];
@@ -58,7 +58,7 @@ export function formatDiagnosticReport(data: DiagnosticReportData, copy: Copy): 
       if (observation.durationMs !== null) bridgeDetails.push(field(`${name} · ${copy.rbAdvDuration}`, `${observation.durationMs} ms`));
       if (observation.errorCode) bridgeDetails.push(field(`${name} · ${copy.rbAdvErrorCategory}`, errorCategory[observation.errorCode]));
     }
-    const phases = new Set(["bridge.prepare","ssh.authenticate","coreBridge.total","bridge.forwardReady","bridge.total","sessionEnv.apply","vscodeNetwork.refresh","codex.status","codex.preview","codex.apply","claude.status","claude.preview","claude.apply","postConnect.total"]);
+    const phases = new Set(["bridge.prepare","ssh.authenticate","coreBridge.total","bridge.forwardReady","bridge.total","sessionEnv.apply","vscodeNetwork.refresh","vscode.sshCheck","vscode.ideLaunch","vscode.configWrite","remoteTools.cliDiscover","remoteTools.extensionInspect","codex.status","codex.preview","codex.apply","claude.status","claude.preview","claude.apply","postConnect.total"]);
     for (const timing of bridge.phaseTimings ?? []) {
       const outcome = ({success:copy.rbAdvSuccess, failed:copy.rbAdvFailed, unsupported:copy.rbAdvNotSupported} as Record<string,string>)[timing.outcome] ?? unknown;
       bridgeDetails.push(field(`${copy.rbAdvPhase} · ${phases.has(timing.phase) ? timing.phase : unknown}`, `${timing.durationMs} ms · ${outcome}`));

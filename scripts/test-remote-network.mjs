@@ -353,9 +353,10 @@ test('general proxy credentials are absent and VS Code uses managed setup', () =
   assert.doesNotMatch(commands, /remote_bridge_proxy_password|proxyCredentialCopy/);
   assert.match(commands, /bridge::open_vscode\(target_id\)/);
   const bridge = fs.readFileSync('src-tauri/src/features/remote_bridge/mod.rs', 'utf8');
-  assert.match(bridge, /vscode_network::apply\(/);
+  assert.match(bridge, /vscode_network::apply_fenced\(/);
+  assert.match(bridge, /should_apply_vscode_network\(/);
   assert.match(bridge, /ai_relay[\s\S]*\.or\(state\.proxy_relay\.as_ref\(\)\)/);
-  assert.match(bridge, /let relay_cleanup\s*=\s*close_bridge_relays\([\s\S]*?let vscode_restore_error = restore_vscode_network/);
+  assert.match(bridge, /let relay_cleanup\s*=\s*close_bridge_relays\([\s\S]*?vscode_network::restore_for_session/);
   assert.match(bridge, /let relays = \[state\.ai_relay\.take\(\), state\.proxy_relay\.take\(\)\];[\s\S]*?relay\.revoke\(\);[\s\S]*?relay\.close_until\(deadline\)/);
   const network = fs.readFileSync('src-tauri/src/features/remote_bridge/integrations/vscode_network.rs', 'utf8');
   assert.doesNotMatch(network, /sessionToken|proxyAuthorization|relay\.token/);

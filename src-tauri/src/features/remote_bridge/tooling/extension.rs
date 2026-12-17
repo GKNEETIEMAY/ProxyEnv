@@ -1,7 +1,28 @@
-use super::{lock, refresh, ssh, BridgeResult};
+use super::{
+    acquire_active_write_permit_locked, is_stopping, lock, refresh, session_ops::SessionOpKind,
+    ssh, store, task_scheduler, vscode_network, BridgeResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+struct CachedExtensionInspection {
+    alias: String,
+    fingerprint: String,
+    generation: u64,
+    observed_at: Instant,
+    inspection: Inspection,
+}
+
+static EXTENSION_DISCOVERY_CACHE: OnceLock<Mutex<Option<CachedExtensionInspection>>> =
+    OnceLock::new();
+
+fn extension_cache() -> &'static Mutex<Option<CachedExtensionInspection>> {
+    EXTENSION_DISCOVERY_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,6 +91,8 @@ pub(super) struct Pending {
     context_hash: String,
     expected_hash: String,
     journal_hash: String,
+    account: String,
+    connection_generation: u64,
     created: Instant,
 }
 fn valid_hash(value: &str) -> bool {
@@ -188,14 +211,79 @@ pub fn inspect(alias: String) -> BridgeResult<Inspection> {
 }
 
 // No store lock: discovery and configuration already guard their own generation.
+// DF-CLOSE-07 / R-12: Dedupe, rate-limit, and cache remote extension inspection
+// (10s TTL per alias + fingerprint + generation) and yield immediately if the
+// session generation is frozen/disconnected so VPS CPU/I/O is never spammed.
 pub(super) fn discover(alias: &str) -> BridgeResult<Inspection> {
     let fingerprint = ssh::fingerprint(alias)?;
+    let active_generation = lock()
+        .ok()
+        .filter(|s| {
+            s.child.is_some()
+                && s.summary
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.id == alias)
+        })
+        .map(|s| s.connection_generation);
+    if let Some(gen) = active_generation {
+        if store().ops.is_generation_frozen(gen) {
+            return Err("operationCancelled".into());
+        }
+    }
+    let cache_gen = active_generation.unwrap_or(0);
+    if let Ok(guard) = extension_cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.alias == alias
+                && cached.fingerprint == fingerprint
+                && cached.generation == cache_gen
+                && cached.observed_at.elapsed() <= Duration::from_secs(10)
+            {
+                return Ok(cached.inspection.clone());
+            }
+        }
+    }
+    let mut sched_guard = match store().scheduler.try_acquire(
+        format!("extension-inspect:{alias}"),
+        task_scheduler::TaskPriority::Low,
+        active_generation,
+        Some(Duration::from_secs(5)),
+        &store().ops,
+    ) {
+        Ok(guard) => guard,
+        Err(task_scheduler::ScheduleSkipReason::FrozenOrStopping) => {
+            return Err("operationCancelled".into());
+        }
+        Err(_) => {
+            if let Ok(guard) = extension_cache().lock() {
+                if let Some(cached) = guard.as_ref() {
+                    if cached.alias == alias
+                        && cached.fingerprint == fingerprint
+                        && cached.generation == cache_gen
+                    {
+                        return Ok(cached.inspection.clone());
+                    }
+                }
+            }
+            return Err("bridgeBusy".into());
+        }
+    };
     let inspection = checked_inspection(ssh::extension_remote(
         alias,
         &json!({"operation":"inspect"}),
     )?)?;
     if ssh::fingerprint(alias)? != fingerprint {
         return Err("sshConfigChanged".into());
+    }
+    sched_guard.mark_completed();
+    if let Ok(mut guard) = extension_cache().lock() {
+        *guard = Some(CachedExtensionInspection {
+            alias: alias.to_owned(),
+            fingerprint,
+            generation: cache_gen,
+            observed_at: Instant::now(),
+            inspection: inspection.clone(),
+        });
     }
     Ok(inspection)
 }
@@ -263,27 +351,52 @@ pub fn preview(selection: Selection) -> BridgeResult<Preview> {
     {
         return Err("invalidRequest".into());
     }
-    let mut state = lock()?;
-    refresh(&mut state);
-    state.extension_pending = None;
-    let fingerprint = ssh::fingerprint(&selection.alias)?;
-    let port = if selection.restore {
-        25721
-    } else {
-        if state.child.is_none()
-            || state.summary.target.as_ref().map(|target| &target.id) != Some(&selection.alias)
-        {
-            return Err("bridgeUnavailable".into());
+    let (generation, expected_fingerprint, port, local_cc, account) = {
+        let mut state = lock()?;
+        refresh(&mut state);
+        if state.recovery_in_flight || is_stopping() {
+            return Err("restoreInProgress".into());
         }
-        if state.target_fingerprint.as_ref() != Some(&fingerprint) {
+        state.extension_pending = None;
+        let account = state
+            .summary
+            .target
+            .as_ref()
+            .filter(|t| t.id == selection.alias)
+            .and_then(|t| t.user.clone())
+            .unwrap_or_default();
+        if selection.restore {
+            (state.connection_generation, None, 25721, None, account)
+        } else {
+            if state.child.is_none()
+                || state.summary.target.as_ref().map(|target| &target.id) != Some(&selection.alias)
+            {
+                return Err("bridgeUnavailable".into());
+            }
+            let expected_fp = state.target_fingerprint.clone().ok_or("sshConfigChanged")?;
+            let endpoint = state.summary.cc.clone().ok_or("ccUnavailable")?;
+            (
+                state.connection_generation,
+                Some(expected_fp),
+                endpoint.remote_port,
+                Some(endpoint.local),
+                account,
+            )
+        }
+    };
+
+    let fingerprint = ssh::fingerprint(&selection.alias)?;
+    if let Some(expected_fp) = expected_fingerprint.as_deref() {
+        if fingerprint != expected_fp {
             return Err("sshConfigChanged".into());
         }
-        let endpoint = state.summary.cc.as_ref().ok_or("ccUnavailable")?;
-        if !super::listening(&endpoint.local) {
+    }
+    if let Some(local) = local_cc.as_ref() {
+        if !super::listening(local) {
             return Err("ccUnavailable".into());
         }
-        endpoint.remote_port
-    };
+    }
+
     let inspection = checked_inspection(ssh::extension_remote(
         &selection.alias,
         &json!({"operation":"inspect"}),
@@ -365,12 +478,23 @@ pub fn preview(selection: Selection) -> BridgeResult<Preview> {
         restore: selection.restore,
         login_prompt_change,
     };
+    let mut state = lock()?;
+    if is_stopping() || state.recovery_in_flight || state.connection_generation != generation {
+        return Err("restoreInProgress".into());
+    }
+    let effective_account = if account.is_empty() {
+        inspection.user
+    } else {
+        account
+    };
     state.extension_pending = Some(Pending {
         preview: preview.clone(),
         fingerprint,
         context_hash: inspection.context_hash,
         expected_hash,
         journal_hash,
+        account: effective_account,
+        connection_generation: generation,
         created: Instant::now(),
     });
     Ok(preview)
@@ -379,29 +503,103 @@ pub fn apply(id: String, confirmed: bool) -> BridgeResult<()> {
     if !confirmed {
         return Err("confirmationRequired".into());
     }
-    let mut state = lock()?;
-    refresh(&mut state);
-    let pending = state
-        .extension_pending
-        .take()
-        .filter(|p| p.preview.id == id && p.created.elapsed() < Duration::from_secs(300))
-        .ok_or("configConflict")?;
+    let (pending, active_permit, _historical_guard, local_cc, generation) = {
+        let mut state = lock()?;
+        refresh(&mut state);
+        if is_stopping() {
+            return Err("bridgeUnavailable".into());
+        }
+        let pending = state
+            .extension_pending
+            .take()
+            .filter(|p| p.preview.id == id && p.created.elapsed() < Duration::from_secs(300))
+            .ok_or("configConflict")?;
+        if !pending.preview.restore {
+            if state.recovery_in_flight {
+                return Err("restoreInProgress".into());
+            }
+            if state.connection_generation != pending.connection_generation
+                || state.child.is_none()
+                || state.summary.target.as_ref().map(|target| &target.id)
+                    != Some(&pending.preview.alias)
+                || state.target_fingerprint.as_ref() != Some(&pending.fingerprint)
+            {
+                return Err("bridgeUnavailable".into());
+            }
+            let endpoint = state.summary.cc.clone().ok_or("ccUnavailable")?;
+            if endpoint.remote_port != pending.preview.port {
+                return Err("ccUnavailable".into());
+            }
+            let permit = acquire_active_write_permit_locked(&state, SessionOpKind::ExtensionApply)?;
+            (
+                pending,
+                Some(permit),
+                None,
+                Some(endpoint.local),
+                state.connection_generation,
+            )
+        } else {
+            let is_active = state.has_active_transport()
+                && state.summary.target.as_ref().map(|target| &target.id)
+                    == Some(&pending.preview.alias);
+            let (permit, hist) = if is_active {
+                if state.recovery_in_flight {
+                    return Err("restoreInProgress".into());
+                }
+                (
+                    Some(acquire_active_write_permit_locked(
+                        &state,
+                        SessionOpKind::ExtensionRestore,
+                    )?),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    Some(
+                        store()
+                            .ops
+                            .try_acquire_device_recovery(&pending.preview.alias)?,
+                    ),
+                )
+            };
+            (pending, permit, hist, None, state.connection_generation)
+        }
+    };
+
+    if let Some(permit) = active_permit.as_ref() {
+        permit.check_active()?;
+    }
     if ssh::fingerprint(&pending.preview.alias)? != pending.fingerprint {
         return Err("sshConfigChanged".into());
     }
-    if !pending.preview.restore {
-        if state.child.is_none()
-            || state.summary.target.as_ref().map(|target| &target.id)
-                != Some(&pending.preview.alias)
-            || state.target_fingerprint.as_ref() != Some(&pending.fingerprint)
-        {
-            return Err("bridgeUnavailable".into());
-        }
-        let endpoint = state.summary.cc.as_ref().ok_or("ccUnavailable")?;
-        if endpoint.remote_port != pending.preview.port || !super::listening(&endpoint.local) {
+    if let Some(local) = local_cc.as_ref() {
+        if !super::listening(local) {
             return Err("ccUnavailable".into());
         }
     }
+
+    // DF-CLOSE-01 (R-07): Coordinate Claude extension edits on remote
+    // `Machine/settings.json` with `vscode_network` using the exact same
+    // per-target+account resource mutex so concurrent edits never collide.
+    let settings_mutex = if pending.preview.tool == "claude" {
+        Some(store().ops.remote_resource_mutex(
+            &pending.preview.alias,
+            &pending.account,
+            vscode_network::VSCODE_MACHINE_SETTINGS_RESOURCE_SCOPE,
+        )?)
+    } else {
+        None
+    };
+    let _settings_guard = match settings_mutex.as_ref() {
+        Some(mutex) => Some(mutex.lock().map_err(|_| "stateUnavailable")?),
+        None => None,
+    };
+
+    if let Some(permit) = active_permit.as_ref() {
+        permit.check_active()?;
+    }
+
     let value = ssh::extension_remote(
         &pending.preview.alias,
         &json!({
@@ -413,7 +611,15 @@ pub fn apply(id: String, confirmed: bool) -> BridgeResult<()> {
     if value["configured"] != !pending.preview.restore {
         return Err("verifyFailed".into());
     }
-    if state.summary.target.as_ref().map(|target| &target.id) == Some(&pending.preview.alias) {
+
+    let mut state = lock()?;
+    let permit_still_current = active_permit
+        .as_ref()
+        .is_none_or(|permit| !permit.is_cancelled())
+        && state.connection_generation == generation;
+    if permit_still_current
+        && state.summary.target.as_ref().map(|target| &target.id) == Some(&pending.preview.alias)
+    {
         let status = Some(
             if pending.preview.restore {
                 "notConfigured"

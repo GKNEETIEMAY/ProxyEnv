@@ -5,7 +5,8 @@ import type { RemoteToolId } from "./tool-adapters";
 export interface BridgeSummary { reconnectState?: "idle" | "waiting" | "retrying" | "attentionRequired" }
 export type BridgeStatus = "disconnected" | "connecting" | "connected" | "stale" | "unavailable" | "error";
 export type PostConnectStatus = "idle" | "preparing" | "ready" | "partial";
-export type RemoteRuntimeState = "pending" | "preparing" | "ready" | "warning";
+export type RemoteRuntimeState = "pending" | "preparing" | "launched" | "ready" | "warning";
+export type VscodeNetworkPolicy = "followActiveProxy" | "directServerNetwork" | "preserveExisting";
 export interface PhaseTiming { phase:string; durationMs:number; outcome:string }
 export type DiagnosticState = "notTested" | "testing" | "passed" | "failed";
 export type BridgeErrorCategory = "network" | "ssh" | "authentication" | "conflict" | "unsupported" | "unavailable" | "invalidResponse" | "invalidLocalProfile" | "localRouteInactive" | "unsafePath" | "dependencyMissing" | "writeFailed" | "verificationFailed" | "rolledBack" | "rollbackFailed" | "unknown";
@@ -42,7 +43,7 @@ export interface RemoteToolState { id: RemoteToolId; displayName: string; config
 export type ProfileSyncState = "disabled" | "notStarted" | "synced" | "localChanged" | "remoteChanged" | "conflict" | "invalidLocalProfile" | "remoteUnavailable" | "restartRequired";
 export interface RemoteBridgeModelSettings { followLocalCodexProfile:boolean; profileState:ProfileSyncState; model:string|null; profileHash:string|null }
 export interface ToolVerificationResult { tool: RemoteToolId; verification: RemoteToolVerification }
-export interface BridgeSummary { status: BridgeStatus; target: RemoteTarget | null; proxy: BridgeEndpoint | null; runtimeExpectedProxyPort?: number | null; runtimeProxyMatch?: UserProxyPortState; cc: BridgeEndpoint | null; proxyStatus: BridgeStatus | null; ccStatus: BridgeStatus | null; activeProxyRevision: number | null; environment: string; codexConfigured: boolean; claudeConfigured: boolean; codexProfileState?: ProfileSyncState; claudeProfileState?: ProfileSyncState; tools?: RemoteToolState[]; codexExtension?: string | null; claudeExtension?: string | null; error: string | null; sshAuth: SshAuthState; postConnectStatus?:PostConnectStatus; sessionEnvironmentState?:RemoteRuntimeState; vscodeState?:RemoteRuntimeState; codexState?:RemoteRuntimeState; claudeState?:RemoteRuntimeState; skillsState?:RemoteRuntimeState; postConnectError?:string|null; timings?:PhaseTiming[] }
+export interface BridgeSummary { status: BridgeStatus; target: RemoteTarget | null; proxy: BridgeEndpoint | null; runtimeExpectedProxyPort?: number | null; runtimeProxyMatch?: UserProxyPortState; cc: BridgeEndpoint | null; proxyStatus: BridgeStatus | null; ccStatus: BridgeStatus | null; activeProxyRevision: number | null; environment: string; codexConfigured: boolean; claudeConfigured: boolean; codexProfileState?: ProfileSyncState; claudeProfileState?: ProfileSyncState; tools?: RemoteToolState[]; codexExtension?: string | null; claudeExtension?: string | null; error: string | null; sshAuth: SshAuthState; postConnectStatus?:PostConnectStatus; sessionEnvironmentState?:RemoteRuntimeState; vscodeState?:RemoteRuntimeState; vscodeNetworkPolicy?:VscodeNetworkPolicy; codexState?:RemoteRuntimeState; claudeState?:RemoteRuntimeState; skillsState?:RemoteRuntimeState; postConnectError?:string|null; timings?:PhaseTiming[] }
 export interface BridgeRequest { targetId: string; proxyPort: number | null; ccPort: number | null; ccLocalPort: number; expectedRevision: number }
 export type TargetPlatform = "linux" | "windows" | "unknown" | "unsupported";
 export type WindowsApprovalState = "unreviewed" | "approved" | "expired" | "revoked";
@@ -405,6 +406,7 @@ export const remoteBackend = {
   configRestore: (id: string) => invoke<void>("remote_bridge_config_restore", { id, confirmed:true }),
   toolVerify: (tool: RemoteToolId) => invoke<ToolVerificationResult>("remote_bridge_tool_verify", { tool }),
   openVscode: (targetId:string) => invoke<string | null>("remote_bridge_open_vscode",{targetId}),
+  setVscodeNetworkPolicy: (policy: VscodeNetworkPolicy) => invoke<BridgeSummary>("remote_bridge_set_vscode_network_policy", { policy }),
   openVscodeSettings: () => invoke<void>("remote_bridge_open_vscode_settings"),
   revealTargetConfig: (targetId:string) => invoke<void>("remote_bridge_reveal_target_config",{targetId}),
   openTargetConfig: (targetId:string) => invoke<void>("remote_bridge_open_target_config",{targetId}),

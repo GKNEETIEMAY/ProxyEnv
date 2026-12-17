@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import type { CheckState } from "../../../shared/types";
 import type { RemoteBridgeCopy } from "../../../shared/i18n/remote-bridge";
-import { remoteBackend, type BridgeEvent, type BridgeSummary, type RemoteRuntimeState } from "../state";
+import { remoteBackend, type BridgeEvent, type BridgeSummary, type RemoteRuntimeState, type VscodeNetworkPolicy } from "../state";
 import { diagnosticCheckState, toolInstallationRows } from "../overview-presentation";
 import { bridgeErrorLabels, bridgeEventStatus } from "../event-presentation";
 import { remoteToolAdapters } from "../tool-adapters";
@@ -15,7 +15,7 @@ import { useNotification } from "../../../shared/state/notifications";
 // Operate: inherit the warm Overview vocabulary; separate preparation, proof and risk.
 // Two columns at desktop widths; all actions use the page's existing command handlers.
 const props = defineProps<{ copy:RemoteBridgeCopy; summary:BridgeSummary; busy:boolean; connected:boolean; active:boolean; diagnosing:boolean; sessionCommand:string; commandLoading:boolean; copying:boolean; copied:boolean }>();
-const emit = defineEmits<{ copyEnvironment:[]; manualTerminal:[]; openConfig:[]; revealConfig:[]; vscodeSettings:[]; clearCredential:[]; runDiagnostics:[]; openReport:[]; openLogs:[]; restoreRetained:[] }>();
+const emit = defineEmits<{ copyEnvironment:[]; manualTerminal:[]; openConfig:[]; revealConfig:[]; vscodeSettings:[]; vscodeNetworkPolicy:[policy: VscodeNetworkPolicy]; clearCredential:[]; runDiagnostics:[]; openReport:[]; openLogs:[]; restoreRetained:[] }>();
 const timingDialog = ref<HTMLDialogElement>();
 const errorLabels = computed(() => bridgeErrorLabels(props.copy));
 const recentEvents = ref<BridgeEvent[]>([]);
@@ -90,6 +90,7 @@ const proxyOn = computed(() => !!props.summary.proxy && props.summary.proxyStatu
 const aiOn = computed(() => !!props.summary.cc && props.summary.ccStatus === "connected");
 function runtime(state:RemoteRuntimeState|undefined) {
   if (state === "ready") return {state:"healthy" as const,label:props.copy.rbAdvReady};
+  if (state === "launched") return {state:"idle" as const,label:props.copy.rbAdvLaunched};
   if (state === "warning") return {state:"warning" as const,label:props.copy.rbPostConnectPartial};
   if (state === "preparing" || state === "pending") return {state:"checking" as const,label:props.copy.rbCheckChecking};
   return {state:"idle" as const,label:props.copy.rbNotConfigured};
@@ -149,6 +150,18 @@ const installationTools = computed(() => remoteToolAdapters.map(adapter => ({id:
       <div class="advanced-group"><h3><img src="/remote-apps/vscode.ico" alt="" />VS Code Remote</h3>
         <AdvancedStatusRow :label="copy.rbAdvVscodeTerminal" :state="vscode.state" :status="vscode.state === 'healthy' ? copy.rbAdvConfigured : vscode.label" />
         <AdvancedStatusRow :label="copy.rbAdvRuntimePort" :state="port.state" :status="port.label" :help="copy.rbAdvUserProxyHelp" />
+        <label v-if="summary.targetPlatform !== 'windows'" class="advanced-policy-row">
+          <span>{{ copy.rbAdvVscodeNetPolicy }}</span>
+          <select
+            :value="summary.vscodeNetworkPolicy ?? 'followActiveProxy'"
+            :disabled="busy || !connected"
+            @change="emit('vscodeNetworkPolicy', ($event.target as HTMLSelectElement).value as VscodeNetworkPolicy)"
+          >
+            <option value="followActiveProxy">{{ copy.rbAdvVscodeNetFollow }}</option>
+            <option value="directServerNetwork">{{ copy.rbAdvVscodeNetDirect }}</option>
+            <option value="preserveExisting">{{ copy.rbAdvVscodeNetPreserve }}</option>
+          </select>
+        </label>
       </div>
     </section>
 
@@ -274,6 +287,8 @@ const installationTools = computed(() => remoteToolAdapters.map(adapter => ({id:
 .advanced-command > span { color:var(--muted); }
 .advanced-command .advanced-copy { width:32px; height:32px; padding:6px; }
 .advanced-command .advanced-copy.is-copied { color:var(--success); }
+.advanced-policy-row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:6px; font-size:11px; color:var(--muted); }
+.advanced-policy-row select { max-width:58%; height:28px; padding:2px 8px; border:1px solid var(--line); border-radius:8px; background:var(--canvas); color:var(--ink); font-size:11px; }
 .advanced-tool-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
 .advanced-tool-actions button { display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .advanced-tool-actions .is-copied { color:var(--success); }

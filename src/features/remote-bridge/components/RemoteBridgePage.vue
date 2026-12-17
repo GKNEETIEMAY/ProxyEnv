@@ -418,7 +418,7 @@ async function openVscode() {
 function shouldAutoRediscoverOnFocus(): boolean {
   if (props.reviewPreview || !sshConnected.value || busy.value || diagnosing.value || autoDiscoverInFlight) return false;
   if (props.summary.targetPlatform === "windows" || !props.summary.target) return false;
-  if (props.summary.postConnectStatus === "preparing") return false;
+  if (props.summary.postConnectStatus === "preparing" || props.summary.vscodeState === "preparing") return false;
   if (document.querySelector("dialog[open]")) return false;
   const now = Date.now();
   if (now - lastAutoDiscoverAt < AUTO_DISCOVER_COOLDOWN_MS) return false;
@@ -1191,7 +1191,7 @@ onBeforeUnmount(() => {
           <RemoteBridgeAdvancedView v-show="advancedView" :active="advancedView && visible !== false" :copy="copy" :summary="summary" :busy="busy" :connected="sshConnected" :diagnosing="diagnosing" :session-command="sessionCommand" :command-loading="commandLoading" :copying="sessionCopying" :copied="sessionCopied"
             @copy-environment="copySessionEnvironment" @manual-terminal="perform(() => remoteBackend.launchManualTerminal())"
             @open-config="perform(() => remoteBackend.openTargetConfig(summary.target!.id))" @reveal-config="perform(() => remoteBackend.revealTargetConfig(summary.target!.id))"
-            @vscode-settings="perform(() => remoteBackend.openVscodeSettings())" @clear-credential="perform(() => remoteBackend.clearSessionCredential())"
+            @vscode-settings="perform(() => remoteBackend.openVscodeSettings())" @vscode-network-policy="policy => perform(async () => { await remoteBackend.setVscodeNetworkPolicy(policy); })" @clear-credential="perform(() => remoteBackend.clearSessionCredential())"
             @run-diagnostics="runDiagnostics" @open-report="emit('openReport')" @open-logs="perform(() => remoteBackend.openLogDirectory())" @restore-retained="openRetainedRestore" />
         </template>
       </fieldset>
