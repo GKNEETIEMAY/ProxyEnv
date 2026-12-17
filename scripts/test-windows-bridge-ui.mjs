@@ -41,10 +41,12 @@ try {
         if (command === "remote_bridge_clear_session_credential") return undefined;
         if (command === "save_app_settings") return args?.settings;
         if (command === "remote_bridge_disconnect_preview" || command === "remote_bridge_restore_retained_preview") {
+          window.previewCallCount = (window.previewCallCount ?? 0) + 1;
           if (window.fixtureFailPreview) {
             throw "restorePreviewStale";
           }
           const modeObj = args?.mode ?? { mode: "partialRestore", retainResourceIds: [] };
+          const useDefaultRetain = !!args?.useDefaultRetain;
           const retain = new Set(modeObj.mode === "partialRestore" ? (modeObj.retainResourceIds ?? []) : []);
           const scenario = window.fixtureRestoreScenario ?? "windows";
 
@@ -116,6 +118,11 @@ try {
                 observationStatus: "liveVerified", compareState: "matchesWritten", executionClass: "remoteUser",
               },
             ];
+            if (useDefaultRetain && modeObj.mode === "partialRestore" && retain.size === 0) {
+              for (const item of linuxBase) {
+                if (item.defaultRetain && item.retainable) retain.add(item.resourceId);
+              }
+            }
             const items = linuxBase.map(item => {
               const selectedAction = modeObj.mode === "retainConfiguration" ? "retain"
                 : modeObj.mode === "partialRestore" && retain.has(item.resourceId) ? "retain"
@@ -207,6 +214,11 @@ try {
               observationStatus: "liveVerified", compareState: "externalConflict", executionClass: "manualOnly",
             },
           ];
+          if (useDefaultRetain && modeObj.mode === "partialRestore" && retain.size === 0) {
+            for (const item of baseItems) {
+              if (item.defaultRetain && item.retainable) retain.add(item.resourceId);
+            }
+          }
           const items = baseItems.map(item => {
             const selectedAction = !item.autoRestorable ? "manualOnly"
               : modeObj.mode === "retainConfiguration" ? "retain"
@@ -705,6 +717,7 @@ try {
   });
   const disconnectBtn = page.locator(".remote-disconnect");
   await disconnectBtn.waitFor({ state: "visible" });
+  await page.evaluate(() => { window.previewCallCount = 0; });
   await disconnectBtn.click();
   const restoreDialog = page.locator("dialog.remote-restore-dialog");
   await restoreDialog.waitFor({ state: "visible" });
@@ -712,6 +725,7 @@ try {
   // Default is Partial Restore (recommended) with OpenSSH checked and sshd/firewall/network/known_hosts unchecked.
   assert.equal(await restoreDialog.locator('input[value="partialRestore"]').isChecked(), true);
   await restoreDialog.locator(".restore-item-row").first().waitFor({ state: "visible" });
+  assert.equal(await page.evaluate(() => window.previewCallCount), 1, "DF-CLOSE-04: dialog open must issue exactly ONE preview request (no double-fetch)");
   assert.equal(await restoreDialog.locator(".restore-item-row").count(), 6);
   assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(0).isChecked(), true, "OpenSSH install kept by default in Partial mode");
   assert.equal(await restoreDialog.locator('.restore-item-row input[type="checkbox"]').nth(1).isChecked(), false, "sshd stopped by default");

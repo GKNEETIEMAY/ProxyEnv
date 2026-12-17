@@ -285,6 +285,14 @@ const deviceIdentitySubtitle = computed(() => {
   return parts.join(" · ");
 });
 
+const observedAtLabel = computed(() => {
+  const ts = preview.value?.observedAt;
+  if (!ts) return "";
+  const dt = new Date(ts * 1000);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+});
+
 const activeModeDescription = computed(() => {
   if (selectedMode.value === "fullRestore") return props.copy.rbRestoreModeFullDesc;
   if (selectedMode.value === "retainConfiguration") return props.copy.rbRestoreModeRetainDesc;
@@ -358,14 +366,18 @@ const canConfirm = computed(() => {
   return true;
 });
 
-async function fetchAuthoritativePreview(modePayload: ExitRestoreMode): Promise<RestorePreview> {
+async function fetchAuthoritativePreview(
+  modePayload: ExitRestoreMode,
+  useDefaultRetain = false,
+): Promise<RestorePreview> {
   if (flow.value === "disconnect") {
-    return remoteBackend.disconnectPreview(modePayload);
+    return remoteBackend.disconnectPreview(modePayload, useDefaultRetain);
   }
   return remoteBackend.restoreRetainedPreview(
     retainedDeviceId.value,
     retainedPlatform.value,
     modePayload,
+    useDefaultRetain,
   );
 }
 
@@ -375,22 +387,23 @@ async function refreshPreview(initializeDefaults = false) {
   previewError.value = "";
   actionError.value = "";
   try {
-    const next = await fetchAuthoritativePreview(currentModePayload());
+    // DF-CLOSE-04 (R-08): Resolve default partial-retain selections in ONE single
+    // backend round-trip instead of double-fetching on dialog open, and keep any
+    // existing cached preview mounted while toggling modes/checkboxes.
+    const next = await fetchAuthoritativePreview(
+      currentModePayload(),
+      initializeDefaults && selectedMode.value === "partialRestore",
+    );
     if (rev !== loadRevision) return;
     if (initializeDefaults) {
       retainIds.value = next.items
-        .filter((item) => item.defaultRetain && item.retainable)
+        .filter((item) =>
+          item.retainable
+          && (item.selectedAction === "retain" || (item.defaultRetain && item.selectedAction !== "restore")),
+        )
         .map((item) => item.resourceId);
-      if (selectedMode.value === "partialRestore" && retainIds.value.length > 0) {
-        const synced = await fetchAuthoritativePreview(currentModePayload());
-        if (rev !== loadRevision) return;
-        preview.value = synced;
-      } else {
-        preview.value = next;
-      }
-    } else {
-      preview.value = next;
     }
+    preview.value = next;
   } catch (cause) {
     if (rev !== loadRevision) return;
     // F11: Never silently drop to plain disconnect — surface failure & explicit choices.
@@ -662,9 +675,13 @@ defineExpose({ openForDisconnect, openForRetained, close });
           <section v-if="!previewError" class="restore-items-section">
             <div class="restore-items-head">
               <h3>{{ copy.rbRestoreItemsHeading }}</h3>
-              <span v-if="preview" class="restore-items-count">
-                {{ copy.rbRestoreCountItems.replace("{count}", String(activeItems.length)) }}
-              </span>
+              <div v-if="preview" class="restore-items-meta">
+                <span v-if="observedAtLabel" class="restore-observed-at">{{ observedAtLabel }}</span>
+                <span v-if="observedAtLabel" class="restore-meta-sep" aria-hidden="true">·</span>
+                <span class="restore-items-count">
+                  {{ copy.rbRestoreCountItems.replace("{count}", String(activeItems.length)) }}
+                </span>
+              </div>
             </div>
 
             <div v-if="loading && !preview" class="restore-loading-state" role="status" aria-live="polite">
@@ -1077,6 +1094,23 @@ defineExpose({ openForDisconnect, openForRetained, close });
 .restore-items-count {
   color: var(--faint);
   font-size: 0.78rem;
+}
+
+.restore-items-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.restore-observed-at {
+  color: var(--faint);
+}
+
+.restore-meta-sep {
+  color: var(--faint);
 }
 
 .restore-loading-state {
