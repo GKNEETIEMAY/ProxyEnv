@@ -236,12 +236,170 @@ pub(in crate::features::remote_bridge) enum WindowsCapabilityPlan {
     },
 }
 
-struct StagedAiLane {
+pub(in crate::features::remote_bridge) struct StagedAiLane {
     frozen: FrozenResources,
     ssh_process: OwnedProcess,
     relay: AuthenticatedRelay,
     verified_remote: VerifiedRemoteAiEndpoint,
     install_identity: Option<String>,
+}
+
+impl StagedAiLane {
+    pub(in crate::features::remote_bridge) fn remote_port(&self) -> u16 {
+        self.verified_remote.remote_port()
+    }
+
+    pub(in crate::features::remote_bridge) fn abort(mut self, deadline: Instant) {
+        self.relay.revoke();
+        let _ = self.ssh_process.close_until(deadline);
+        let _ = self.relay.close_until(deadline);
+        let _ = self.frozen.retire_until(deadline);
+    }
+}
+
+pub(in crate::features::remote_bridge) struct StagedNetworkLane {
+    frozen: FrozenResources,
+    ssh_process: OwnedProcess,
+    relay: AuthenticatedRelay,
+    verified_endpoint: VerifiedRemoteEndpoint,
+    bound_proxy_endpoint: ProxyEndpoint,
+    bound_proxy_revision: u64,
+    bound_proxy_client_identity: Option<String>,
+}
+
+impl StagedNetworkLane {
+    pub(in crate::features::remote_bridge) fn remote_port(&self) -> u16 {
+        self.verified_endpoint.remote_port()
+    }
+
+    pub(in crate::features::remote_bridge) fn bound_proxy_endpoint(&self) -> &ProxyEndpoint {
+        &self.bound_proxy_endpoint
+    }
+
+    pub(in crate::features::remote_bridge) fn bound_proxy_revision(&self) -> u64 {
+        self.bound_proxy_revision
+    }
+
+    pub(in crate::features::remote_bridge) fn bound_proxy_client_identity(&self) -> Option<&str> {
+        self.bound_proxy_client_identity.as_deref()
+    }
+
+    pub(in crate::features::remote_bridge) fn abort(mut self, deadline: Instant) {
+        self.relay.revoke();
+        let _ = self.ssh_process.close_until(deadline);
+        let _ = self.relay.close_until(deadline);
+        let _ = self.frozen.retire_until(deadline);
+    }
+}
+
+/// Snapshot captured under a short `Store` lock so a newly enabled Windows
+/// Network or AI lane can be staged and verified (SSH `-R` + signed IPv4/IPv6
+/// listener audit + forwarded receipt) completely OUTSIDE `Store` lock
+/// (DF-CLOSE-06 / R-11).
+pub(in crate::features::remote_bridge) struct WindowsLaneAttachContext {
+    target_id: String,
+    target_fingerprint: String,
+    generation: u64,
+    enrolled: EnrolledHost,
+    client_auth_key: Arc<Ed25519KeyPair>,
+    history_dir: PathBuf,
+    existing_network_port: Option<u16>,
+    existing_ai_port: Option<u16>,
+}
+
+impl WindowsLaneAttachContext {
+    pub(in crate::features::remote_bridge) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(in crate::features::remote_bridge) fn target_fingerprint(&self) -> &str {
+        &self.target_fingerprint
+    }
+
+    pub(in crate::features::remote_bridge) fn allows_ai(&self) -> bool {
+        self.enrolled.allows_ai()
+    }
+
+    pub(in crate::features::remote_bridge) fn choose_available_port(
+        &self,
+        preferred: Option<u16>,
+        avoid: Option<u16>,
+    ) -> BridgeResult<u16> {
+        if let Some(p) = preferred {
+            if Some(p) != avoid && self.enrolled.check_port(p).is_ok() {
+                return Ok(p);
+            }
+        }
+        for port in self.enrolled.remote_port_min..=self.enrolled.remote_port_max {
+            if Some(port) != avoid && self.enrolled.check_port(port).is_ok() {
+                return Ok(port);
+            }
+        }
+        Err("portInUse".into())
+    }
+}
+
+/// Detached single Windows lane (SSH forward process + relay + frozen files)
+/// extracted under `Store` lock so blocking shutdown/cleanup runs completely
+/// OUTSIDE `Store` lock while the sibling lane keeps serving (DF-CLOSE-06 / R-11).
+pub(in crate::features::remote_bridge) struct DetachedWindowsLane {
+    frozen: Option<FrozenResources>,
+    ssh_process: Option<OwnedProcess>,
+    relay: Option<AuthenticatedRelay>,
+}
+
+impl DetachedWindowsLane {
+    pub(in crate::features::remote_bridge) fn close_until(
+        mut self,
+        deadline: Instant,
+    ) -> (bool, Option<AuthenticatedRelay>) {
+        if let Some(relay) = self.relay.as_ref() {
+            relay.revoke();
+        }
+        let proc_ok = self
+            .ssh_process
+            .take()
+            .map(|mut proc| {
+                let report = proc.close_until(deadline);
+                report.process_exited && report.job_empty
+            })
+            .unwrap_or(true);
+        let mut leftover_relay = None;
+        let relay_ok = self
+            .relay
+            .take()
+            .map(|mut relay| {
+                let report = relay.close_until(deadline);
+                let complete = report.complete();
+                if !complete {
+                    leftover_relay = Some(relay);
+                }
+                complete
+            })
+            .unwrap_or(true);
+        let files_ok = match self.frozen.take() {
+            Some(frozen) if proc_ok => frozen.retire_until(deadline).0.is_empty(),
+            Some(frozen) => {
+                let _ = frozen.retire_unclosed(std::io::ErrorKind::TimedOut);
+                false
+            }
+            None => true,
+        };
+        (proc_ok && relay_ok && files_ok, leftover_relay)
+    }
+}
+
+impl Drop for DetachedWindowsLane {
+    fn drop(&mut self) {
+        if self.relay.is_some() || self.ssh_process.is_some() || self.frozen.is_some() {
+            let taken = DetachedWindowsLane {
+                frozen: self.frozen.take(),
+                ssh_process: self.ssh_process.take(),
+                relay: self.relay.take(),
+            };
+            let _ = taken.close_until(Instant::now() + NORMAL_CLOSE_BUDGET);
+        }
+    }
 }
 
 /// Staged, verified Windows session built completely outside `Store` lock.
@@ -330,27 +488,20 @@ impl StagedWindowsSession {
             max_mono_cap,
         ));
 
-        let both_lanes = self.relay.is_some() && self.staged_ai.is_some();
+        // DF-CLOSE-06 / R-11: ALWAYS attach the shared session AuthorizationCutoff
+        // in observer mode on every lane so dynamically transitioning
+        // Network-only -> Both -> AI-only (or AI-only -> Both -> Network-only)
+        // and stopping one lane NEVER revokes the shared cutoff or kills the
+        // sibling lane! Parent close() and WindowsDeadlineController revoke the
+        // shared cutoff + every registered lane RelayRevoker directly.
         if let Some(relay) = self.relay.as_ref() {
-            if both_lanes {
-                // Both lanes present: observe shared cutoff so disabling ONLY one lane
-                // never kills the sibling lane; parent close/expiry revokes cutoff directly.
-                relay.attach_observed_authorization_cutoff(Arc::clone(&cutoff))?;
-            } else {
-                relay.attach_authorization_cutoff(Arc::clone(&cutoff))?;
-            }
+            relay.attach_observed_authorization_cutoff(Arc::clone(&cutoff))?;
             relay.unlock_verified_general_proxy()?;
         }
         let ai_lane = if let Some(staged_ai) = self.staged_ai.take() {
-            if both_lanes {
-                staged_ai
-                    .relay
-                    .attach_observed_authorization_cutoff(Arc::clone(&cutoff))?;
-            } else {
-                staged_ai
-                    .relay
-                    .attach_authorization_cutoff(Arc::clone(&cutoff))?;
-            }
+            staged_ai
+                .relay
+                .attach_observed_authorization_cutoff(Arc::clone(&cutoff))?;
             staged_ai.relay.unlock_verified_general_proxy()?;
             Some(WindowsAiLane {
                 relay: staged_ai.relay,
@@ -370,6 +521,11 @@ impl StagedWindowsSession {
             .map(AuthenticatedRelay::revocation_handle)
             .or_else(|| ai_lane.as_ref().map(|lane| lane.relay.revocation_handle()))
             .ok_or("noCapability")?;
+        let secondary_revoker = if self.relay.is_some() {
+            ai_lane.as_ref().map(|lane| lane.relay.revocation_handle())
+        } else {
+            None
+        };
 
         let primary_remote_port = self
             .verified_endpoint
@@ -399,6 +555,9 @@ impl StagedWindowsSession {
             self.enrolled.status_endpoint,
             self.enrolled.issuer.key,
         )?;
+        if let Some(extra) = secondary_revoker {
+            deadline_controller.register_revoker(extra);
+        }
 
         Ok(WindowsSessionOwner {
             target_id: self.target_id,
@@ -424,6 +583,7 @@ impl StagedWindowsSession {
             supported_shells: self.supported_shells,
             terminal: RemoteTerminalSlot::new_unavailable(),
             ai_lane,
+            idle_without_lanes: false,
             transport_state: WindowsTransportState::Connected,
             deadline_controller,
             last_shutdown: None,
@@ -510,6 +670,7 @@ pub(in crate::features::remote_bridge) struct WindowsSessionOwner {
     supported_shells: Vec<RemoteWindowsShell>,
     terminal: RemoteTerminalSlot,
     ai_lane: Option<WindowsAiLane>,
+    idle_without_lanes: bool,
     transport_state: WindowsTransportState,
     deadline_controller: WindowsDeadlineController,
     last_shutdown: Option<WindowsShutdownReport>,
@@ -556,8 +717,11 @@ impl WindowsSessionOwner {
 
     pub(in crate::features::remote_bridge) fn is_active(&self) -> bool {
         self.deadline_controller.is_allowed_now()
+            && !self.cutoff.is_revoked()
             && self.transport_state == WindowsTransportState::Connected
-            && (self.has_network_lane() || self.has_ai_lane())
+            && (self.has_network_lane()
+                || self.has_ai_lane()
+                || (self.idle_without_lanes && self.relay.is_none() && self.ai_lane.is_none()))
     }
 
     pub(in crate::features::remote_bridge) fn verified_endpoint(
@@ -579,7 +743,7 @@ impl WindowsSessionOwner {
     }
 
     pub(in crate::features::remote_bridge) fn relay_gate_state(&self) -> RelayGateState {
-        if self.deadline_controller.is_invalidated() || self.revoker.is_revoked() {
+        if self.deadline_controller.is_invalidated() || self.cutoff.is_revoked() {
             return RelayGateState::Revoked;
         }
         self.relay
@@ -588,12 +752,30 @@ impl WindowsSessionOwner {
     }
 
     pub(in crate::features::remote_bridge) fn recheck_relay_cleanup_drained(&self) -> bool {
-        if self.deadline_controller.is_invalidated() || self.revoker.is_revoked() {
+        if self.deadline_controller.is_invalidated() || self.cutoff.is_revoked() {
             return false;
         }
         self.relay
             .as_ref()
             .is_some_and(AuthenticatedRelay::recheck_cleanup_drained)
+    }
+
+    pub(in crate::features::remote_bridge) fn ai_relay_gate_state(&self) -> RelayGateState {
+        if self.deadline_controller.is_invalidated() || self.cutoff.is_revoked() {
+            return RelayGateState::Revoked;
+        }
+        self.ai_lane
+            .as_ref()
+            .map_or(RelayGateState::Revoked, |lane| lane.relay.gate_state())
+    }
+
+    pub(in crate::features::remote_bridge) fn recheck_ai_relay_cleanup_drained(&self) -> bool {
+        if self.deadline_controller.is_invalidated() || self.cutoff.is_revoked() {
+            return false;
+        }
+        self.ai_lane
+            .as_ref()
+            .is_some_and(|lane| lane.relay.recheck_cleanup_drained())
     }
 
     #[cfg(test)]
@@ -673,7 +855,7 @@ impl WindowsSessionOwner {
         &self,
     ) -> BridgeResult<()> {
         self.deadline_controller.check_allowed_now()?;
-        if !self.is_active() || (self.verified_endpoint.is_none() && self.ai_lane.is_none()) {
+        if !self.is_active() {
             return Err(match self.invalidated_reason() {
                 Some(End::Revoked) => "windowsForwardPolicyRevoked".into(),
                 Some(End::Expired) => "windowsForwardPolicyExpired".into(),
@@ -746,8 +928,166 @@ impl WindowsSessionOwner {
         Ok(binding)
     }
 
+    /// Captures a read-only attachment context under short `Store` lock so a
+    /// new verified Network or AI lane can be staged completely outside `Store`
+    /// lock (DF-CLOSE-06 / R-11).
+    pub(in crate::features::remote_bridge) fn prepare_lane_attach_context(
+        &self,
+    ) -> BridgeResult<WindowsLaneAttachContext> {
+        self.ensure_migration_authorized()?;
+        Ok(WindowsLaneAttachContext {
+            target_id: self.target_id.clone(),
+            target_fingerprint: self.target_fingerprint.clone(),
+            generation: self.generation,
+            enrolled: self.enrolled.clone(),
+            client_auth_key: Arc::clone(&self.client_auth_key),
+            history_dir: self.history_dir.clone(),
+            existing_network_port: self.remote_port(),
+            existing_ai_port: self.ai_remote_port(),
+        })
+    }
+
+    /// Commits a freshly verified Network lane (SSH `-R` + signed IPv4/IPv6
+    /// listener audit + real forwarded receipt) onto this live session,
+    /// observing the shared `AuthorizationCutoff` and registering its
+    /// `RelayRevoker` with `WindowsDeadlineController` (DF-CLOSE-06 / R-11).
+    pub(in crate::features::remote_bridge) fn attach_staged_network_lane(
+        &mut self,
+        staged: StagedNetworkLane,
+    ) -> BridgeResult<()> {
+        if let Err(err) = self.ensure_migration_authorized() {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err(err);
+        }
+        if self.has_network_lane() || Some(staged.remote_port()) == self.ai_remote_port() {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err("portInUse".into());
+        }
+        if let Err(err) = staged
+            .relay
+            .attach_observed_authorization_cutoff(Arc::clone(&self.cutoff))
+        {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err(err);
+        }
+        if let Err(err) = staged.relay.unlock_verified_general_proxy() {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err(err);
+        }
+        self.deadline_controller
+            .register_revoker(staged.relay.revocation_handle());
+        self.frozen = Some(staged.frozen);
+        self.ssh_process = Some(staged.ssh_process);
+        self.relay = Some(staged.relay);
+        self.verified_endpoint = Some(staged.verified_endpoint);
+        self.bound_proxy_endpoint = staged.bound_proxy_endpoint;
+        self.bound_proxy_revision = staged.bound_proxy_revision;
+        self.bound_proxy_client_identity = staged.bound_proxy_client_identity;
+        self.idle_without_lanes = false;
+        Ok(())
+    }
+
+    /// Commits a freshly verified AI lane (SSH `-R` + signed IPv4/IPv6
+    /// listener audit + real forwarded receipt) onto this live session,
+    /// observing the shared `AuthorizationCutoff` and registering its
+    /// `RelayRevoker` with `WindowsDeadlineController` (DF-CLOSE-06 / R-11).
+    pub(in crate::features::remote_bridge) fn attach_staged_ai_lane(
+        &mut self,
+        staged: StagedAiLane,
+    ) -> BridgeResult<VerifiedRemoteAiEndpoint> {
+        if !self.enrolled.allows_ai() {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err("windowsAiUnsupported".into());
+        }
+        if let Err(err) = self.ensure_migration_authorized() {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err(err);
+        }
+        if self.has_ai_lane() || Some(staged.remote_port()) == self.remote_port() {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err("portInUse".into());
+        }
+        if let Err(err) = staged
+            .relay
+            .attach_observed_authorization_cutoff(Arc::clone(&self.cutoff))
+        {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err(err);
+        }
+        if let Err(err) = staged.relay.unlock_verified_general_proxy() {
+            staged.abort(Instant::now() + NORMAL_CLOSE_BUDGET);
+            return Err(err);
+        }
+        self.deadline_controller
+            .register_revoker(staged.relay.revocation_handle());
+        let verified_remote = staged.verified_remote;
+        self.ai_lane = Some(WindowsAiLane {
+            relay: staged.relay,
+            ssh_process: Some(staged.ssh_process),
+            frozen: Some(staged.frozen),
+            remote_endpoint: verified_remote,
+            install_identity: staged.install_identity,
+            state: WindowsAiState::Prepared,
+        });
+        self.idle_without_lanes = false;
+        Ok(verified_remote)
+    }
+
+    /// Extracts ONLY the Windows network lane so blocking process/relay
+    /// teardown runs outside `Store` lock while keeping the AI lane alive.
+    pub(in crate::features::remote_bridge) fn take_network_lane(
+        &mut self,
+    ) -> Option<DetachedWindowsLane> {
+        if self.relay.is_none() && self.ssh_process.is_none() && self.frozen.is_none() {
+            return None;
+        }
+        self.verified_endpoint = None;
+        let detached = DetachedWindowsLane {
+            frozen: self.frozen.take(),
+            ssh_process: self.ssh_process.take(),
+            relay: self.relay.take(),
+        };
+        if self.relay.is_none() && self.ai_lane.is_none() {
+            self.idle_without_lanes = true;
+        }
+        Some(detached)
+    }
+
+    /// Extracts ONLY the Windows AI lane so blocking process/relay teardown
+    /// runs outside `Store` lock while keeping the network lane alive.
+    pub(in crate::features::remote_bridge) fn take_ai_lane(
+        &mut self,
+    ) -> Option<DetachedWindowsLane> {
+        let mut lane = self.ai_lane.take()?;
+        let detached = DetachedWindowsLane {
+            frozen: lane.frozen.take(),
+            ssh_process: lane.ssh_process.take(),
+            relay: Some(lane.relay),
+        };
+        if self.relay.is_none() && self.ai_lane.is_none() {
+            self.idle_without_lanes = true;
+        }
+        Some(detached)
+    }
+
+    #[cfg(test)]
+    pub(super) fn terminate_network_ssh_for_test(&mut self) {
+        if let Some(proc) = self.ssh_process.as_mut() {
+            let _ = proc.close_until(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn terminate_ai_ssh_for_test(&mut self) {
+        if let Some(lane) = self.ai_lane.as_mut() {
+            if let Some(proc) = lane.ssh_process.as_mut() {
+                let _ = proc.close_until(Instant::now() + Duration::from_secs(2));
+            }
+        }
+    }
+
     pub(in crate::features::remote_bridge) fn poll_health(&mut self) -> bool {
-        if self.deadline_controller.is_invalidated() {
+        if self.deadline_controller.is_invalidated() || self.cutoff.is_revoked() {
             let reason = self
                 .deadline_controller
                 .invalidated_reason()
@@ -755,7 +1095,29 @@ impl WindowsSessionOwner {
             let _ = self.close(reason, Instant::now() + NORMAL_CLOSE_BUDGET);
             return false;
         }
-        if !self.has_network_lane() && !self.has_ai_lane() {
+        // DF-CLOSE-06 / R-11 fault isolation: if one lane's SSH forward or
+        // relay dies unexpectedly while the sibling lane is healthy, reap ONLY
+        // the failed lane so the healthy lane continues serving uninterrupted.
+        if (self.relay.is_some() || self.ssh_process.is_some()) && !self.has_network_lane() {
+            self.verified_endpoint = None;
+            let dead = DetachedWindowsLane {
+                frozen: self.frozen.take(),
+                ssh_process: self.ssh_process.take(),
+                relay: self.relay.take(),
+            };
+            let _ = dead.close_until(Instant::now() + Duration::from_secs(2));
+        }
+        if self.ai_lane.is_some() && !self.has_ai_lane() {
+            if let Some(mut dead_ai) = self.ai_lane.take() {
+                let dead = DetachedWindowsLane {
+                    frozen: dead_ai.frozen.take(),
+                    ssh_process: dead_ai.ssh_process.take(),
+                    relay: Some(dead_ai.relay),
+                };
+                let _ = dead.close_until(Instant::now() + Duration::from_secs(2));
+            }
+        }
+        if !self.has_network_lane() && !self.has_ai_lane() && !self.idle_without_lanes {
             let _ = self.close(End::ProcessExited, Instant::now() + NORMAL_CLOSE_BUDGET);
             return false;
         }
@@ -812,10 +1174,11 @@ impl WindowsSessionOwner {
         }
     }
 
-    /// Enables the independent Windows AI lane (D-F07 / D-F09 / T16).
-    /// Requires explicit owner enrollment containing `"ai"` capability and
-    /// attaches the shared lock-free `AuthorizationCutoff`.
-    #[allow(dead_code)]
+    /// Test-only helper kept for historical C/D unit tests; production code
+    /// MUST ALWAYS use `stage_additional_windows_ai_lane` + `attach_staged_ai_lane`
+    /// so every AI lane executes real SSH `-R`, listener audit, and receipt
+    /// verification before serving traffic (DF-CLOSE-06 / R-11).
+    #[cfg(test)]
     pub(in crate::features::remote_bridge) fn enable_ai_lane(
         &mut self,
         remote_ai_port: u16,
@@ -841,6 +1204,8 @@ impl WindowsSessionOwner {
         let install_identity = metadata.install_identity.clone();
         let relay = AuthenticatedRelay::start_ai_with_metadata(local_cc_upstream, metadata)?;
         relay.attach_observed_authorization_cutoff(Arc::clone(&self.cutoff))?;
+        self.deadline_controller
+            .register_revoker(relay.revocation_handle());
         self.ai_lane = Some(WindowsAiLane {
             relay,
             ssh_process: None,
@@ -849,38 +1214,22 @@ impl WindowsSessionOwner {
             install_identity,
             state: WindowsAiState::Prepared,
         });
+        self.idle_without_lanes = false;
         Ok(verified_remote)
     }
 
     /// Independently tears down ONLY the Windows network lane while keeping an
-    /// active Windows AI lane alive and uninterrupted (DF-E / F32).
+    /// active Windows AI lane alive and uninterrupted (DF-E / F32 / DF-CLOSE-06).
     #[allow(dead_code)]
     pub(in crate::features::remote_bridge) fn disable_network_lane(
         &mut self,
         deadline: Instant,
     ) -> BridgeResult<()> {
-        self.verified_endpoint = None;
-        let relay_ok = if let Some(mut relay) = self.relay.take() {
-            relay.revoke();
-            relay.close_until(deadline).complete()
-        } else {
-            true
-        };
-        let proc_ok = if let Some(mut proc) = self.ssh_process.take() {
-            let report = proc.close_until(deadline);
-            report.process_exited && report.job_empty
-        } else {
-            true
-        };
-        if let Some(frozen) = self.frozen.take() {
-            if proc_ok {
-                let _ = frozen.retire_until(deadline);
-            } else {
-                let _ = frozen.retire_unclosed(std::io::ErrorKind::TimedOut);
+        if let Some(detached) = self.take_network_lane() {
+            let (ok, _) = detached.close_until(deadline);
+            if !ok {
+                return Err("relayCleanupFailed".into());
             }
-        }
-        if !relay_ok || !proc_ok {
-            return Err("relayCleanupFailed".into());
         }
         Ok(())
     }
@@ -1174,6 +1523,7 @@ impl Drop for WindowsSessionOwner {
         if self.ssh_process.is_some()
             || self.relay.is_some()
             || self.frozen.is_some()
+            || self.ai_lane.is_some()
             || self.deadline_controller.has_live_threads()
         {
             let _ = self.close(End::Cancelled, Instant::now() + NORMAL_CLOSE_BUDGET);
@@ -2022,6 +2372,277 @@ where
         bound_proxy_client_identity,
         staged_ai,
         supported_shells,
+    })
+}
+
+/// Production entry point for dynamically adding a verified Windows Network
+/// lane to a live Windows session (e.g. `AI-only -> Both` or re-enabling after
+/// `Both -> AI-only`), running completely outside `Store` lock (DF-CLOSE-06 / R-11).
+pub(in crate::features::remote_bridge) fn stage_additional_windows_network_lane(
+    ctx: &WindowsLaneAttachContext,
+    remote_proxy_port: u16,
+    expected_proxy_revision: u64,
+    cancelled: Option<&AtomicBool>,
+) -> BridgeResult<StagedNetworkLane> {
+    let root = production_data_root()?;
+    let (bound, effective) = BoundTarget::capture_with_effective(&ctx.target_id, cancelled)?;
+    if bound.config_fingerprint() != ctx.target_fingerprint {
+        return Err("sshConfigChanged".into());
+    }
+    let proxy_ctx = active::refresh_and_verify().map_err(|_| "proxyUnavailable")?;
+    stage_additional_windows_network_lane_at(
+        &root,
+        ctx,
+        &bound,
+        &effective,
+        remote_proxy_port,
+        expected_proxy_revision,
+        &proxy_ctx,
+        cancelled,
+        spawn_real_windows_ssh_forward,
+    )
+}
+
+/// Injectable version of `stage_additional_windows_network_lane` used by both
+/// production and full-matrix local fixture tests (DF-CLOSE-06 / R-11).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_additional_windows_network_lane_at<FSpawn>(
+    data_root: &Path,
+    ctx: &WindowsLaneAttachContext,
+    bound: &BoundTarget,
+    effective_ssh_config: &str,
+    remote_proxy_port: u16,
+    expected_proxy_revision: u64,
+    proxy_context: &active::ActiveProxyContext,
+    cancelled: Option<&AtomicBool>,
+    mut spawn_ssh: FSpawn,
+) -> BridgeResult<StagedNetworkLane>
+where
+    FSpawn: FnMut(&[String; 7], Instant, Option<&AtomicBool>) -> BridgeResult<SpawnedSshTunnel>,
+{
+    if ssh::is_cancelled(cancelled) {
+        return Err("operationCancelled".into());
+    }
+    if proxy_context.revision != expected_proxy_revision || !proxy_context.available {
+        return Err("activeChanged".into());
+    }
+    let candidate = proxy_context
+        .available_candidate()
+        .ok_or("proxyUnavailable")?;
+    let upstream = proxy_plan::validate_and_normalize_endpoint(&active::endpoint(candidate))
+        .map_err(|_| "proxyUnavailable")?;
+    let bound_client_id = candidate
+        .client_identity
+        .clone()
+        .filter(|id| !id.is_empty());
+
+    let now_sample = clock_now();
+    ctx.enrolled.check_active_window(now_sample.unix_seconds)?;
+    ctx.enrolled.check_port(remote_proxy_port)?;
+    if Some(remote_proxy_port) == ctx.existing_ai_port {
+        return Err("portInUse".into());
+    }
+
+    verify_host_trust_equivalence(
+        effective_ssh_config,
+        &ctx.enrolled.host,
+        ctx.enrolled.ssh_port,
+        &ctx.enrolled.host_public_blob,
+        ctx.enrolled.host_key_sha256,
+    )?;
+    let identity_file = verify_production_identity_file(bound)?;
+    let history = PolicyStorage::open(&ctx.history_dir).map_err(|_| "windowsHistoryUnavailable")?;
+    let scope = LeaseScope {
+        review: ctx.enrolled.review_scope(),
+        host: ctx.enrolled.host.clone(),
+        account: ctx.enrolled.account.clone(),
+        ssh_port: ctx.enrolled.ssh_port,
+        host_key_sha256: ctx.enrolled.host_key_sha256,
+        config_fingerprint: bound.config_fingerprint().to_owned(),
+        generation: ctx.generation,
+        remote_port: remote_proxy_port,
+    };
+    let mut authority = AuthorityClient::new_authenticated(
+        ctx.enrolled.status_endpoint,
+        ctx.enrolled.issuer.key,
+        Arc::clone(&ctx.client_auth_key),
+    );
+    let lease = authority.request_lease(&scope, 300, Instant::now() + Duration::from_secs(10))?;
+    let mut lifecycle = OwnedPolicyLifecycle::new(
+        ctx.enrolled.issuer,
+        scope.clone(),
+        ctx.enrolled.expires_at,
+        Enrollment::Existing,
+    );
+    lifecycle.refresh(lease.borrow(), &history, &mut authority, || Observation {
+        scope: &scope,
+        clock: clock_now(),
+    });
+    let expected_receipt_len = super::safety::FRAME_PREFIX.len() + 8 + 2 + 2 + 16;
+    let relay = AuthenticatedRelay::start_verification_gated(
+        upstream.clone(),
+        upstream.protocol,
+        expected_receipt_len,
+    )?;
+    let (frozen, ssh_process, relay) = stage_verified_forward_lane(
+        data_root,
+        bound,
+        effective_ssh_config,
+        &ctx.enrolled,
+        &identity_file,
+        ctx.generation,
+        remote_proxy_port,
+        &upstream,
+        proxy_context.revision,
+        relay,
+        scope,
+        &mut lifecycle,
+        &history,
+        &mut authority,
+        cancelled,
+        &mut spawn_ssh,
+    )?;
+    let verified_endpoint =
+        VerifiedRemoteEndpoint::issue(ctx.generation, remote_proxy_port, upstream.protocol)?;
+    Ok(StagedNetworkLane {
+        frozen,
+        ssh_process,
+        relay,
+        verified_endpoint,
+        bound_proxy_endpoint: upstream,
+        bound_proxy_revision: proxy_context.revision,
+        bound_proxy_client_identity: bound_client_id,
+    })
+}
+
+/// Production entry point for dynamically adding a verified Windows AI lane
+/// to a live Windows session (e.g. `Network-only -> Both` or re-enabling after
+/// `Both -> Network-only`), running completely outside `Store` lock and with
+/// ZERO dependency on `ActiveProxyStore` (DF-CLOSE-06 / R-11).
+pub(in crate::features::remote_bridge) fn stage_additional_windows_ai_lane(
+    ctx: &WindowsLaneAttachContext,
+    ai: WindowsAiPlanInput,
+    cancelled: Option<&AtomicBool>,
+) -> BridgeResult<StagedAiLane> {
+    let root = production_data_root()?;
+    let (bound, effective) = BoundTarget::capture_with_effective(&ctx.target_id, cancelled)?;
+    if bound.config_fingerprint() != ctx.target_fingerprint {
+        return Err("sshConfigChanged".into());
+    }
+    stage_additional_windows_ai_lane_at(
+        &root,
+        ctx,
+        &bound,
+        &effective,
+        ai,
+        cancelled,
+        spawn_real_windows_ssh_forward,
+    )
+}
+
+/// Injectable version of `stage_additional_windows_ai_lane` used by both
+/// production and full-matrix local fixture tests (DF-CLOSE-06 / R-11).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_additional_windows_ai_lane_at<FSpawn>(
+    data_root: &Path,
+    ctx: &WindowsLaneAttachContext,
+    bound: &BoundTarget,
+    effective_ssh_config: &str,
+    ai: WindowsAiPlanInput,
+    cancelled: Option<&AtomicBool>,
+    mut spawn_ssh: FSpawn,
+) -> BridgeResult<StagedAiLane>
+where
+    FSpawn: FnMut(&[String; 7], Instant, Option<&AtomicBool>) -> BridgeResult<SpawnedSshTunnel>,
+{
+    if ssh::is_cancelled(cancelled) {
+        return Err("operationCancelled".into());
+    }
+    if !ctx.enrolled.allows_ai() {
+        return Err("windowsAiUnsupported".into());
+    }
+    if !ai
+        .local_cc_upstream
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+    {
+        return Err("ccNonLoopbackUnsupported".into());
+    }
+    let now_sample = clock_now();
+    ctx.enrolled.check_active_window(now_sample.unix_seconds)?;
+    ctx.enrolled.check_port(ai.remote_ai_port)?;
+    if Some(ai.remote_ai_port) == ctx.existing_network_port {
+        return Err("portInUse".into());
+    }
+
+    verify_host_trust_equivalence(
+        effective_ssh_config,
+        &ctx.enrolled.host,
+        ctx.enrolled.ssh_port,
+        &ctx.enrolled.host_public_blob,
+        ctx.enrolled.host_key_sha256,
+    )?;
+    let identity_file = verify_production_identity_file(bound)?;
+    let history = PolicyStorage::open(&ctx.history_dir).map_err(|_| "windowsHistoryUnavailable")?;
+    let scope = LeaseScope {
+        review: ctx.enrolled.review_scope(),
+        host: ctx.enrolled.host.clone(),
+        account: ctx.enrolled.account.clone(),
+        ssh_port: ctx.enrolled.ssh_port,
+        host_key_sha256: ctx.enrolled.host_key_sha256,
+        config_fingerprint: bound.config_fingerprint().to_owned(),
+        generation: ctx.generation,
+        remote_port: ai.remote_ai_port,
+    };
+    let mut authority = AuthorityClient::new_authenticated(
+        ctx.enrolled.status_endpoint,
+        ctx.enrolled.issuer.key,
+        Arc::clone(&ctx.client_auth_key),
+    );
+    let lease = authority.request_lease(&scope, 300, Instant::now() + Duration::from_secs(10))?;
+    let mut lifecycle = OwnedPolicyLifecycle::new(
+        ctx.enrolled.issuer,
+        scope.clone(),
+        ctx.enrolled.expires_at,
+        Enrollment::Existing,
+    );
+    lifecycle.refresh(lease.borrow(), &history, &mut authority, || Observation {
+        scope: &scope,
+        clock: clock_now(),
+    });
+    let expected_receipt_len = super::safety::FRAME_PREFIX.len() + 8 + 2 + 2 + 16;
+    let ai_install_identity = ai.metadata.install_identity.clone();
+    let ai_relay = AuthenticatedRelay::start_ai_verification_gated(
+        ai.local_cc_upstream.clone(),
+        ai.metadata.clone(),
+        expected_receipt_len,
+    )?;
+    let (ai_frozen, ai_ssh_process, ai_relay) = stage_verified_forward_lane(
+        data_root,
+        bound,
+        effective_ssh_config,
+        &ctx.enrolled,
+        &identity_file,
+        ctx.generation,
+        ai.remote_ai_port,
+        &ai.local_cc_upstream,
+        ai.metadata.cc_service_revision,
+        ai_relay,
+        scope,
+        &mut lifecycle,
+        &history,
+        &mut authority,
+        cancelled,
+        &mut spawn_ssh,
+    )?;
+    let verified_remote = VerifiedRemoteAiEndpoint::new(ai.remote_ai_port)?;
+    Ok(StagedAiLane {
+        frozen: ai_frozen,
+        ssh_process: ai_ssh_process,
+        relay: ai_relay,
+        verified_remote,
+        install_identity: ai_install_identity,
     })
 }
 

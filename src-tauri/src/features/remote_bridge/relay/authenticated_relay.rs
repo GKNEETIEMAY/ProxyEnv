@@ -924,6 +924,7 @@ impl AuthenticatedRelay {
     }
 
     #[cfg(windows)]
+    #[allow(dead_code)]
     pub(super) fn attach_authorization_cutoff(
         &self,
         cutoff: Arc<AuthorizationCutoff>,

@@ -4798,11 +4798,20 @@ fn df_t16_and_t17_windows_ai_lane_capability_gate_dual_lane_hotplug_and_cc_migra
     let ai_token_2 = dual.ai_lane().unwrap().token();
     dual.force_cutoff_expired_for_test();
     assert_eq!(dual.view().ai, WindowsAiState::Invalidated);
-    let expired_resp = send_ai(ai_ingress_2, &ai_token_2);
-    assert!(
-        !expired_resp.contains("cc-port-b"),
-        "parent cutoff expiry must immediately cut off AI lane: {expired_resp}"
-    );
+    if let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, ai_ingress_2)) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-proxyenv-session: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            ai_token_2.as_str()
+        );
+        let _ = s.write_all(req.as_bytes());
+        let mut expired_resp = String::new();
+        let _ = s.read_to_string(&mut expired_resp);
+        assert!(
+            !expired_resp.contains("cc-port-b"),
+            "parent cutoff expiry must immediately cut off AI lane: {expired_resp}"
+        );
+    }
 
     let (close_report, leftover) = dual.close(End::Cancelled, Instant::now() + NORMAL_CLOSE_BUDGET);
     assert!(close_report.is_complete());
@@ -5390,4 +5399,466 @@ fn dfe_f30_f31_f32_f33_f34_windows_network_only_ai_only_both_hotplug_and_honest_
     stop_proxy.store(true, Ordering::Release);
     stop_cc_1.store(true, Ordering::Release);
     stop_cc_2.store(true, Ordering::Release);
+}
+
+/// DF-CLOSE-06 (R-11): Full Windows Network/AI transition matrix using real
+/// staged & verified SSH `-R` lanes (spawn/stop), real local HTTP + SOCKS5
+/// proxy and mock AI HTTP round-trips, independent proxy & AI port migrations,
+/// single-lane process crash fault isolation, and mid-session authorization
+/// revocation cutting off dynamically attached lanes fail-closed.
+#[test]
+fn df_close_06_windows_full_transition_matrix_and_real_local_roundtrip() {
+    use super::transport::{
+        establish_windows_bridge_with_plan_at, stage_additional_windows_ai_lane_at,
+        stage_additional_windows_network_lane_at, WindowsAiPlanInput, WindowsCapabilityPlan,
+    };
+    use crate::features::remote_bridge::{
+        ai_policy::{AiRoutePolicy, AiToolScope},
+        authenticated_relay::AiRouteMetadata,
+        cc_compatibility::CcContractId,
+        target_os::{WindowsAiState, WindowsTerminalState},
+    };
+    use std::collections::HashMap;
+
+    const {
+        assert!(!super::remote_terminal::WINDOWS_MANAGED_TERMINAL_SUPERVISION_AVAILABLE);
+    }
+    assert!(REVIEWED_TEST_HOSTS.is_empty());
+
+    let root = TempDirGuard::new("df-close-06-matrix");
+    let (blob, sha, fp) = synthetic_host_keypair();
+    let (bound, effective, key_path) =
+        make_bound_target_with_real_ssh_g(root.path(), "10.0.0.66", "winuser", 2222, &blob, "");
+
+    let (proxy_http_1, proxy_http_1_hits, stop_p1) =
+        spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let (proxy_http_2, proxy_http_2_hits, stop_p2) =
+        spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let (proxy_socks, proxy_socks_hits, stop_ps) =
+        spawn_local_upstream_proxy(ProxyProtocol::Socks5);
+    let (cc_1, cc_1_hits, stop_cc1) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+    let (cc_2, cc_2_hits, stop_cc2) = spawn_local_upstream_proxy(ProxyProtocol::Http);
+
+    let proxy_ctx_1 = make_active_proxy_context(&proxy_http_1, 31, "client:clash:31");
+    let proxy_ctx_2 = make_active_proxy_context(&proxy_http_2, 32, "client:clash:32");
+    let proxy_ctx_socks = make_active_proxy_context(&proxy_socks, 33, "client:v2rayn:33");
+
+    let port_map: Arc<std::sync::Mutex<HashMap<u16, u16>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let port_map_for_receipt = Arc::clone(&port_map);
+
+    let (engine, pub_key) =
+        AuthorityEngine::init_new(root.path().join("authority")).expect("init authority");
+    let engine = Arc::new(engine.with_test_hooks(
+        Some(Arc::new(|_review, nonce, generation, port| {
+            Ok(ListenerReport {
+                version: 1,
+                nonce,
+                generation,
+                port,
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ipv4_complete: true,
+                ipv6_complete: true,
+            })
+        })),
+        Some(Arc::new(move |remote_port, payload| {
+            let ingress = *port_map_for_receipt
+                .lock()
+                .unwrap()
+                .get(&remote_port)
+                .ok_or_else(|| "windowsForwardReceiptFailed".to_owned())?;
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ingress))
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            stream
+                .write_all(payload)
+                .map_err(|_| "windowsForwardReceiptFailed".to_owned())?;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Ok(())
+        })),
+        Some(Arc::new(|_, _, _| Ok(()))),
+    ));
+    let server = AuthorityServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::clone(&engine),
+    )
+    .expect("start authority server");
+
+    let data_root = root.path().join("data");
+    let (client_pub, _) = init_test_client_key(&data_root);
+    let now = unix_now();
+    let mut payload = make_enrollment_payload_with_client(
+        "rev-df06-matrix",
+        "10.0.0.66",
+        "winuser",
+        2222,
+        &blob,
+        sha,
+        client_pub,
+        server.addr(),
+        now - 10,
+        now + 3600,
+    );
+    payload.capabilities = vec!["network".into(), "ai".into()];
+    let bundle = engine.enroll(payload).expect("enroll network+ai");
+    write_trusted_enrollment_fixture(&data_root, &pub_key, &bundle, "df06.json");
+
+    let make_spawner = || {
+        let map = Arc::clone(&port_map);
+        let fp_owned = fp.clone();
+        let kp_owned = key_path.clone();
+        move |args: &[String; 7], _deadline: Instant, _c: Option<&AtomicBool>| {
+            let spec = &args[5];
+            let parts: Vec<&str> = spec.split(':').collect();
+            let remote_port: u16 = parts[1].parse().unwrap();
+            let ingress_port: u16 = parts[3].parse().unwrap();
+            map.lock().unwrap().insert(remote_port, ingress_port);
+            Ok(SpawnedSshTunnel {
+                process: spawn_sleeper_owned_process(),
+                handshake_stderr: verbose_handshake_stderr("10.0.0.66", &fp_owned, &kp_owned),
+            })
+        }
+    };
+
+    let make_ai_meta = |rev: u64| AiRouteMetadata {
+        instance_id: Some("cc-df06".into()),
+        install_identity: Some("install:cc-df06".into()),
+        cc_service_revision: rev,
+        policy: AiRoutePolicy {
+            contract_id: CcContractId::V4_0_51,
+            tool_scope: AiToolScope::all(),
+        },
+    };
+
+    let http_roundtrip = |port: u16, token: Option<&str>| -> Option<String> {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        let req = match token {
+            Some(tok) => format!(
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nX-ProxyEnv-Session: {tok}\r\nConnection: close\r\n\r\n"
+            ),
+            None => "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n".to_owned(),
+        };
+        s.write_all(req.as_bytes()).ok()?;
+        let mut resp = String::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if resp.contains("PONG") || resp.len() >= 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (!resp.is_empty()).then_some(resp)
+    };
+
+    let socks5_roundtrip = |port: u16| -> bool {
+        let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        if s.write_all(&[0x05, 0x01, 0x00]).is_err() {
+            return false;
+        }
+        let mut greeting = [0u8; 2];
+        if s.read_exact(&mut greeting).is_err() || greeting != [0x05, 0x00] {
+            return false;
+        }
+        // SOCKS5 CONNECT to example.test:80 -> forwards through relay to upstream SOCKS5 proxy.
+        let mut connect = vec![0x05, 0x01, 0x00, 0x03, 12];
+        connect.extend_from_slice(b"example.test");
+        connect.extend_from_slice(&80u16.to_be_bytes());
+        if s.write_all(&connect).is_err() {
+            return false;
+        }
+        let mut connect_reply = [0u8; 10];
+        if s.read_exact(&mut connect_reply).is_err()
+            || connect_reply[0] != 0x05
+            || connect_reply[1] != 0x00
+        {
+            return false;
+        }
+        let payload = b"SOCKS5-DF06-OK";
+        if s.write_all(payload).is_err() {
+            return false;
+        }
+        let mut echoed = vec![0u8; payload.len()];
+        s.read_exact(&mut echoed).is_ok() && echoed == payload
+    };
+
+    // === 1. Start Network-only (zero CC Switch dependency) ===
+    let staged_net = establish_windows_bridge_with_plan_at(
+        &data_root,
+        &bound,
+        &effective,
+        10,
+        WindowsCapabilityPlan::NetworkOnly {
+            remote_proxy_port: 18401,
+            expected_proxy_revision: 31,
+        },
+        Some(&proxy_ctx_1),
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        make_spawner(),
+    )
+    .expect("1. Network-only must establish cleanly");
+    let mut owner = staged_net.activate().expect("activate Network-only");
+    assert!(owner.has_network_lane());
+    assert!(!owner.has_ai_lane());
+    assert_eq!(owner.view().terminal, WindowsTerminalState::Unavailable);
+    assert_eq!(owner.view().ai, WindowsAiState::NotEnabled);
+    let net_port_1 = owner.ingress_port().unwrap();
+    assert!(http_roundtrip(net_port_1, None)
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(proxy_http_1_hits.load(Ordering::SeqCst), 1);
+
+    // === 2. Transition Network-only -> Both (real verified AI SSH -R + listener + receipt) ===
+    let ctx_add_ai = owner
+        .prepare_lane_attach_context()
+        .expect("attach ctx for AI");
+    let staged_ai = stage_additional_windows_ai_lane_at(
+        &data_root,
+        &ctx_add_ai,
+        &bound,
+        &effective,
+        WindowsAiPlanInput {
+            remote_ai_port: 18402,
+            local_cc_upstream: cc_1.clone(),
+            metadata: make_ai_meta(1),
+        },
+        None,
+        make_spawner(),
+    )
+    .expect("2. Network-only -> Both must stage & verify AI lane");
+    owner
+        .attach_staged_ai_lane(staged_ai)
+        .expect("attach staged AI lane");
+    assert!(owner.has_network_lane());
+    assert!(owner.has_ai_lane());
+    let ai_port_1 = owner.ai_lane().unwrap().local_ingress_port();
+    let ai_tok_1 = owner.ai_lane().unwrap().token().to_owned();
+    assert_ne!(net_port_1, ai_port_1);
+    assert!(http_roundtrip(net_port_1, None)
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert!(http_roundtrip(ai_port_1, Some(&ai_tok_1))
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(proxy_http_1_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(cc_1_hits.load(Ordering::SeqCst), 1);
+
+    // === 3. Transition Both -> AI-only (actually stop Network SSH process + relay) ===
+    let detached_net = owner.take_network_lane().expect("take network lane");
+    let (net_closed_ok, net_leftover) =
+        detached_net.close_until(Instant::now() + Duration::from_secs(3));
+    assert!(net_closed_ok);
+    assert!(net_leftover.is_none());
+    assert!(!owner.has_network_lane());
+    assert!(owner.has_ai_lane());
+    assert!(
+        owner.is_active(),
+        "stopping Network lane must NOT poison shared cutoff"
+    );
+    assert!(http_roundtrip(net_port_1, None).is_none());
+    assert!(http_roundtrip(ai_port_1, Some(&ai_tok_1))
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(cc_1_hits.load(Ordering::SeqCst), 2);
+
+    // === 4. Transition AI-only -> Both (real verified Network SSH -R on proxy_http_2) ===
+    let ctx_add_net = owner
+        .prepare_lane_attach_context()
+        .expect("attach ctx for Network");
+    let staged_net_2 = stage_additional_windows_network_lane_at(
+        &data_root,
+        &ctx_add_net,
+        &bound,
+        &effective,
+        18403,
+        32,
+        &proxy_ctx_2,
+        None,
+        make_spawner(),
+    )
+    .expect("4. AI-only -> Both must stage & verify Network lane");
+    owner
+        .attach_staged_network_lane(staged_net_2)
+        .expect("attach staged Network lane");
+    assert!(owner.has_network_lane());
+    assert!(owner.has_ai_lane());
+    let net_port_2 = owner.ingress_port().unwrap();
+    assert!(http_roundtrip(net_port_2, None)
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(proxy_http_2_hits.load(Ordering::SeqCst), 1);
+
+    // Dynamic proxy migration & AI migration in Both mode without disturbing sibling lane
+    let net_mig = owner.migration_handle().expect("net migration handle");
+    let net_drain = net_mig
+        .begin_route_migration(Instant::now() + Duration::from_secs(2))
+        .expect("drain net");
+    assert!(net_drain.complete());
+    owner
+        .commit_relay_migration(
+            net_drain.staged_generation,
+            proxy_http_1.clone(),
+            Some("client:clash:31".into()),
+            31,
+        )
+        .expect("commit proxy migration back to proxy_http_1");
+    assert!(http_roundtrip(net_port_2, None)
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(proxy_http_1_hits.load(Ordering::SeqCst), 3);
+    owner
+        .migrate_ai_lane_upstream(
+            cc_2.clone(),
+            make_ai_meta(2),
+            false,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("commit AI migration to cc_2");
+    assert!(http_roundtrip(ai_port_1, Some(&ai_tok_1))
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(cc_2_hits.load(Ordering::SeqCst), 1);
+
+    // === 5. Transition Both -> Network-only (actually stop AI SSH process + relay) ===
+    let detached_ai = owner.take_ai_lane().expect("take ai lane");
+    let (ai_closed_ok, ai_leftover) =
+        detached_ai.close_until(Instant::now() + Duration::from_secs(3));
+    assert!(ai_closed_ok);
+    assert!(ai_leftover.is_none());
+    assert!(owner.has_network_lane());
+    assert!(!owner.has_ai_lane());
+    assert!(
+        owner.is_active(),
+        "stopping AI lane must NOT poison shared cutoff"
+    );
+    assert!(http_roundtrip(ai_port_1, Some(&ai_tok_1)).is_none());
+    assert!(http_roundtrip(net_port_2, None)
+        .unwrap_or_default()
+        .contains("PONG"));
+    assert_eq!(proxy_http_1_hits.load(Ordering::SeqCst), 4);
+
+    // === 6. Stop cleanly ===
+    let (rep1, leftover1) = owner.close(End::Cancelled, Instant::now() + Duration::from_secs(3));
+    assert!(rep1.is_complete(), "{rep1:?}");
+    assert!(leftover1.is_none());
+
+    // === 7. Start AI-only (proxy_context = None) -> Both (SOCKS5) -> Single-lane crash isolation -> Mid-session revocation ===
+    let staged_ai_start = establish_windows_bridge_with_plan_at(
+        &data_root,
+        &bound,
+        &effective,
+        11,
+        WindowsCapabilityPlan::AiOnly {
+            ai: WindowsAiPlanInput {
+                remote_ai_port: 18411,
+                local_cc_upstream: cc_1.clone(),
+                metadata: make_ai_meta(3),
+            },
+        },
+        None,
+        &WindowsTargetProbe::Confirmed {
+            shell: WindowsShell::PowerShell,
+        },
+        None,
+        make_spawner(),
+    )
+    .expect("7. AI-only start with proxy_context=None must succeed");
+    let mut owner2 = staged_ai_start.activate().expect("activate AI-only");
+    let ai_port_2 = owner2.ai_lane().unwrap().local_ingress_port();
+    let ai_tok_2 = owner2.ai_lane().unwrap().token().to_owned();
+
+    let ctx_socks = owner2
+        .prepare_lane_attach_context()
+        .expect("attach ctx for SOCKS5");
+    let staged_socks = stage_additional_windows_network_lane_at(
+        &data_root,
+        &ctx_socks,
+        &bound,
+        &effective,
+        18412,
+        33,
+        &proxy_ctx_socks,
+        None,
+        make_spawner(),
+    )
+    .expect("AI-only -> Both with SOCKS5 proxy must succeed");
+    owner2
+        .attach_staged_network_lane(staged_socks)
+        .expect("attach SOCKS5 lane");
+    let socks_ingress = owner2.ingress_port().unwrap();
+    assert!(
+        socks5_roundtrip(socks_ingress),
+        "SOCKS5 relay real byte roundtrip"
+    );
+    assert_eq!(proxy_socks_hits.load(Ordering::SeqCst), 1);
+    assert!(http_roundtrip(ai_port_2, Some(&ai_tok_2))
+        .unwrap_or_default()
+        .contains("PONG"));
+
+    // Simulate single-lane SSH crash on Network lane ONLY -> AI lane must stay alive!
+    owner2.terminate_network_ssh_for_test();
+    assert!(
+        owner2.poll_health(),
+        "killing Network SSH alone must reap ONLY Network lane and keep AI lane alive"
+    );
+    assert!(!owner2.has_network_lane());
+    assert!(owner2.has_ai_lane());
+    assert!(http_roundtrip(ai_port_2, Some(&ai_tok_2))
+        .unwrap_or_default()
+        .contains("PONG"));
+
+    // Re-attach SOCKS5 Network lane, then trigger mid-session revocation -> BOTH lanes cut off immediately!
+    let ctx_socks_2 = owner2
+        .prepare_lane_attach_context()
+        .expect("re-attach ctx for SOCKS5");
+    let staged_socks_2 = stage_additional_windows_network_lane_at(
+        &data_root,
+        &ctx_socks_2,
+        &bound,
+        &effective,
+        18413,
+        33,
+        &proxy_ctx_socks,
+        None,
+        make_spawner(),
+    )
+    .expect("re-attach SOCKS5 lane after crash isolation");
+    owner2
+        .attach_staged_network_lane(staged_socks_2)
+        .expect("attach SOCKS5 lane 2");
+    let socks_ingress_2 = owner2.ingress_port().unwrap();
+    assert!(socks5_roundtrip(socks_ingress_2));
+    assert_eq!(proxy_socks_hits.load(Ordering::SeqCst), 2);
+
+    // Trigger session revocation/expiry -> BOTH initial AI lane AND dynamically attached SOCKS5 lane cut off!
+    owner2.force_cutoff_expired_for_test();
+    assert!(
+        !socks5_roundtrip(socks_ingress_2),
+        "dynamically attached Network lane must be cut off immediately on revocation"
+    );
+    assert!(
+        http_roundtrip(ai_port_2, Some(&ai_tok_2)).is_none(),
+        "initial AI lane must be cut off immediately on revocation"
+    );
+    let (rep2, leftover2) = owner2.close(End::Revoked, Instant::now() + Duration::from_secs(3));
+    assert!(rep2.is_complete(), "{rep2:?}");
+    assert!(leftover2.is_none());
+
+    stop_p1.store(true, Ordering::Release);
+    stop_p2.store(true, Ordering::Release);
+    stop_ps.store(true, Ordering::Release);
+    stop_cc1.store(true, Ordering::Release);
+    stop_cc2.store(true, Ordering::Release);
 }

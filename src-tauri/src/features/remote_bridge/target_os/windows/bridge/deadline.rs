@@ -81,9 +81,18 @@ pub(super) fn clock_now() -> ClockSample {
     }
 }
 
+fn revoke_extra(extra_revokers: &Mutex<Vec<RelayRevoker>>) {
+    if let Ok(list) = extra_revokers.lock() {
+        for revoker in list.iter() {
+            revoker.revoke();
+        }
+    }
+}
+
 fn trip_cutoff(
     cutoff: &AuthorizationCutoff,
     revoker: &RelayRevoker,
+    extra_revokers: &Mutex<Vec<RelayRevoker>>,
     invalidated: &AtomicBool,
     invalidated_reason: &AtomicU8,
     reason: End,
@@ -99,12 +108,14 @@ fn trip_cutoff(
     );
     cutoff.revoke();
     revoker.revoke();
+    revoke_extra(extra_revokers);
     invalidated.store(true, Ordering::Release);
 }
 
 pub(super) struct WindowsDeadlineController {
     cutoff: Arc<AuthorizationCutoff>,
     revoker: RelayRevoker,
+    extra_revokers: Arc<Mutex<Vec<RelayRevoker>>>,
     invalidated: Arc<AtomicBool>,
     invalidated_reason: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
@@ -124,6 +135,8 @@ impl WindowsDeadlineController {
         status_endpoint: SocketAddr,
         issuer_key: [u8; 32],
     ) -> BridgeResult<Self> {
+        let extra_revokers = Arc::new(Mutex::new(Vec::new()));
+        let refresh_extra = Arc::clone(&extra_revokers);
         let refresh_runner = move |stop: Arc<AtomicBool>,
                                    cutoff: Arc<AuthorizationCutoff>,
                                    revoker: RelayRevoker,
@@ -135,6 +148,7 @@ impl WindowsDeadlineController {
                     trip_cutoff(
                         &cutoff,
                         &revoker,
+                        &refresh_extra,
                         &invalidated,
                         &invalidated_reason,
                         End::ApplicationExit,
@@ -162,6 +176,7 @@ impl WindowsDeadlineController {
                         trip_cutoff(
                             &cutoff,
                             &revoker,
+                            &refresh_extra,
                             &invalidated,
                             &invalidated_reason,
                             End::HistoryUnavailable,
@@ -213,14 +228,21 @@ impl WindowsDeadlineController {
                 };
 
                 if let Some(reason) = cut_reason {
-                    trip_cutoff(&cutoff, &revoker, &invalidated, &invalidated_reason, reason);
+                    trip_cutoff(
+                        &cutoff,
+                        &revoker,
+                        &refresh_extra,
+                        &invalidated,
+                        &invalidated_reason,
+                        reason,
+                    );
                     break;
                 }
                 thread::sleep(REFRESH_POLL_TICK);
             }
         };
 
-        Self::start_inner(cutoff, revoker, clock_now, refresh_runner)
+        Self::start_inner(cutoff, revoker, extra_revokers, clock_now, refresh_runner)
     }
 
     #[cfg(test)]
@@ -241,12 +263,19 @@ impl WindowsDeadlineController {
             ) + Send
             + 'static,
     {
-        Self::start_inner(cutoff, revoker, clock, refresh)
+        Self::start_inner(
+            cutoff,
+            revoker,
+            Arc::new(Mutex::new(Vec::new())),
+            clock,
+            refresh,
+        )
     }
 
     fn start_inner<FClock, FRefresh>(
         cutoff: Arc<AuthorizationCutoff>,
         revoker: RelayRevoker,
+        extra_revokers: Arc<Mutex<Vec<RelayRevoker>>>,
         clock: FClock,
         refresh: FRefresh,
     ) -> BridgeResult<Self>
@@ -269,6 +298,7 @@ impl WindowsDeadlineController {
         let enf_stop = Arc::clone(&stop);
         let enf_cutoff = Arc::clone(&cutoff);
         let enf_revoker = revoker.clone();
+        let enf_extra = Arc::clone(&extra_revokers);
         let enf_invalidated = Arc::clone(&invalidated);
         let enf_reason = Arc::clone(&invalidated_reason);
         let enforcer_thread = thread::Builder::new()
@@ -279,6 +309,7 @@ impl WindowsDeadlineController {
                         trip_cutoff(
                             &enf_cutoff,
                             &enf_revoker,
+                            &enf_extra,
                             &enf_invalidated,
                             &enf_reason,
                             End::ApplicationExit,
@@ -299,6 +330,7 @@ impl WindowsDeadlineController {
                             trip_cutoff(
                                 &enf_cutoff,
                                 &enf_revoker,
+                                &enf_extra,
                                 &enf_invalidated,
                                 &enf_reason,
                                 End::AuthorizationUnavailable,
@@ -309,6 +341,7 @@ impl WindowsDeadlineController {
                             trip_cutoff(
                                 &enf_cutoff,
                                 &enf_revoker,
+                                &enf_extra,
                                 &enf_invalidated,
                                 &enf_reason,
                                 End::Expired,
@@ -319,6 +352,7 @@ impl WindowsDeadlineController {
                             trip_cutoff(
                                 &enf_cutoff,
                                 &enf_revoker,
+                                &enf_extra,
                                 &enf_invalidated,
                                 &enf_reason,
                                 End::Revoked,
@@ -353,6 +387,7 @@ impl WindowsDeadlineController {
                 stop.store(true, Ordering::Release);
                 cutoff.revoke();
                 revoker.revoke();
+                revoke_extra(&extra_revokers);
                 let _ = enforcer_thread.join();
                 return Err("processFailed".into());
             }
@@ -361,12 +396,30 @@ impl WindowsDeadlineController {
         Ok(Self {
             cutoff,
             revoker,
+            extra_revokers,
             invalidated,
             invalidated_reason,
             stop,
             enforcer_thread: Some(enforcer_thread),
             refresh_thread: Some(refresh_thread),
         })
+    }
+
+    /// Registers an additional lane `RelayRevoker` (e.g. a dynamically attached
+    /// Network or AI lane) so any session expiry, revocation, or shutdown
+    /// immediately aborts ALL active lanes fail-closed (DF-CLOSE-06 / R-11).
+    pub(super) fn register_revoker(&self, revoker: RelayRevoker) {
+        if self.invalidated.load(Ordering::Acquire) || self.cutoff.is_revoked() {
+            revoker.revoke();
+            return;
+        }
+        if let Ok(mut list) = self.extra_revokers.lock() {
+            list.retain(|existing| !existing.is_revoked());
+            list.push(revoker.clone());
+        }
+        if self.invalidated.load(Ordering::Acquire) || self.cutoff.is_revoked() {
+            revoker.revoke();
+        }
     }
 
     pub(super) fn is_allowed_now(&self) -> bool {
@@ -404,6 +457,7 @@ impl WindowsDeadlineController {
         );
         let _ = self.cutoff.check_now(u64::MAX, Instant::now());
         self.revoker.revoke();
+        revoke_extra(&self.extra_revokers);
         self.invalidated.store(true, Ordering::Release);
     }
 
@@ -429,6 +483,7 @@ impl WindowsDeadlineController {
         self.invalidated.store(true, Ordering::Release);
         self.cutoff.revoke();
         self.revoker.revoke();
+        revoke_extra(&self.extra_revokers);
 
         let join_deadline = deadline.max(Instant::now() + EXIT_FALLBACK_BUDGET);
         if let Some(handle) = self.enforcer_thread.take() {
