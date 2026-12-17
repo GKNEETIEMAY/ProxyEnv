@@ -2045,7 +2045,7 @@ test("Windows connection info assistant keeps PowerShell query strictly read-onl
   const page = readFileSync("src/features/remote-bridge/components/RemoteBridgePage.vue", "utf8");
   const dialog = page.slice(page.indexOf('<dialog ref="connectionDialog"'), page.indexOf('<dialog ref="removeConnectionDialog"'));
   assert.match(dialog, /class="text-action remote-connection-help-trigger"[^>]*@click="connectionHelpDialog\?\.open\(\)">\{\{ copy\.rbWinConnHelpTrigger \}\}<\/button>/);
-  assert.match(page, /<WindowsConnectionHelpDialog ref="connectionHelpDialog" :copy="copy" \/>/);
+  assert.match(page, /<WindowsConnectionHelpDialog ref="connectionHelpDialog" :copy="copy" @apply-candidate="applyWindowsHelperCandidate" \/>/);
 
   const clipboardSource = readFileSync("src/shared/utils/clipboard.ts", "utf8");
   assert.match(clipboardSource, /querySelectorAll\("dialog\[open\]"\)/);

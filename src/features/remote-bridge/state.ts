@@ -277,6 +277,19 @@ export interface DisconnectWithModeResult {
   summary: BridgeSummary;
   report: RestoreReport;
 }
+export interface CandidateEndpointProbeInput {
+  host: string;
+  port: number;
+}
+
+export interface CandidateEndpointProbeResult {
+  host: string;
+  port: number;
+  reachable: boolean;
+  latencyMs?: number | null;
+  error?: string | null;
+}
+
 export interface RestoreRetainedRequest {
   deviceId: string;
   planId?: string;
@@ -402,6 +415,7 @@ export const remoteBackend = {
   deviceRecoveryProfile: (deviceId: string, platform?: TargetPlatformKind) => invoke<DeviceRecoverySummary>("remote_bridge_device_recovery_profile", { deviceId, platform }),
   saveRestorePreference: (deviceId: string, platform: TargetPlatformKind | undefined, defaultMode: ExitRestoreModeKind, defaultRetainKinds: ManagedResourceKind[]) => invoke<DeviceRecoverySummary>("remote_bridge_save_restore_preference", { deviceId, platform, defaultMode, defaultRetainKinds }),
   restoreRetained: (request: RestoreRetainedRequest) => invoke<RestoreReport>("remote_bridge_restore_retained", { request }),
+  probeCandidateEndpoints: (candidates: CandidateEndpointProbeInput[]) => invoke<CandidateEndpointProbeResult[]>("remote_bridge_probe_candidate_endpoints", { candidates }),
 };
 export function useRemoteBridge() {
   const summary = ref<BridgeSummary>(emptySummary());

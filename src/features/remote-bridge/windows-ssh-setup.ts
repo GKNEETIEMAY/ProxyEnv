@@ -141,6 +141,7 @@ export type WindowsSshReadinessStatus =
   | "notListening"
   | "customPortDetected"
   | "firewallMissing"
+  | "firewallBlocked"
   | "firewallProfileMismatch"
   | "uncertain";
 
@@ -162,6 +163,7 @@ export interface WindowsSshReadinessDiagnosis {
     | "notListening"
     | "customPort"
     | "firewallMissing"
+    | "firewallBlocked"
     | "publicPrivateMismatch"
     | "policyOrPrivilegeUncertain";
 }
@@ -280,6 +282,33 @@ export function diagnoseWindowsSshReadiness(
       actualListeningPort: activePort,
       canGenerateChangeCommand: false,
       detailKey: "policyOrPrivilegeUncertain",
+    };
+  }
+
+function ruleBlocksPortOnProfile(
+  rule: WindowsFirewallRuleObservation,
+  port: number,
+  category: WindowsNetworkProfileCategory,
+): boolean {
+  return rule.enabled
+    && rule.direction === "Inbound"
+    && rule.action === "Block"
+    && (rule.protocol === "TCP" || rule.protocol === "Any")
+    && rule.localPorts.some((entry) => entry === "Any" || entry === port)
+    && profileMatchesNetworkCategory(rule.profiles, category);
+}
+
+  const explicitBlock = observation.firewallRules.some((rule) =>
+    ruleBlocksPortOnProfile(rule, activePort, observation.networkProfile),
+  );
+  if (explicitBlock) {
+    return {
+      ...base,
+      status: "firewallBlocked",
+      reinstallNeeded: false,
+      actualListeningPort: activePort,
+      canGenerateChangeCommand: false,
+      detailKey: "firewallBlocked",
     };
   }
 
@@ -432,3 +461,134 @@ export const WINDOWS_SSH_OPTIONAL_PRIVATE_PROFILE_NOTE_COMMAND = [
   "# Only if you explicitly confirm this network is private and trusted:",
   "# Set-NetConnectionProfile -InterfaceAlias '<AdapterName>' -NetworkCategory Private",
 ].join("\n");
+
+export type OfflineOpenSshPackageFormat = "fodCab" | "win32Zip";
+export type OfflineOpenSshTargetArch = "amd64" | "arm64" | "x86";
+
+export interface OfflineOpenSshBundleInput {
+  packagePath: string;
+  targetArch: OfflineOpenSshTargetArch;
+  targetOsBuild?: number | null;
+  observedSha256: string;
+  expectedSha256: string;
+  existingSshdInstalled?: boolean;
+}
+
+export type OfflineOpenSshValidationResult =
+  | {
+    ok: true;
+    format: OfflineOpenSshPackageFormat;
+    fileName: string;
+    packagePath: string;
+    sha256: string;
+    installCommand: string;
+  }
+  | {
+    ok: false;
+    reason:
+      | "alreadyInstalled"
+      | "invalidPath"
+      | "unsupportedFormat"
+      | "archMismatch"
+      | "sha256Invalid"
+      | "sha256Mismatch";
+  };
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function detectBundleArch(fileNameLower: string): OfflineOpenSshTargetArch | null {
+  if (fileNameLower.includes("arm64") || fileNameLower.includes("aarch64")) return "arm64";
+  if (fileNameLower.includes("amd64") || fileNameLower.includes("win64") || fileNameLower.includes("x64")) return "amd64";
+  if (fileNameLower.includes("win32") || fileNameLower.includes("x86")) return "x86";
+  return null;
+}
+
+/**
+ * Strictly validates a user-imported offline OpenSSH Server package (Microsoft
+ * Windows FoD CAB or official Win32-OpenSSH ZIP) before producing a reviewable
+ * owner-executed Admin PowerShell command (DF-CLOSE-05 / R-10):
+ * - Refuses to overwrite an already-installed OpenSSH Server.
+ * - Rejects unsafe paths, traversal, shell metacharacters, and unverified executables.
+ * - Enforces target CPU architecture match and exact SHA-256 checksum match.
+ * - Never modifies Defender, Group Policy, or existing sshd configurations.
+ */
+export function validateOfflineOpenSshBundle(
+  input: OfflineOpenSshBundleInput,
+): OfflineOpenSshValidationResult {
+  if (input.existingSshdInstalled) {
+    return { ok: false, reason: "alreadyInstalled" };
+  }
+  const rawPath = input.packagePath.trim();
+  if (
+    !rawPath
+    || rawPath.length > 260
+    || rawPath.includes("..")
+    || /[\r\n\t'"`$&|;<>?*%]/.test(rawPath)
+  ) {
+    return { ok: false, reason: "invalidPath" };
+  }
+  const normalizedPath = rawPath.replace(/\//g, "\\");
+  const fileName = normalizedPath.split("\\").pop() ?? "";
+  const lower = fileName.toLowerCase();
+
+  let format: OfflineOpenSshPackageFormat | null = null;
+  if (lower.endsWith(".cab") && lower.includes("openssh") && lower.includes("server")) {
+    format = "fodCab";
+  } else if (lower.endsWith(".zip") && lower.startsWith("openssh-")) {
+    format = "win32Zip";
+  }
+  if (!format) {
+    return { ok: false, reason: "unsupportedFormat" };
+  }
+
+  const pkgArch = detectBundleArch(lower);
+  if (!pkgArch || pkgArch !== input.targetArch) {
+    return { ok: false, reason: "archMismatch" };
+  }
+
+  const observed = input.observedSha256.trim().toLowerCase();
+  const expected = input.expectedSha256.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(observed) || !SHA256_HEX_RE.test(expected)) {
+    return { ok: false, reason: "sha256Invalid" };
+  }
+  if (observed !== expected) {
+    return { ok: false, reason: "sha256Mismatch" };
+  }
+
+  const parentDir = normalizedPath.includes("\\")
+    ? normalizedPath.slice(0, normalizedPath.lastIndexOf("\\"))
+    : ".";
+  const installCommand = format === "fodCab"
+    ? [
+      "# Offline Windows OpenSSH Server FoD install (run in Admin PowerShell on target PC)",
+      "if (Get-Service -Name sshd -ErrorAction SilentlyContinue) { throw 'sshd already exists; refusing to overwrite existing OpenSSH installation.' }",
+      `$pkg = '${normalizedPath}'`,
+      `$hash = (Get-FileHash -LiteralPath $pkg -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()`,
+      `if ($hash -ne '${expected}') { throw "SHA-256 mismatch: $hash" }`,
+      `Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -Source '${parentDir}' -LimitAccess -ErrorAction Stop`,
+      "Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'",
+    ].join("\n")
+    : [
+      "# Offline official Win32-OpenSSH ZIP install (run in Admin PowerShell on target PC)",
+      "if (Get-Service -Name sshd -ErrorAction SilentlyContinue) { throw 'sshd already exists; refusing to overwrite existing OpenSSH installation.' }",
+      `$zip = '${normalizedPath}'`,
+      `$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()`,
+      `if ($hash -ne '${expected}') { throw "SHA-256 mismatch: $hash" }`,
+      "$dest = Join-Path $env:ProgramFiles 'OpenSSH'",
+      "if (Test-Path -LiteralPath $dest) { throw 'Destination already exists; inspect manually before replacing.' }",
+      "Expand-Archive -LiteralPath $zip -DestinationPath $dest -ErrorAction Stop",
+      "$script = Get-ChildItem -LiteralPath $dest -Filter 'install-sshd.ps1' -Recurse | Select-Object -First 1",
+      "if (-not $script) { throw 'install-sshd.ps1 not found inside archive' }",
+      "& $script.FullName",
+      "Get-Service -Name sshd",
+    ].join("\n");
+
+  return {
+    ok: true,
+    format,
+    fileName,
+    packagePath: normalizedPath,
+    sha256: expected,
+    installCommand,
+  };
+}

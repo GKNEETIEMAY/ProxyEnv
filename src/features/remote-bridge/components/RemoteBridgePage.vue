@@ -333,6 +333,17 @@ const authErrorMessage = computed(() => {
 useNotification(() => authSession.value?.error ? authErrorMessage.value : "", "error", "remote-operation");
 const authCopyLabel = computed(() => authCopyState.value === "copied" ? props.copy.rbCopied : authCopyState.value === "failed" ? props.copy.rbAuthCopyFailed : props.copy.rbAuthCopyPrompt);
 
+function applyWindowsHelperCandidate(payload: { displayName: string; destination: string; port: number }) {
+  if (!newConnection.value.displayName.trim() && payload.displayName.trim()) {
+    newConnection.value.displayName = payload.displayName.trim().slice(0, connectionNameLimit);
+  }
+  newConnection.value.destination = payload.destination;
+  if (Number.isInteger(payload.port) && payload.port >= 1 && payload.port <= 65535) {
+    newConnection.value.port = payload.port;
+  }
+  connectionTouched.value.destination = true;
+}
+
 async function copyAuthPrompt() {
   // Copy only displayed OpenSSH text and a localized error, never the response or password mask.
   const prompt = visibleAuthPrompt.value?.message ?? props.copy.rbAuthWaitingPromptMessage;
@@ -1214,6 +1225,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="confirmation-actions"><button class="secondary-action" type="button" :disabled="busy || pickingIdentity" @click="connectionDialog?.close()">{{ copy.rbCancel }}</button><button class="primary-action" type="submit" :disabled="busy || pickingIdentity">{{ editingManualId ? copy.rbConnectionUpdate : copyingSourceId ? copy.rbConnectionCopySave : copy.rbConnectionSave }}</button></div>
     </form>
+    <WindowsConnectionHelpDialog ref="connectionHelpDialog" :copy="copy" @apply-candidate="applyWindowsHelperCandidate" />
   </dialog>
 
   <dialog ref="removeConnectionDialog" class="confirmation-dialog remote-disconnect-dialog" aria-labelledby="remote-remove-connection-title" @cancel.prevent="closeRemoveConnectionDialog">
@@ -1278,7 +1290,6 @@ onBeforeUnmount(() => {
   </dialog>
   <RemoteToolDialog ref="toolDialog" :copy="copy" :session-alias="summary.target?.id ?? targetId" :session-status="summary.status" @refresh="emit('refresh')" />
   <RemoteToolInstallDialog ref="installDialog" :copy="copy" :summary="summary" @refresh="emit('refresh')" />
-  <WindowsConnectionHelpDialog ref="connectionHelpDialog" :copy="copy" />
 </template>
 
 <style>

@@ -548,6 +548,41 @@ try {
   assert.equal(await helpDialog.locator("#win-guide-query-code").isVisible(), true);
   assert.equal(await helpDialog.locator("#win-guide-query-code").innerText(), WINDOWS_CONNECTION_QUERY_COMMAND);
 
+  // DF-CLOSE-05: Non-modal floating assistant allows editing the underlying connection form simultaneously + structured report import!
+  assert.equal(await helpDialog.getAttribute("data-non-modal"), "true", "assistant must be non-modal");
+  const liveDestInput = addDialog.locator("#remote-connection-destination");
+  await liveDestInput.fill("alice@192.168.1.99");
+  assert.equal(await helpDialog.evaluate(el => el.open), true, "editing connection form keeps non-modal assistant open");
+  assert.equal(await liveDestInput.inputValue(), "alice@192.168.1.99");
+  const importBox = helpDialog.locator('details[data-accordion="report-import"]');
+  await importBox.locator(":scope > summary").click();
+  await importBox.locator(".win-guide-import-textarea").fill(JSON.stringify({
+    version: 1,
+    computerName: "OFFICE-WIN11",
+    currentAccount: "OFFICE-WIN11\\alice",
+    localUsername: "alice",
+    accountSource: "Local",
+    isAdmin: false,
+    osBuild: 22631,
+    cpuArch: "AMD64",
+    sshdStatus: "Running",
+    sshdStartType: "Automatic",
+    sshdPorts: [2222],
+    firewallReadable: true,
+    candidates: [{ interfaceAlias: "Wi-Fi", networkProfile: "Public", addressFamily: "IPv4", ip: "192.168.1.88", sshUser: "alice" }],
+  }));
+  await importBox.locator(".win-guide-parse-btn").click();
+  await importBox.locator(".win-guide-apply-btn").first().click();
+  assert.equal(await liveDestInput.inputValue(), "alice@192.168.1.88");
+  assert.equal(await addDialog.locator('input[type="number"]').first().inputValue(), "2222");
+  await helpDialog.locator(".win-conn-help-dock-btn").click();
+  assert.equal(await helpDialog.evaluate(el => el.classList.contains("is-docked")), true);
+  await helpDialog.locator(".win-conn-help-dock-btn").click();
+  // Reset port & destination back for downstream assertions.
+  await addDialog.locator('input[type="number"]').first().fill("22");
+  await liveDestInput.fill("");
+  await addDialog.locator('input[type="text"]').first().fill("");
+
   // Step 2, Step 3, Advanced, and FAQ all start collapsed by default.
   const adminAccordion = helpDialog.locator('details[data-accordion="admin-setup"]');
   const clientAccordion = helpDialog.locator('details[data-accordion="client-verify"]');
@@ -563,7 +598,8 @@ try {
   assert.equal(await advancedAccordion.evaluate(el => el.open), false, "auto-start & profile change stay collapsed under Advanced");
   // Scoped firewall rule refuses to generate an executable command before a concrete client IP is supplied.
   assert.equal(await helpDialog.locator('[data-command-card="scopedFirewallAdd"]').count(), 0);
-  await adminAccordion.locator('input[type="text"]').fill("192.0.2.42");
+  await adminAccordion.locator('.win-guide-scoped-fw input[type="number"]').fill("22");
+  await adminAccordion.locator('.win-guide-scoped-fw input[type="text"]').fill("192.0.2.42");
   await helpDialog.locator('[data-command-card="scopedFirewallAdd"]').waitFor({ state: "visible" });
   const scopedAddBtn = helpDialog.locator('button[data-command-id="scopedFirewallAdd"]');
   await scopedAddBtn.click();
